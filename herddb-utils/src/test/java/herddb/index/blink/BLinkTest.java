@@ -23,7 +23,9 @@ package herddb.index.blink;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import herddb.core.Page;
 import herddb.core.PageReplacementPolicy;
 import herddb.core.RandomPageReplacementPolicy;
 import herddb.index.blink.BLink.SizeEvaluator;
@@ -33,13 +35,18 @@ import herddb.utils.Sized;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Stream;
 import org.junit.Assert;
 import org.junit.Test;
@@ -854,6 +861,289 @@ public class BLinkTest {
             blink.close();
         }
 
+        assertEquals(0, blink.getUsedMemory());
+    }
+
+    /**
+     * A policy that keeps nothing in memory: every page it is given is immediately handed back as the page to
+     * unload. Since the thread that loads a page still holds its load lock it can't unload it at once, and defers
+     * the unload until the lock has been released, while the operation that loaded the page is still running.
+     * This is what a concurrent eviction does in the worst possible moment, made deterministic.
+     */
+    private static final class EvictOnLoadPolicy implements PageReplacementPolicy {
+
+        @Override
+        public void pageHit(Page<?> page) {
+        }
+
+        @Override
+        public Page.Metadata add(Page<?> page) {
+            return new Page.Metadata(page.owner, page.pageId);
+        }
+
+        @Override
+        public boolean remove(Page<?> page) {
+            return false;
+        }
+
+        @Override
+        public <P extends Page<?>> void remove(Collection<P> pages) {
+        }
+
+        @Override
+        public int size() {
+            return 0;
+        }
+
+        @Override
+        public int capacity() {
+            return 1;
+        }
+
+        @Override
+        public void clear() {
+        }
+    }
+
+    /**
+     * Values of different sizes, so that replacing a value changes the size of the node holding it.
+     */
+    private static final class VariableValueSizeEvaluator implements SizeEvaluator<Sized<Long>, Long> {
+
+        private static final Sized<Long> THE_BIGGEST_LONG = Sized.valueOf(Long.MAX_VALUE);
+
+        @Override
+        public long evaluateKey(Sized<Long> key) {
+            return key.getEstimatedSize();
+        }
+
+        @Override
+        public long evaluateValue(Long value) {
+            return 8L + (value % 4) * 8L;
+        }
+
+        @Override
+        public long evaluateAll(Sized<Long> key, Long value) {
+            return evaluateKey(key) + evaluateValue(value);
+        }
+
+        @Override
+        public Sized<Long> getPosiviveInfinityKey() {
+            return THE_BIGGEST_LONG;
+        }
+    }
+
+    /**
+     * Nodes unloaded while an insert, update, delete, split or merge is changing them must still release exactly
+     * the memory they account: with a policy that unloads every node as soon as possible no node stays loaded
+     * after an operation, so no memory may remain accounted as used.
+     */
+    @Test
+    public void testUsedMemoryWhenNodesAreUnloadedDuringUpdates() throws Exception {
+
+        BLinkIndexDataStorage<Sized<Long>, Long> storage = new DummyBLinkIndexDataStorage<>();
+
+        long keys = 2000;
+
+        BLink<Sized<Long>, Long> blink = new BLink<>(1024L, new VariableValueSizeEvaluator(), new EvictOnLoadPolicy(), storage);
+        try {
+
+            assertEquals(0, blink.getUsedMemory());
+
+            /* Inserts split leaves and internal nodes, and grow the root */
+            for (long l = 0; l < keys; l++) {
+                blink.insert(Sized.valueOf(l), l);
+                assertEquals("after inserting " + l, 0, blink.getUsedMemory());
+            }
+
+            /* Updates replace values with values of a different size */
+            for (long l = 0; l < keys; l++) {
+                assertEquals(l, (long) blink.insert(Sized.valueOf(l), l + 1));
+                assertEquals("after updating " + l, 0, blink.getUsedMemory());
+            }
+
+            /* Conditional updates too */
+            for (long l = 0; l < keys; l++) {
+                assertTrue(blink.insert(Sized.valueOf(l), l + 2, l + 1));
+                assertEquals("after conditionally updating " + l, 0, blink.getUsedMemory());
+            }
+
+            assertTrue(blink.checkpoint().topheight >= 3);
+            assertEquals(0, blink.getUsedMemory());
+
+            /* Deletes merge nodes and remove their links from parents */
+            for (long l = 0; l < keys - 10; l++) {
+                assertEquals(l + 2, (long) blink.delete(Sized.valueOf(l)));
+                assertEquals("after deleting " + l, 0, blink.getUsedMemory());
+            }
+
+            for (long l = 0; l < keys; l++) {
+                Long expected = l < keys - 10 ? null : l + 2;
+                assertEquals(expected, blink.search(Sized.valueOf(l)));
+            }
+            assertEquals(0, blink.getUsedMemory());
+
+            blink.checkpoint();
+            assertEquals(0, blink.getUsedMemory());
+
+        } finally {
+            blink.close();
+        }
+
+        assertEquals(0, blink.getUsedMemory());
+    }
+
+    /**
+     * Hands every size evaluation to a callback before evaluating it, to run code at a precise point of a tree
+     * operation.
+     */
+    private static final class HookedSizeEvaluator implements SizeEvaluator<Sized<Long>, Long> {
+
+        private final LongSizeEvaluator delegate = new LongSizeEvaluator();
+
+        private volatile Runnable hook = () -> {
+        };
+
+        @Override
+        public long evaluateKey(Sized<Long> key) {
+            hook.run();
+            return delegate.evaluateKey(key);
+        }
+
+        @Override
+        public long evaluateValue(Long value) {
+            hook.run();
+            return delegate.evaluateValue(value);
+        }
+
+        @Override
+        public long evaluateAll(Sized<Long> key, Long value) {
+            hook.run();
+            return delegate.evaluateAll(key, value);
+        }
+
+        @Override
+        public Sized<Long> getPosiviveInfinityKey() {
+            return delegate.getPosiviveInfinityKey();
+        }
+    }
+
+    /**
+     * The new right node of a split is already among the tree nodes while the split moves entries into it, so it
+     * can be asked to unload (the tree is the owner of its pages and any page id can be unloaded at any time). That
+     * unload must wait until the split is over: otherwise it would drop the node map while the split is still
+     * filling it, and release a size the split has not set yet.
+     * <p>
+     * The size evaluator runs inside the split, while it holds the load lock of the node being split, so the first
+     * evaluation done after the right node has been allocated is used to request the unload of the right node from
+     * another thread and to wait until that thread either parks waiting for the right node load lock or completes
+     * the unload.
+     * </p>
+     */
+    @Test
+    public void testNewRightNodeIsNotUnloadedWhileSplitFillsIt() throws Exception {
+
+        /* The root leaf is node 1, its first split allocates node 2 as its right sibling */
+        final long rightNodeId = 2L;
+
+        BLinkIndexDataStorage<Sized<Long>, Long> storage = new DummyBLinkIndexDataStorage<>();
+        HookedSizeEvaluator evaluator = new HookedSizeEvaluator();
+
+        AtomicReference<Thread> unloader = new AtomicReference<>();
+        AtomicReference<Throwable> unloaderError = new AtomicReference<>();
+        AtomicReference<Thread.State> unloaderStateDuringSplit = new AtomicReference<>();
+        AtomicReference<Object> unloaderBlockerDuringSplit = new AtomicReference<>();
+
+        /* Plenty of room in the policy: no node gets unloaded but the one the test asks for */
+        BLink<Sized<Long>, Long> blink = new BLink<>(1024L, evaluator, new RandomPageReplacementPolicy(10_000), storage);
+        try {
+
+            evaluator.hook = () -> {
+
+                /* Just nodes 1 and 2: the first split has allocated its right node and is moving entries */
+                if (blink.nodes() != 2 || unloader.get() != null) {
+                    return;
+                }
+
+                Thread thread = new Thread(() -> {
+                    try {
+                        blink.unload(rightNodeId);
+                    } catch (Throwable t) {
+                        unloaderError.set(t);
+                    }
+                }, "right-node-unloader");
+                unloader.set(thread);
+                thread.start();
+
+                /*
+                 * State and blocker are read together at every round: a parked thread can wake up spuriously and
+                 * park again, and in between it is not waiting and has no blocker.
+                 */
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                Thread.State state = thread.getState();
+                Object blocker = LockSupport.getBlocker(thread);
+                while (!(state == Thread.State.WAITING && blocker != null) && state != Thread.State.TERMINATED
+                        && System.nanoTime() < deadline) {
+                    Thread.yield();
+                    state = thread.getState();
+                    blocker = LockSupport.getBlocker(thread);
+                }
+                unloaderStateDuringSplit.set(state);
+                unloaderBlockerDuringSplit.set(blocker);
+            };
+
+            long keys = 0;
+            Throwable splitError = null;
+            try {
+                while (unloader.get() == null) {
+                    blink.insert(Sized.valueOf(keys), keys);
+                    ++keys;
+                }
+            } catch (Throwable t) {
+                splitError = t;
+            }
+
+            assertNotNull("no split happened", unloader.get());
+            unloader.get().join(TimeUnit.SECONDS.toMillis(30));
+            assertFalse("the unload of the right node never completed", unloader.get().isAlive());
+
+            assertEquals("the right node must not be unloaded while the split fills it",
+                    Thread.State.WAITING, unloaderStateDuringSplit.get());
+
+            /*
+             * The unloader must have been parked on a load lock, not waiting for anything else: unload(2) takes no
+             * lock but the load lock of node 2, so a ReentrantReadWriteLock synchronizer as blocker can only be
+             * that one. The node and its lock are private to the tree, hence the check on the synchronizer class
+             * rather than on the lock instance.
+             */
+            Object blocker = unloaderBlockerDuringSplit.get();
+            assertNotNull("the unloader was not parked on a lock", blocker);
+            assertEquals("the unloader was not parked on the right node load lock",
+                    ReentrantReadWriteLock.class, blocker.getClass().getEnclosingClass());
+            assertNull(splitError);
+            assertNull(unloaderError.get());
+
+            evaluator.hook = () -> {
+            };
+
+            /*
+             * Once the split is over, normalize adds node 2 to the page replacement policy although the test has
+             * already unloaded it. That cannot happen in production, where nothing can unload the new right node
+             * before normalize hands it to the policy: evictions only pick nodes the policy knows, and checkpoint,
+             * close and truncate never run together with updates. It is harmless here: the policy has room for
+             * every node, so it never picks node 2 as a victim (and unloading a node no longer loaded does nothing
+             * anyway); the searches below load node 2 again, which just adds it to the policy once more, and close
+             * unloads every node the tree knows.
+             */
+            for (long l = 0; l < keys; l++) {
+                assertEquals(l, (long) blink.search(Sized.valueOf(l)));
+            }
+
+        } finally {
+            blink.close();
+        }
+
+        /* The unloaded right node released exactly the size the split gave it */
         assertEquals(0, blink.getUsedMemory());
     }
 

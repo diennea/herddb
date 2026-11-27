@@ -2092,6 +2092,15 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
              * to unload itself.
              */
             final LockAndUnload<X, Y> loadLock = loadAndLock(true);
+
+            /*
+             * The right node is new: it is already loaded and isn't known to the page policy yet, so nobody can be
+             * unloading it and its load lock is taken without waiting. It is taken anyway because, like for any
+             * other node, its entries and size must change only while it can't be unloaded. Load locks of two
+             * sibling nodes are always taken left to right, as when merging them.
+             */
+            final Lock rightLoadLock = right.loadLock.readLock();
+            rightLoadLock.lock();
             try {
 
                 boolean toright = false;
@@ -2121,23 +2130,27 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
                 dirty = true;
 
+                right.keys = keys - count;
+                keys = count;
+
+                /*
+                 * Entries are just moved between the two nodes: used memory doesn't change. The right node constant
+                 * size has already been accounted when the right node was allocated.
+                 *
+                 * Sizes must be updated while still holding the load locks: an unload releases the whole size of
+                 * the node, so a node unloaded before its size is updated would release a stale size.
+                 */
+                right.size = size - keeping;
+                size = keeping + NODE_CONSTANT_SIZE;
+
             } finally {
+                rightLoadLock.unlock();
                 loadLock.unlock();
             }
 
             if (loadLock.unload != null) {
                 loadLock.unload();
             }
-
-            right.keys = keys - count;
-            keys = count;
-
-            /*
-             * Entries are just moved between the two nodes: used memory doesn't change. The right node constant
-             * size has already been accounted when the right node was allocated.
-             */
-            right.size = size - keeping;
-            size = keeping + NODE_CONSTANT_SIZE;
 
             // if n and new are leaves, their separators are set equal to the largest keys in them
             right.rightsep = rightsep;
@@ -2264,28 +2277,14 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 old = (Y) map.put(key, value);
 
                 dirty = true;
+
+                /* Size must change while holding the load lock: the node can't be unloaded meanwhile */
+                accountPut(key, value, old);
             } finally {
                 loadLock.unlock();
 
                 if (loadLock.unload != null) {
                     loadLock.unload();
-                }
-            }
-
-            if (old == null) {
-                ++keys;
-                final long added = owner.constantFullSize == VARIABLE_SIZE
-                        ? owner.evaluator.evaluateAll(key, value) + ENTRY_CONSTANT_SIZE
-                        : owner.constantFullSize + ENTRY_CONSTANT_SIZE;
-                size += added;
-                /* Increase traced tree used memory */
-                owner.usedMemory.add(added);
-            } else {
-                if (owner.constantValueSize == VARIABLE_SIZE) {
-                    final long added = owner.evaluator.evaluateValue(value) - owner.evaluator.evaluateValue(old);
-                    size += added;
-                    /* Increase traced tree used memory */
-                    owner.usedMemory.add(added);
                 }
             }
 
@@ -2338,6 +2337,9 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 }
 
                 dirty = true;
+
+                /* Size must change while holding the load lock: the node can't be unloaded meanwhile */
+                accountPut(key, value, old);
             } finally {
                 loadLock.unlock();
 
@@ -2346,6 +2348,21 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 }
             }
 
+            return true;
+        }
+
+        /**
+         * Updates keys count, node size and tree used memory after a value has been put in the leaf.
+         * <p>
+         * <b>Must</b> be invoked while holding the node {@link #loadLock}: an unload releases the whole node size,
+         * so the size must never change while the node can be unloaded.
+         * </p>
+         *
+         * @param key   key put in the leaf
+         * @param value value put in the leaf
+         * @param old   value previously mapped to the key, {@code null} if the key is new
+         */
+        private void accountPut(X key, Y value, Y old) {
             if (old == null) {
                 ++keys;
                 final long added = owner.constantFullSize == VARIABLE_SIZE
@@ -2362,8 +2379,6 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                     owner.usedMemory.add(added);
                 }
             }
-
-            return true;
         }
 
         /**
@@ -2382,6 +2397,15 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
                 if (old != null) {
                     dirty = true;
+
+                    /* Size must change while holding the load lock: the node can't be unloaded meanwhile */
+                    --keys;
+                    final long removed = owner.constantFullSize == VARIABLE_SIZE
+                            ? owner.evaluator.evaluateAll(key, old) + ENTRY_CONSTANT_SIZE
+                            : owner.constantFullSize + ENTRY_CONSTANT_SIZE;
+                    size -= removed;
+                    /* Decrease traced tree used memory */
+                    owner.usedMemory.add(-removed);
                 }
 
             } finally {
@@ -2392,19 +2416,7 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 }
             }
 
-            if (old == null) {
-                return null;
-            } else {
-                --keys;
-                final long removed = owner.constantFullSize == VARIABLE_SIZE
-                        ? owner.evaluator.evaluateAll(key, old) + ENTRY_CONSTANT_SIZE
-                        : owner.constantFullSize + ENTRY_CONSTANT_SIZE;
-                size -= removed;
-                /* Decrease traced tree used memory */
-                owner.usedMemory.add(-removed);
-
-                return old;
-            }
+            return old;
         }
 
         /* ***************** */
@@ -2508,6 +2520,15 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 map.put(ceiling.getKey(), child);
 
                 dirty = true;
+
+                /* Size must change while holding the load lock: the node can't be unloaded meanwhile */
+                ++keys;
+                final long added = owner.constantKeySize == VARIABLE_SIZE
+                        ? owner.evaluator.evaluateKey(s) + ENTRY_CONSTANT_SIZE
+                        : owner.constantKeySize + ENTRY_CONSTANT_SIZE;
+                size += added;
+                /* Increase traced tree used memory */
+                owner.usedMemory.add(added);
             } finally {
                 loadLock.unlock();
 
@@ -2516,13 +2537,6 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 }
             }
 
-            ++keys;
-            final long added = owner.constantKeySize == VARIABLE_SIZE
-                    ? owner.evaluator.evaluateKey(s) + ENTRY_CONSTANT_SIZE
-                    : owner.constantKeySize + ENTRY_CONSTANT_SIZE;
-            size += added;
-            /* Increase traced tree used memory */
-            owner.usedMemory.add(added);
             return true;
         }
 
