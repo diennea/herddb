@@ -3355,6 +3355,20 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                                 return true;
                             }
 
+                            /*
+                             * Nothing more in range in the node. The node was the last one: nothing at its right to
+                             * look into.
+                             */
+                            if (rightsep == positiveInfinity) {
+                                return exhausted();
+                            }
+
+                            /*
+                             * The node lock has been released after copying, but jump_right requires a locked node,
+                             * as move_right leaves it. The node could have changed meanwhile, but jump_right moves to
+                             * its right as long as needed starting from any state of the node, like move_right does.
+                             */
+                            lock(node, READ_LOCK);
                         }
 
                         node = jump_right(node, rightsep);
@@ -3382,17 +3396,24 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                     }
 
                     /* We couln't get any more data do cleanup */
-
-                    /* Cleanup: there is no interesting data at right */
-                    rightsep = null;
-                    lastRead = null;
-                    node = null;
-                    current = null;
-
-                    return false;
+                    return exhausted();
 
                 }
             }
+
+            return false;
+        }
+
+        /**
+         * Cleanup when there is no interesting data at right.
+         *
+         * @return {@code false}, there is no next entry
+         */
+        private boolean exhausted() {
+            rightsep = null;
+            lastRead = null;
+            node = null;
+            current = null;
 
             return false;
         }

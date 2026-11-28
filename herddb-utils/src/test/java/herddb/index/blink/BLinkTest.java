@@ -21,6 +21,7 @@
 package herddb.index.blink;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -41,6 +42,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -1145,6 +1147,70 @@ public class BLinkTest {
 
         /* The unloaded right node released exactly the size the split gave it */
         assertEquals(0, blink.getUsedMemory());
+    }
+
+    /**
+     * A scan that has read every entry of a leaf in range goes on checking whether the leaf got more entries in
+     * range from a merge with its right sibling, done while the scan wasn't looking: here the range ends before
+     * the merged entries, so there is nothing more to read in the leaf and the scan has to move on from it to its
+     * right, or stop when nothing is left at its right.
+     */
+    @Test
+    public void testScanAfterMergeAddsNoEntriesInRange() throws Exception {
+        /* After the merge the leaf has a right sibling... */
+        scanAfterMergeAddsNoEntriesInRange(3);
+        /* ... or is the last leaf */
+        scanAfterMergeAddsNoEntriesInRange(2);
+    }
+
+    private static void scanAfterMergeAddsNoEntriesInRange(int leaves) throws Exception {
+
+        BLinkIndexDataStorage<Sized<Long>, Long> storage = new DummyBLinkIndexDataStorage<>();
+
+        try (BLink<Sized<Long>, Long> blink = new BLink<>(4096L, new LongSizeEvaluator(), new RandomPageReplacementPolicy(10_000), storage)) {
+
+            long keys = 0;
+            while (leaves(blink.checkpoint()) < leaves) {
+                blink.insert(Sized.valueOf(keys), keys);
+                ++keys;
+            }
+
+            final Sized<Long> firstLeafRightsep = firstLeaf(blink.checkpoint()).rightsep;
+            final long firstLeafLastKey = firstLeafRightsep.dummy;
+
+            /* Read every entry of the range, all of them in the first leaf */
+            final long rangeEnd = 3L;
+            assertTrue(firstLeafLastKey > rangeEnd);
+            Iterator<Entry<Sized<Long>, Long>> scan = blink.scan(Sized.valueOf(0L), Sized.valueOf(rangeEnd)).iterator();
+            for (long l = 0; l < rangeEnd; l++) {
+                assertEquals(l, (long) scan.next().getValue());
+            }
+
+            /* Delete entries of the first leaf out of range until it merges with its right sibling */
+            long delete = firstLeafLastKey;
+            while (firstLeaf(blink.checkpoint()).rightsep.compareTo(firstLeafRightsep) == 0) {
+                assertTrue("first leaf never merged", delete >= rangeEnd);
+                assertEquals(delete, (long) blink.delete(Sized.valueOf(delete)));
+                --delete;
+            }
+            assertEquals(leaves - 1, leaves(blink.checkpoint()));
+            assertEquals(leaves == 2, firstLeaf(blink.checkpoint()).rightsep.dummy == Long.MAX_VALUE);
+
+            /* The merge brought in entries, but none of them in range */
+            assertFalse(scan.hasNext());
+
+            /* The scan left nothing locked: another thread can still update the leaf */
+            CompletableFuture.runAsync(() -> blink.insert(Sized.valueOf(1L), 2L)).get(30, TimeUnit.SECONDS);
+            assertEquals(2L, (long) blink.search(Sized.valueOf(1L)));
+        }
+    }
+
+    private static long leaves(BLinkMetadata<?> metadata) {
+        return metadata.nodes.stream().filter(n -> n.leaf).count();
+    }
+
+    private static <K> BLinkNodeMetadata<K> firstLeaf(BLinkMetadata<K> metadata) {
+        return metadata.nodes.stream().filter(n -> n.id == metadata.first).findFirst().get();
     }
 
 }
