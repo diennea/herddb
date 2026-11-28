@@ -956,6 +956,13 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
      * node into whose coverset v falls (trivially, n itself). It assumes that
      * no lock is held on n initially, and leaves a lock of the kind specified
      * in rw on the final node.
+     * <p>
+     * A {@code null} v stands for a value lower than any key, so it is never
+     * compared with a right separator: starting from n, only empty nodes are
+     * moved past and the first non empty one is locked and returned. A scan
+     * without lower bound passes it when it has read nothing yet, having no
+     * key to compare.
+     * </p>
      *
      * @param v
      * @param n
@@ -970,7 +977,7 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
         // assume v > leftsep (n)
         lock(n, rw);
 
-        while (n.empty() || n.rightsep().compareTo(v) < 0) { // v > leftsep (n)
+        while (n.empty() || (v != null && n.rightsep().compareTo(v) < 0)) { // v > leftsep (n)
 
             if (n.empty()) {
                 m = n.outlink(); // v > leftsep (n) = leftsep (m)
@@ -3327,7 +3334,14 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
                     if (rightsep != positiveInfinity) {
 
-                        /* Check if new data was added to the node due to merge operations */
+                        /*
+                         * Check if new data was added to the node due to merge operations. lastRead is still null
+                         * if nothing has been read yet (a scan without lower bound with nothing in range in its
+                         * first leaf): move_right then just locks the node again, as it moves only past empty nodes
+                         * and the first leaf is never the one a merge empties. Copying from a null start below reads
+                         * the node from its beginning, which neither skips nor repeats any entry since none has been
+                         * returned yet.
+                         */
                         ResultCouple<K, V> move_right = move_right(lastRead, node, rightsep, READ_LOCK);
                         node = move_right.node;
 

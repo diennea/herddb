@@ -37,6 +37,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -45,10 +46,14 @@ import java.util.Map.Entry;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.LongStream;
 import java.util.stream.Stream;
 import org.junit.Assert;
 import org.junit.Test;
@@ -1203,6 +1208,156 @@ public class BLinkTest {
             CompletableFuture.runAsync(() -> blink.insert(Sized.valueOf(1L), 2L)).get(30, TimeUnit.SECONDS);
             assertEquals(2L, (long) blink.search(Sized.valueOf(1L)));
         }
+    }
+
+    /**
+     * A scan with no lower bound starts from the first leaf. When that leaf has no entries in range and is not the
+     * last leaf, the scan has to look at its right before finding out that nothing is left in range, having read
+     * nothing yet: it must neither fail nor leave the first leaf locked.
+     */
+    @Test
+    public void testScanWithoutLowerBoundBelowEveryKey() throws Exception {
+
+        BLinkIndexDataStorage<Sized<Long>, Long> storage = new DummyBLinkIndexDataStorage<>();
+
+        try (BLink<Sized<Long>, Long> blink = new BLink<>(2048L, new LongSizeEvaluator(), new RandomPageReplacementPolicy(10_000), storage)) {
+
+            final long firstKey = 100;
+            final long lastKey = 400;
+            for (long l = firstKey; l < lastKey; l++) {
+                blink.insert(Sized.valueOf(l), l);
+            }
+
+            /* Several leaves: the first one has a right sibling */
+            assertTrue(leaves(blink.checkpoint()) > 2);
+
+            final Sized<Long> below = Sized.valueOf(firstKey / 2);
+            final Sized<Long> first = Sized.valueOf(firstKey);
+
+            assertScanLeavesNothingLocked(blink, () -> blink.scan(null, below), Collections.emptyList());
+            assertScanLeavesNothingLocked(blink, () -> blink.scan(null, below, false), Collections.emptyList());
+            assertScanLeavesNothingLocked(blink, () -> blink.scan(null, below, true), Collections.emptyList());
+            /* The upper bound is the first key, excluded */
+            assertScanLeavesNothingLocked(blink, () -> blink.scan(null, first), Collections.emptyList());
+            assertScanLeavesNothingLocked(blink, () -> blink.scan(null, first, false), Collections.emptyList());
+            /* The upper bound is the first key, included */
+            assertScanLeavesNothingLocked(blink, () -> blink.scan(null, first, true), Collections.singletonList(firstKey));
+        }
+    }
+
+    /**
+     * A scan with no lower bound whose range spans several leaves returns every entry in range exactly once, in
+     * order.
+     */
+    @Test
+    public void testScanWithoutLowerBoundSpanningSeveralLeaves() throws Exception {
+
+        BLinkIndexDataStorage<Sized<Long>, Long> storage = new DummyBLinkIndexDataStorage<>();
+
+        try (BLink<Sized<Long>, Long> blink = new BLink<>(2048L, new LongSizeEvaluator(), new RandomPageReplacementPolicy(10_000), storage)) {
+
+            final long firstKey = 100;
+            final long lastKey = 400;
+            for (long l = firstKey; l < lastKey; l++) {
+                blink.insert(Sized.valueOf(l), l);
+            }
+
+            BLinkMetadata<Sized<Long>> metadata = blink.checkpoint();
+            assertTrue(leaves(metadata) > 2);
+
+            /* Beyond the end of the first leaf */
+            final long end = 300;
+            assertTrue(firstLeaf(metadata).rightsep.dummy < end);
+
+            assertScanLeavesNothingLocked(blink, () -> blink.scan(null, Sized.valueOf(end)), range(firstKey, end));
+            assertScanLeavesNothingLocked(blink, () -> blink.scan(null, Sized.valueOf(end), false), range(firstKey, end));
+            assertScanLeavesNothingLocked(blink, () -> blink.scan(null, Sized.valueOf(end), true), range(firstKey, end + 1));
+            assertScanLeavesNothingLocked(blink, () -> blink.scan(null, null), range(firstKey, lastKey));
+            assertScanLeavesNothingLocked(blink, () -> blink.scan(null, Sized.valueOf(lastKey)), range(firstKey, lastKey));
+        }
+    }
+
+    /**
+     * A scan with no lower bound that found nothing in range in the first leaf finds out later that the leaf has
+     * merged with its right sibling meanwhile: it must look again into the leaf, having read nothing yet, and go
+     * on to its right.
+     */
+    @Test
+    public void testScanWithoutLowerBoundAfterMerge() throws Exception {
+
+        BLinkIndexDataStorage<Sized<Long>, Long> storage = new DummyBLinkIndexDataStorage<>();
+
+        try (BLink<Sized<Long>, Long> blink = new BLink<>(4096L, new LongSizeEvaluator(), new RandomPageReplacementPolicy(10_000), storage)) {
+
+            final long firstKey = 100;
+            long keys = firstKey;
+            while (leaves(blink.checkpoint()) < 3) {
+                blink.insert(Sized.valueOf(keys), keys);
+                ++keys;
+            }
+
+            final Sized<Long> firstLeafRightsep = firstLeaf(blink.checkpoint()).rightsep;
+
+            /* The scan reads the first leaf as soon as it is created, finding nothing in range */
+            final long end = firstKey / 2;
+            Iterator<Entry<Sized<Long>, Long>> scan = blink.scan(null, Sized.valueOf(end)).iterator();
+
+            /* Delete entries of the first leaf until it merges with its right sibling */
+            long delete = firstLeafRightsep.dummy;
+            while (firstLeaf(blink.checkpoint()).rightsep.compareTo(firstLeafRightsep) == 0) {
+                assertTrue("first leaf never merged", delete >= firstKey);
+                assertEquals(delete, (long) blink.delete(Sized.valueOf(delete)));
+                --delete;
+            }
+            assertEquals(2, leaves(blink.checkpoint()));
+
+            assertFalse(scan.hasNext());
+
+            /* The scan left nothing locked: another thread can still update the first leaf */
+            CompletableFuture.runAsync(() -> blink.insert(Sized.valueOf(0L), 0L)).get(30, TimeUnit.SECONDS);
+            assertEquals(0L, (long) blink.search(Sized.valueOf(0L)));
+        }
+    }
+
+    /**
+     * Runs the scan to its end and checks the values it returns, then checks that the scan left nothing locked
+     * by inserting and deleting a key lower than every other key, which lands in the first leaf, from another
+     * thread: a lock left on the first leaf would make it wait forever, so it fails after a timeout instead.
+     */
+    private static void assertScanLeavesNothingLocked(BLink<Sized<Long>, Long> blink,
+            Supplier<Stream<Entry<Sized<Long>, Long>>> scan, List<Long> expected) throws Exception {
+
+        List<Long> values = null;
+        Throwable scanError = null;
+        try {
+            values = scan.get().map(Entry::getValue).collect(Collectors.toList());
+        } catch (Throwable t) {
+            scanError = t;
+        }
+
+        final Sized<Long> lowest = Sized.valueOf(-1L);
+        try {
+            CompletableFuture.runAsync(() -> {
+                blink.insert(lowest, -1L);
+                blink.delete(lowest);
+            }).get(30, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            AssertionError error = new AssertionError("the scan left the first leaf locked", e);
+            if (scanError != null) {
+                error.addSuppressed(scanError);
+            }
+            throw error;
+        }
+
+        if (scanError != null) {
+            throw new AssertionError("the scan failed", scanError);
+        }
+
+        assertEquals(expected, values);
+    }
+
+    private static List<Long> range(long from, long to) {
+        return LongStream.range(from, to).boxed().collect(Collectors.toList());
     }
 
     private static long leaves(BLinkMetadata<?> metadata) {
