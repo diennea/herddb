@@ -44,6 +44,10 @@ public abstract class KeyToPageIndexTest {
 
     abstract KeyToPageIndex createIndex();
 
+    /**
+     * Memory an empty, just started index accounts as used by its own structure.
+     */
+    abstract long expectedEmptyUsedMemory();
 
     @Test
     public void getUsedMemory() {
@@ -56,7 +60,7 @@ public abstract class KeyToPageIndexTest {
 
             /* An empty index could still use some memory for its own structure (like an empty tree root) */
             final long emptyUsedMemory = index.getUsedMemory();
-            Assert.assertTrue(emptyUsedMemory >= 0);
+            Assert.assertEquals(expectedEmptyUsedMemory(), emptyUsedMemory);
 
             /* Test put */
             index.put(key, 1L);
