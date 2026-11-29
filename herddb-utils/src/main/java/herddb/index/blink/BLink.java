@@ -480,6 +480,25 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
          */
         if (node != null) {
             node.unload(true, false);
+        } else {
+            logUnloadOfUnknownNode(pageId);
+        }
+    }
+
+    /**
+     * Logs a request to unload a node that is not in nodes knowledge.
+     * <p>
+     * It is expected when a deferred unload runs after the node has been dropped, and the request is then
+     * correctly ignored, as node ids are never reused. It is logged anyway because the same branch would hide a
+     * request for a node id this tree never allocated, which would be a bug in the caller.
+     * </p>
+     *
+     * @param pageId id of the node to unload
+     */
+    private void logUnloadOfUnknownNode(long pageId) {
+        if (LOGGER.isLoggable(Level.FINE)) {
+            LOGGER.log(Level.FINE, "ignoring unload of node {0}, not known to the tree (already dropped, or never "
+                    + "allocated if not lower than the next node id {1})", new Object[]{Long.toString(pageId), Long.toString(nextID.get())});
         }
     }
 
@@ -504,6 +523,7 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
             /* Node already dropped from nodes knowledge, and unloaded by whoever dropped it */
             if (node == null) {
+                logUnloadOfUnknownNode(unload.pageId);
                 return true;
             }
 
