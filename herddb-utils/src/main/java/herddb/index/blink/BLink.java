@@ -2089,10 +2089,16 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
              *
              * 2) avoid an unloading racing condition while checkpointing (concurrent unload attempt on pages
              * unfortunately already removed from nodes knowledge)
+             *
+             * Unload it even if the policy didn't know it anymore: the policy could have already chosen it as an
+             * eviction victim, leaving its unload to a thread that hasn't performed it yet. That deferred unload
+             * would flush the now empty node to a new page for nothing, and until then the node would stay loaded
+             * and accounted. Unloaded here, without flushing, the deferred unload finds it not loaded and does
+             * nothing. Only the tree locks of both nodes are held here, no load lock: the load lock of right is
+             * taken after its tree lock, as everywhere else.
              */
-            if (owner.policy.remove(right)) {
-                right.unload(false, false);
-            }
+            owner.policy.remove(right);
+            right.unload(false, false);
 
             // the previous value of the rightmost separator in l is returned.
             return half_merge;

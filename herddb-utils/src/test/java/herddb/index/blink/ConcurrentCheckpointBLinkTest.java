@@ -556,6 +556,17 @@ public class ConcurrentCheckpointBLinkTest {
             this.delegate = delegate;
         }
 
+        /**
+         * Removes the given page from the policy, as when the policy picks it as a victim, without unloading it.
+         *
+         * @return the victim metadata, to unload it later
+         */
+        Page.Metadata evict(long pageId) {
+            Page<?> page = pages.get(pageId);
+            Assert.assertTrue("page " + pageId + " not known to the policy", delegate.remove(page));
+            return new Page.Metadata(page.owner, page.pageId);
+        }
+
         List<Page.Metadata> evictAll() {
             List<Page.Metadata> victims = new ArrayList<>();
             for (Page<?> page : pages.values()) {
@@ -666,6 +677,84 @@ public class ConcurrentCheckpointBLinkTest {
         }
 
         return blink.getUsedMemory();
+    }
+
+    /**
+     * A node emptied by a merge must be unloaded by the merge itself, even if the policy has already chosen it as an
+     * eviction victim and the thread that received it has not unloaded it yet: otherwise it stays loaded and
+     * accounted as used memory until that late unload, which then flushes the empty node to a new page for nothing.
+     * <p>
+     * Every entry takes 58 bytes and a node 408 bytes more: with 1024 bytes pages the root leaf splits when it gets
+     * its eleventh entry, keeping six of them, and merges with its right sibling when it is left with just one.
+     * </p>
+     */
+    @Test
+    public void unloadOfEvictedNodeEmptiedByMerge() throws Exception {
+
+        /* Same run without any pending eviction, as a reference */
+        long[] reference = runMergeOfEvictedNode(false);
+        long[] pending = runMergeOfEvictedNode(true);
+
+        Assert.assertEquals("memory accounted after the merge", reference[0], pending[0]);
+        Assert.assertEquals("memory released by the late unload of the emptied node", 0, pending[1]);
+        Assert.assertEquals("pages written by the late unload of the emptied node", 0, pending[2]);
+        Assert.assertEquals("memory accounted once the tree is closed", 0, pending[3]);
+    }
+
+    /**
+     * Splits the root leaf, then deletes keys from the left leaf until it merges with its right sibling.
+     *
+     * @param pendingUnload if {@code true} the right sibling is turned into an eviction victim before the merge, and
+     *                      unloaded only after it
+     * @return the memory accounted after the merge, the memory released and the pages written by the late unload,
+     * and the memory still accounted once the tree is closed
+     */
+    private static long[] runMergeOfEvictedNode(boolean pendingUnload) throws Exception {
+
+        BLinkTest.DummyBLinkIndexDataStorage<Long, Long> storage = new BLinkTest.DummyBLinkIndexDataStorage<>();
+        DeferredEvictionPolicy policy = new DeferredEvictionPolicy(new ClockProPolicy(10_000));
+
+        long[] result = new long[4];
+        BLink<Long, Long> blink = new BLink<>(1024L, LongSizeEvaluator.INSTANCE, policy, storage);
+        try {
+
+            /* The root leaf is node 1, its split allocates node 2 as its right sibling: 1..6 and 7..11 */
+            for (long key = 1; key <= 11; ++key) {
+                blink.insert(key, key);
+            }
+            final long rightNodeId = 2L;
+
+            Page.Metadata victim = pendingUnload ? policy.evict(rightNodeId) : null;
+
+            /* The left leaf, left with 6 only, absorbs its right sibling */
+            for (long key = 1; key <= 5; ++key) {
+                Assert.assertEquals(Long.valueOf(key), blink.delete(key));
+            }
+
+            /* Measured before any checkpoint, which would unload the emptied node anyway while dropping it */
+            result[0] = blink.getUsedMemory();
+
+            /* The thread that received the victim finally unloads it */
+            if (victim != null) {
+                long pages = storage.newPageId.get();
+                victim.owner.unload(victim.pageId);
+                result[1] = result[0] - blink.getUsedMemory();
+                result[2] = storage.newPageId.get() - pages;
+            }
+
+            /* The merge did happen: a single leaf is left */
+            Assert.assertEquals(1, blink.checkpoint().nodes.stream().filter(n -> n.leaf).count());
+
+            for (long key = 1; key <= 11; ++key) {
+                Assert.assertEquals(key <= 5 ? null : Long.valueOf(key), blink.search(key));
+            }
+
+        } finally {
+            blink.close();
+        }
+
+        result[3] = blink.getUsedMemory();
+        return result;
     }
 
     /**
