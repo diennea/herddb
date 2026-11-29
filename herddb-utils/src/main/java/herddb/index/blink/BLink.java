@@ -51,6 +51,7 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Lock;
@@ -560,6 +561,7 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
     public BLinkMetadata<K> checkpoint() throws IOException {
 
         final List<BLinkNodeMetadata<K>> metadatas = new LinkedList<>();
+        int unlinked = 0;
         for (Node<K, V> node : nodes.values()) {
 
             /*
@@ -600,6 +602,10 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 unlock(node, READ_LOCK);
             }
 
+            if (node.linkState == Node.UNLINKED) {
+                ++unlinked;
+            }
+
             BLinkNodeMetadata<K> metadata = node.checkpoint();
 
             metadatas.add(metadata);
@@ -607,6 +613,16 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
             if (LOGGER.isLoggable(Level.FINER)) {
                 LOGGER.log(Level.FINER, "node {0} has {1} keys at checkpoint", new Object[]{metadata.id, metadata.keys});
             }
+        }
+
+        if (unlinked > 0) {
+            /*
+             * A split whose link in the level above has not been added: some update is still running, or its
+             * maintenance was interrupted by an error. The node is reachable through the rightlink of its left
+             * sibling, but once restored from this checkpoint it would be believed linked.
+             */
+            LOGGER.log(Level.WARNING, "checkpoint found {0} nodes still waiting for the link from the level above: "
+                    + "checkpoint requires that no update is running", unlinked);
         }
 
         lock_anchor(READ_LOCK);
@@ -1069,14 +1085,19 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
             sib = n.rightlink();
 
+            final boolean cancelled;
             lock(sib, WRITE_LOCK);
             try {
                 sep = n.half_merge(sib);
+                cancelled = sib.cancel_link();
             } finally {
                 unlock(sib, WRITE_LOCK);
             }
 
-            spawn(() -> ascend(REMOVE_TASK, sep, sib, atheight + 1, clone(descent), maintenance), maintenance);
+            /* A link never added (and now never to be added) has nothing to remove */
+            if (!cancelled) {
+                spawn(() -> ascend(REMOVE_TASK, sep, sib, atheight + 1, clone(descent), maintenance), maintenance);
+            }
 
             /* Having merged a node we could potentially lower the root or shrink it too much to be effective, run a
              * critic check */
@@ -1207,18 +1228,31 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
         if (t == ADD_TASK) {
             return n.add_link(sep, child);
         } else {
+            if (child.linkState == Node.CANCELLED) {
+                /*
+                 * Defensive: a removal is never queued for a node whose link has been cancelled, since the
+                 * cancellation happens when it is emptied by the merge that would have queued the removal. Its link
+                 * was never added and never will be: there is nothing to remove.
+                 */
+                return true;
+            }
             if (n.rightsep().equals(sep)) {
                 // the downlink to be removed is in n's right neighbor.
                 sib = n.rightlink(); // rightsep(n) = sep < +inf, thus rightlink(n)<>nil
+                final boolean cancelled;
                 lock(sib, WRITE_LOCK);
                 try {
                     newsep = n.half_merge(sib); // newsep = sep
+                    cancelled = sib.cancel_link();
                 } catch (IOException ex) {
                     throw new UncheckedIOException("failed to remove link from " + n.pageId + " to " + sib.pageId, ex);
                 } finally {
                     unlock(sib, WRITE_LOCK);
                 }
-                spawn(() -> ascend(REMOVE_TASK, newsep, sib, atheight + 1, clone(descent), maintenance), maintenance);
+                /* A link never added (and now never to be added) has nothing to remove */
+                if (!cancelled) {
+                    spawn(() -> ascend(REMOVE_TASK, newsep, sib, atheight + 1, clone(descent), maintenance), maintenance);
+                }
             }
             return n.remove_link(sep, child);
         }
@@ -1904,6 +1938,55 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
         Node<X, Y> rightlink;
 
+        /**
+         * {@link #linkState}: the node has a downlink in the level above, or doesn't need one. Every node not created
+         * by a split starts in this state: roots (a node that stops being the root through a grow gets its downlink
+         * from the new root at once) and nodes restored from checkpoint metadata, which is taken while no update is
+         * running, so that every split has had its link added.
+         */
+        static final int LINKED = 0;
+
+        /**
+         * {@link #linkState}: the node has been created by a split and the link to it in the level above has not been
+         * added yet.
+         */
+        static final int UNLINKED = 1;
+
+        /**
+         * {@link #linkState}: the node has been emptied by a merge while its link was still to be added. The pending
+         * add of its link adds nothing, and no removal of the link is queued for it.
+         */
+        static final int CANCELLED = 2;
+
+        @SuppressWarnings("rawtypes")
+        private static final AtomicIntegerFieldUpdater<Node> LINK_STATE =
+                AtomicIntegerFieldUpdater.newUpdater(Node.class, "linkState");
+
+        /**
+         * State of the downlink to this node in the level above: {@link #LINKED}, {@link #UNLINKED} or
+         * {@link #CANCELLED}.
+         * <p>
+         * The paper (footnote 4, p. 7) holds that an add-link fails, finding its separator already present, only
+         * while the remove-link of an older node with the same separator is late, which in turn waits only for an
+         * add-link of that older node. It misses a case: a node n splits at s creating n1, whose add-link is late; n
+         * absorbs n1 again in a merge, whose remove-link waits for that add-link; n then splits at s again creating
+         * n2, whose add-link succeeds. Now the add-link of n1 finds s present forever, and the remove-link of n1
+         * never finds the link it waits for: both retry forever.
+         * </p>
+         * <p>
+         * A node created by a split is {@link #UNLINKED} until its add-link adds the link. If a merge empties it
+         * first, the merge (still holding the node write lock) turns it {@link #CANCELLED} and queues no
+         * remove-link, and the add-link adds nothing. Either the add-link or the merge wins, atomically: the
+         * add-link links the node only moving it from {@link #UNLINKED} to {@link #LINKED}. So a remove-link is only
+         * ever queued for a node whose link has already been added, and an add-link that finds its separator
+         * present waits only for the remove-link of an older node, queued before it: no wait can close a cycle.
+         * </p>
+         * <p>
+         * Kept in memory only: it is not part of the checkpoint metadata, which is taken while no update is running.
+         * </p>
+         */
+        volatile int linkState = LINKED;
+
         boolean loaded;
 
         volatile boolean dirty;
@@ -1999,6 +2082,16 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
         Node<X, Y> rightlink() {
             return rightlink;
+        }
+
+        /**
+         * Cancels the link to this node, just emptied by a merge, if it has not been added yet. Must be invoked while
+         * holding the node write lock, right after the merge.
+         *
+         * @return {@code true} if the link was still to be added: it will never be, and there is nothing to remove
+         */
+        boolean cancel_link() {
+            return LINK_STATE.compareAndSet(this, UNLINKED, CANCELLED);
         }
 
         /**
@@ -2129,6 +2222,9 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
          */
         @SuppressWarnings("unchecked")
         X half_split(Node<X, Y> right) throws IOException {
+
+            /* The new node will have no downlink until its add-link: mark it before making it reachable */
+            right.linkState = UNLINKED;
 
             // the rightlink of new is directed to the target of the rightlink of n
             right.rightlink = rightlink;
@@ -2556,16 +2652,39 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
          * The smallest index = i such that si >= s identified. If si = s, the
          * operation returns false. Otherwise, it changes the sequence in parent
          * to (.., pi,s,child,si,...) and returns true.
+         * <p>
+         * If the link to child has been cancelled (child emptied by a merge
+         * before its link was added) nothing is added and true is returned.
+         * </p>
          */
         boolean add_link(X s, Node<X, Y> child) throws IOException {
 
             /* No other nodes currently loaded and can't require to unload itself */
             final LockAndUnload<X, Y> loadLock = loadAndLock(true);
             try {
+                /*
+                 * Checked before looking for s: s could be present just because, once child was merged away, its
+                 * left sibling split at s again and the link to the new node was added. Waiting for s to go away
+                 * would then wait forever.
+                 */
+                if (child.linkState == CANCELLED) {
+                    return true;
+                }
+
                 final Entry<X, Object> ceiling = map.ceilingEntry(s);
 
                 if (ceiling.getKey().compareTo(s) == 0) {
                     return false;
+                }
+
+                if (!LINK_STATE.compareAndSet(child, UNLINKED, LINKED)) {
+                    /* Cancelled meanwhile by a merge, which doesn't hold this node lock */
+                    if (child.linkState == CANCELLED) {
+                        return true;
+                    }
+                    throw new IllegalStateException("adding the link with separator " + s + " to node " + child.pageId
+                            + " in node " + pageId + ", but its link is not waiting to be added (state "
+                            + child.linkState + ")");
                 }
 
                 /* First add new */

@@ -31,15 +31,24 @@ import herddb.utils.SystemInstrumentation;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 import org.junit.After;
@@ -70,24 +79,26 @@ public class BLinkConcurrentMaintenanceTest {
     }
 
     /**
-     * Holds a given thread at its first maintenance task until released, and signals when any of the observed threads
-     * reaches its first maintenance task.
+     * Holds a given thread right before its n-th maintenance task until released, and signals when another observed
+     * thread reaches its first maintenance task.
      */
     private static final class MaintenanceGate extends SystemInstrumentation.SingleInstrumentationPointListener {
 
         private final Thread held;
+        private final int heldTask;
         private final Thread observed;
 
-        private final AtomicBoolean heldDone = new AtomicBoolean();
+        private final AtomicInteger heldTasks = new AtomicInteger();
         private final AtomicBoolean observedDone = new AtomicBoolean();
 
         final CountDownLatch heldReached = new CountDownLatch(1);
         final CountDownLatch observedReached = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);
 
-        MaintenanceGate(Thread held, Thread observed) {
+        MaintenanceGate(Thread held, int heldTask, Thread observed) {
             super(BLink.MAINTENANCE_TASK_INSTRUMENTATION_POINT);
             this.held = held;
+            this.heldTask = heldTask;
             this.observed = observed;
         }
 
@@ -97,7 +108,7 @@ public class BLinkConcurrentMaintenanceTest {
             if (current == observed && observedDone.compareAndSet(false, true)) {
                 observedReached.countDown();
             }
-            if (current == held && heldDone.compareAndSet(false, true)) {
+            if (current == held && heldTasks.incrementAndGet() == heldTask) {
                 heldReached.countDown();
                 if (!release.await(TIMEOUT_SECONDS * 4, TimeUnit.SECONDS)) {
                     throw new IllegalStateException("held thread never released");
@@ -262,7 +273,7 @@ public class BLinkConcurrentMaintenanceTest {
             AtomicReference<Throwable> error = new AtomicReference<>();
             Thread a = worker("A", error, () -> delete(blink, 340));
             Thread b = worker("B", error, () -> insert(blink, 365));
-            MaintenanceGate gate = new MaintenanceGate(a, null);
+            MaintenanceGate gate = new MaintenanceGate(a, 1, null);
             SystemInstrumentation.addListener(gate);
 
             a.start();
@@ -293,6 +304,208 @@ public class BLinkConcurrentMaintenanceTest {
             List<Long> leafRightsepsAfter = leavesInOrder(blink.checkpoint()).stream().map(n -> n.rightsep.dummy).collect(Collectors.toList());
             assertEquals(range(50, 400, 50), leafRightsepsAfter.subList(0, 8));
         }
+    }
+
+    /**
+     * A node created by a split and merged back before its link has been added in the level above must not leave
+     * its add-link and remove-link retrying forever. Lanin and Shasha (footnote 4, p. 7) hold that an add-link finds
+     * its separator already present only while the remove-link of an older node with the same separator is late; but
+     * here the separator is present because the same node split again at the same separator, and the remove-link
+     * waits for the very add-link that waits for it.
+     * <p>
+     * Leaves of five keys: 10..50, 60..100, 110..150 and 160..200, under the root. L is the leaf 60..100.
+     * </p>
+     * <ol>
+     * <li>61..63 are inserted in L, then thread T1 inserts 64: L splits at 64 creating N1 (70..100), and T1 is held
+     * before adding the link to N1.</li>
+     * <li>60..62 are deleted, then thread T2 deletes 63: L, left with 64 only, absorbs N1. N1 was never linked, so no
+     * removal of its link is queued, and T2 finishes.</li>
+     * <li>60..63 are inserted again: L splits at 64 again creating N2, and its link is added at once.</li>
+     * <li>T1 is released: the link to N1, merged away, is not added.</li>
+     * </ol>
+     */
+    @Test
+    public void testLinkOfASplitMergedBackIsNotAdded() throws Exception {
+
+        try (BLink<Sized<Long>, Long> blink = newTree()) {
+
+            TreeSet<Long> expected = new TreeSet<>(range(10, 200, 10));
+            expected.forEach(k -> insert(blink, k));
+            assertEquals(Arrays.asList(50L, 100L, 150L), leavesInOrder(blink.checkpoint()).stream()
+                    .map(n -> n.rightsep.dummy).collect(Collectors.toList()).subList(0, 3));
+
+            for (long key = 61; key <= 63; ++key) {
+                insert(blink, key);
+            }
+
+            AtomicReference<Throwable> error = new AtomicReference<>();
+            Thread t1 = worker("T1", error, () -> insert(blink, 64));
+            Thread t2 = worker("T2", error, () -> delete(blink, 63));
+            MaintenanceGate gate = new MaintenanceGate(t1, 1, t2);
+            SystemInstrumentation.addListener(gate);
+
+            t1.start();
+            await(gate.heldReached, "T1 split L");
+
+            for (long key = 60; key <= 62; ++key) {
+                delete(blink, key);
+            }
+
+            /* T2 has merged when it reaches its maintenance (or has finished) */
+            t2.start();
+            await(gate.observedReached, "T2 merged L and N1");
+
+            for (long key = 60; key <= 63; ++key) {
+                insert(blink, key);
+            }
+            expected.addAll(Arrays.asList(60L, 61L, 62L, 63L, 64L));
+
+            gate.release.countDown();
+            join(t1);
+            join(t2);
+            assertNull(error.get());
+
+            assertTree(blink, expected);
+
+            /* L split at 64 again */
+            assertEquals(Arrays.asList(50L, 64L, 100L, 150L), leavesInOrder(blink.checkpoint()).stream()
+                    .map(n -> n.rightsep.dummy).collect(Collectors.toList()).subList(0, 4));
+        }
+    }
+
+    /**
+     * The same holds for an inner node merged back, while its link is still to be added, by the merge a remove-link
+     * performs first when its separator is the right separator of the node it found (footnote 4, p. 7): no removal of
+     * the link to the inner node must be queued, otherwise the remove-link that queued it waits for the add-link.
+     * <p>
+     * Leaves of five keys: 10..50, 60..100 and so on up to 600, under the root, which then has twelve children.
+     * </p>
+     * <ol>
+     * <li>Thread H inserts 610..640: the last leaf splits and its link makes the root split at 350 into P (seven
+     * leaves) and Q, and H is held before adding the link to Q in a new root.</li>
+     * <li>310..330 are deleted, then thread D deletes 340: the leaf 310..350, left with 350 only, absorbs its right
+     * sibling 360..400, the first child of Q. The removal of its link finds 350 as the right separator of P, so P
+     * absorbs Q first. Q was never linked: D finishes without waiting for H.</li>
+     * <li>H is released: the link to Q, merged away, is not added.</li>
+     * </ol>
+     */
+    @Test
+    public void testLinkOfAnInnerNodeMergedBackByARemoveLinkIsNotAdded() throws Exception {
+
+        try (BLink<Sized<Long>, Long> blink = newTree()) {
+
+            TreeSet<Long> expected = new TreeSet<>(range(10, 600, 10));
+            expected.forEach(k -> insert(blink, k));
+            BLinkMetadata<Sized<Long>> metadata = blink.checkpoint();
+            assertEquals(2, metadata.topheight);
+            assertEquals(12, leavesInOrder(metadata).size());
+
+            for (long key = 610; key <= 630; key += 10) {
+                insert(blink, key);
+                expected.add(key);
+            }
+
+            AtomicReference<Throwable> error = new AtomicReference<>();
+            Thread h = worker("H", error, () -> insert(blink, 640));
+            Thread d = worker("D", error, () -> delete(blink, 340));
+            /* The first task adds the link to the new leaf and splits the root, the second adds the link to Q */
+            MaintenanceGate gate = new MaintenanceGate(h, 2, null);
+            SystemInstrumentation.addListener(gate);
+
+            h.start();
+            await(gate.heldReached, "H split the root");
+            expected.add(640L);
+            assertEquals(2, innerNodes(blink));
+
+            for (long key = 310; key <= 330; key += 10) {
+                delete(blink, key);
+                expected.remove(key);
+            }
+
+            d.start();
+            join(d);
+            expected.remove(340L);
+            assertEquals("H released too early", 1, gate.release.getCount());
+
+            gate.release.countDown();
+            join(h);
+            assertNull(error.get());
+
+            assertTree(blink, expected);
+        }
+    }
+
+    /**
+     * A checkpoint must find every split linked, as it requires that no update is running: if it finds a node still
+     * waiting for its link it logs a warning, since once restored the node would be believed linked.
+     */
+    @Test
+    public void testCheckpointWarnsAboutSplitsWaitingForTheirLink() throws Exception {
+
+        Logger logger = Logger.getLogger(BLink.class.getName());
+        List<LogRecord> warnings = new CopyOnWriteArrayList<>();
+        Handler handler = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                if (record.getLevel() == Level.WARNING) {
+                    warnings.add(record);
+                }
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        logger.addHandler(handler);
+
+        try (BLink<Sized<Long>, Long> blink = newTree()) {
+
+            range(10, 200, 10).forEach(k -> insert(blink, k));
+            blink.checkpoint();
+            assertEquals(0, warnings.size());
+
+            AtomicReference<Throwable> error = new AtomicReference<>();
+            Thread t = worker("T", error, () -> {
+                for (long key = 61; key <= 64; ++key) {
+                    insert(blink, key);
+                }
+            });
+            MaintenanceGate gate = new MaintenanceGate(t, 1, null);
+            SystemInstrumentation.addListener(gate);
+
+            t.start();
+            await(gate.heldReached, "T split a leaf");
+
+            /* Breaks the checkpoint requirement on purpose: T has not completed its insert */
+            blink.checkpoint();
+            assertEquals(1, warnings.size());
+            assertEquals(1, warnings.get(0).getParameters()[0]);
+
+            gate.release.countDown();
+            join(t);
+            assertNull(error.get());
+
+            blink.checkpoint();
+            assertEquals(1, warnings.size());
+        } finally {
+            logger.removeHandler(handler);
+        }
+    }
+
+    private static long innerNodes(BLink<?, ?> blink) throws ReflectiveOperationException {
+        @SuppressWarnings("unchecked")
+        Map<Long, Object> nodes = (Map<Long, Object>) field(blink, "nodes");
+        long inner = 0;
+        for (Object node : nodes.values()) {
+            if (!(Boolean) field(node, "leaf") && field(node, "outlink") == null) {
+                ++inner;
+            }
+        }
+        return inner;
     }
 
     /* ************************* */
@@ -342,6 +555,7 @@ public class BLinkConcurrentMaintenanceTest {
         int topheight = (Integer) field(anchor, "topheight");
         long keys = 0;
         List<Object> previousDownlinks = null;
+        Set<Object> walked = Collections.newSetFromMap(new IdentityHashMap<>());
 
         for (int height = topheight; height >= 1; --height) {
 
@@ -358,6 +572,7 @@ public class BLinkConcurrentMaintenanceTest {
 
                 String id = "h" + height + " node " + field(node, "pageId");
                 levelNodes.add(node);
+                walked.add(node);
 
                 if (field(node, "outlink") != null) {
                     return id + " is empty but reachable through rightlinks";
@@ -450,7 +665,38 @@ public class BLinkConcurrentMaintenanceTest {
             return "leaves hold " + keys + " keys but the tree size is " + blink.size();
         }
 
+        /* Every split has had its link added (a node emptied before it was linked is cancelled instead) */
+        Integer linked = linkState(blink, "LINKED");
+        for (Object node : nodes.values()) {
+            if (field(node, "outlink") == null) {
+                if (!walked.contains(node)) {
+                    return "node " + field(node, "pageId") + " is not empty but not reachable on its level";
+                }
+                if (linked != null && !linked.equals(field(node, "linkState"))) {
+                    return "node " + field(node, "pageId") + " has link state " + field(node, "linkState");
+                }
+            }
+        }
+
         return null;
+    }
+
+    /**
+     * A link state constant of the tree nodes, {@code null} if nodes have no link state.
+     */
+    private static Integer linkState(BLink<?, ?> blink, String name) throws ReflectiveOperationException {
+        for (Class<?> c : BLink.class.getDeclaredClasses()) {
+            if (c.getSimpleName().equals("Node")) {
+                try {
+                    Field f = c.getDeclaredField(name);
+                    f.setAccessible(true);
+                    return (Integer) f.get(null);
+                } catch (NoSuchFieldException e) {
+                    return null;
+                }
+            }
+        }
+        throw new IllegalStateException("no Node class");
     }
 
     private static List<Object> ids(List<Object> nodes) throws ReflectiveOperationException {
