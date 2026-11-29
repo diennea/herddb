@@ -125,6 +125,13 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
     static final String JUMP_RIGHT_UNLOCKED_INSTRUMENTATION_POINT = "blink.scan.jumpRight.unlocked";
 
     /**
+     * {@link SystemInstrumentation} point reached by an insert or delete right before running each maintenance task
+     * it has queued (adding or removing a link in the level above a split or merged node, or running the critic):
+     * at this point the thread holds no lock at all.
+     */
+    static final String MAINTENANCE_TASK_INSTRUMENTATION_POINT = "blink.maintenance.task";
+
+    /**
      * Size value for {@link #constantKeySize} {@link #constantValueSize} and {@link #constantFullSize}
      * to signal that size isn't constant.
      *
@@ -1281,7 +1288,7 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
             /*
              * Just to avoid "The local variable n may not have been initialized" at last move_right.
              *
-             * If there isn't descent ubleftsep is +inf then the check ubleftsep.comparteTo(v) > 0 will always
+             * If there isn't descent ubleftsep is +inf then the check ubleftsep.compareTo(v) >= 0 will always
              * be true and a root will be retrieved
              */
             n = null;
@@ -1293,7 +1300,14 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
             ubleftsep = pop.ubleftsep;
         }
 
-        if (ubleftsep.compareTo(v) > 0) { // invert the check ubleftsep isn't always a K
+        /*
+         * The paper's test is "v <= ubleftsep", written inverted because ubleftsep isn't always a K. Equality must
+         * force a new descent too: ubleftsep is just an upper bound on leftsep(n), so with v = ubleftsep v could be
+         * equal to leftsep(n) and then fall in the coverset of the left neighbor of n, not in the coverset of n
+         * (coversets are left open). Moving right from n would never get back there, and adding the separator v in
+         * n would repeat in n the separator its left neighbor ends with.
+         */
+        if (ubleftsep.compareTo(v) >= 0) {
             // a new descent from the top must be made
             lock_anchor(READ_LOCK);
             if (anchor.topheight < toheight) {
@@ -1468,6 +1482,7 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
     private void handleMainenance(Queue<CriticJob> maintenance) {
         try {
             while (!maintenance.isEmpty()) {
+                SystemInstrumentation.instrumentationPoint(MAINTENANCE_TASK_INSTRUMENTATION_POINT);
                 maintenance.poll().execute();
             }
         } catch (IOException ex) {
