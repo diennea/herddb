@@ -26,6 +26,7 @@ import herddb.core.PageReplacementPolicy;
 import herddb.index.blink.BLinkMetadata.BLinkNodeMetadata;
 import herddb.utils.BooleanHolder;
 import herddb.utils.Holder;
+import herddb.utils.SystemInstrumentation;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.AbstractMap.SimpleImmutableEntry;
@@ -116,6 +117,12 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
      * </p>
      */
     private static final int CRITIC_MIN_CHILDREN = 2;
+
+    /**
+     * {@link SystemInstrumentation} point reached by a scan moving right along the leaves when it has released the
+     * lock of a leaf and has not yet locked the next one: at this point the scan holds no lock at all.
+     */
+    static final String JUMP_RIGHT_UNLOCKED_INSTRUMENTATION_POINT = "blink.scan.jumpRight.unlocked";
 
     /**
      * Size value for {@link #constantKeySize} {@link #constantValueSize} and {@link #constantFullSize}
@@ -3336,11 +3343,11 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
                         /*
                          * Check if new data was added to the node due to merge operations. lastRead is still null
-                         * if nothing has been read yet (a scan without lower bound with nothing in range in its
-                         * first leaf): move_right then just locks the node again, as it moves only past empty nodes
-                         * and the first leaf is never the one a merge empties. Copying from a null start below reads
-                         * the node from its beginning, which neither skips nor repeats any entry since none has been
-                         * returned yet.
+                         * if nothing has been read yet (a scan without lower bound with nothing in range so far,
+                         * usually in its first leaf): move_right then moves only past empty nodes, so it just locks
+                         * the node again unless a merge emptied it (the first leaf is never the one a merge
+                         * empties). Copying from a null start below reads the node from its beginning, which
+                         * neither skips nor repeats any entry since none has been returned yet.
                          */
                         ResultCouple<K, V> move_right = move_right(lastRead, node, rightsep, READ_LOCK);
                         node = move_right.node;
@@ -3405,6 +3412,21 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
                         if (current.hasNext()) {
                             return true;
+                        }
+
+                        /*
+                         * Nothing in range in the node, but this alone doesn't mean that the scan is over: what
+                         * jump_right guarantees is just that the node coverset includes the values right after the
+                         * previous right separator, not that it starts after the last key read. When it follows the
+                         * outlink of a node emptied by a merge it gets back to the node that absorbed it, whose
+                         * coverset starts at or before the last key read; such node could have been the very node
+                         * just read, which meanwhile got more entries from the merge, then lost them to deletes,
+                         * possibly after a split, and now holds only keys already read while its right separator has
+                         * grown. The scan is over only if its range ends within the node coverset: otherwise go on
+                         * looking at its right (each round moves past a greater right separator, so it ends).
+                         */
+                        if (end == null || rightsep.compareTo(end) < 0) {
+                            continue;
                         }
 
                     }
@@ -3472,6 +3494,10 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 }
 
                 unlock(n, READ_LOCK);
+
+                /* No node locked here: the tree can change in any way before m gets locked */
+                SystemInstrumentation.instrumentationPoint(JUMP_RIGHT_UNLOCKED_INSTRUMENTATION_POINT);
+
                 lock(m, READ_LOCK);
                 n = m;
             }

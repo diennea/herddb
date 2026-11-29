@@ -67,7 +67,26 @@ public abstract class SystemInstrumentation {
         listeners.add(l);
     }
 
+    /**
+     * Shared arguments of the no-argument instrumentation point. Being empty it
+     * cannot carry any state between calls, so it is safe to share.
+     */
+    private static final Object[] NO_ARGS = new Object[0];
+
+    /**
+     * Reaches an instrumentation point with no arguments. Unlike the varargs
+     * overload it does not allocate an empty array on every call, so it can
+     * stay on hot paths.
+     */
+    public static void instrumentationPoint(String crashpointid) {
+        notifyListeners(crashpointid, NO_ARGS);
+    }
+
     public static void instrumentationPoint(String crashpointid, Object... args) {
+        notifyListeners(crashpointid, args);
+    }
+
+    private static void notifyListeners(String crashpointid, Object[] args) {
         if (listeners != null) {
             for (InstrumentationPointListener listener : listeners) {
                 try {
