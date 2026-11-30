@@ -73,9 +73,21 @@ public class BLinkConcurrentMaintenanceTest {
 
     private static final long TIMEOUT_SECONDS = 30;
 
+    /**
+     * Gates installed by the running test, released at its end even when it fails, so that no held thread is left
+     * waiting.
+     */
+    private final List<MaintenanceGate> gates = new CopyOnWriteArrayList<>();
+
     @After
     public void clearInstrumentation() {
+        gates.forEach(gate -> gate.release.countDown());
         SystemInstrumentation.clear();
+    }
+
+    private void install(MaintenanceGate gate) {
+        gates.add(gate);
+        SystemInstrumentation.addListener(gate);
     }
 
     /**
@@ -153,7 +165,8 @@ public class BLinkConcurrentMaintenanceTest {
 
     /**
      * Waits until the thread is either finished or retrying a maintenance task that failed: retries are the only
-     * place where the tree sleeps.
+     * place where the tree sleeps (a timed wait). Any other timed wait added to the tree would make this check pass
+     * too early.
      */
     private static void awaitFinishedOrRetrying(Thread thread) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
@@ -274,7 +287,7 @@ public class BLinkConcurrentMaintenanceTest {
             Thread a = worker("A", error, () -> delete(blink, 340));
             Thread b = worker("B", error, () -> insert(blink, 365));
             MaintenanceGate gate = new MaintenanceGate(a, 1, null);
-            SystemInstrumentation.addListener(gate);
+            install(gate);
 
             a.start();
             await(gate.heldReached, "A merged L and R");
@@ -342,7 +355,7 @@ public class BLinkConcurrentMaintenanceTest {
             Thread t1 = worker("T1", error, () -> insert(blink, 64));
             Thread t2 = worker("T2", error, () -> delete(blink, 63));
             MaintenanceGate gate = new MaintenanceGate(t1, 1, t2);
-            SystemInstrumentation.addListener(gate);
+            install(gate);
 
             t1.start();
             await(gate.heldReached, "T1 split L");
@@ -410,7 +423,7 @@ public class BLinkConcurrentMaintenanceTest {
             Thread d = worker("D", error, () -> delete(blink, 340));
             /* The first task adds the link to the new leaf and splits the root, the second adds the link to Q */
             MaintenanceGate gate = new MaintenanceGate(h, 2, null);
-            SystemInstrumentation.addListener(gate);
+            install(gate);
 
             h.start();
             await(gate.heldReached, "H split the root");
@@ -425,7 +438,9 @@ public class BLinkConcurrentMaintenanceTest {
             d.start();
             join(d);
             expected.remove(340L);
-            assertEquals("H released too early", 1, gate.release.getCount());
+            /* D completed while H, still held, had not added the link to Q */
+            assertNull(error.get());
+            assertTrue("H is no longer held", h.isAlive());
 
             gate.release.countDown();
             join(h);
@@ -475,7 +490,7 @@ public class BLinkConcurrentMaintenanceTest {
                 }
             });
             MaintenanceGate gate = new MaintenanceGate(t, 1, null);
-            SystemInstrumentation.addListener(gate);
+            install(gate);
 
             t.start();
             await(gate.heldReached, "T split a leaf");
