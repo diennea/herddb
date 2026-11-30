@@ -1827,6 +1827,26 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
         if (transaction != null) {
             throw new StatementExecutionException("TRUNCATE TABLE cannot be executed within the context of a Transaction");
         }
+        // Every condition that forbids a TRUNCATE is checked here, before the entry reaches the log:
+        // once it is written, a replay of the log applies it, whatever the outcome seen by the client.
+        // The caller holds the tablespace write lock, so no transaction can start working on the table
+        // between this check and the apply.
+        if (createdInTransaction > 0) {
+            throw new StatementExecutionException("TRUNCATE TABLE cannot be executed on an uncommitted table");
+        }
+        if (tableSpaceManager.isTransactionRunningOnTable(table.name)) {
+            throw new StatementExecutionException("TRUNCATE TABLE cannot be executed table " + table.tablespace + "."
+                    + table.name + ": at least one transaction is pending on it");
+        }
+        Map<String, AbstractIndexManager> indexes = tableSpaceManager.getIndexesOnTable(table.name);
+        if (indexes != null) {
+            for (AbstractIndexManager index : indexes.values()) {
+                if (!index.isAvailable()) {
+                    throw new StatementExecutionException("index " + index.getIndexName()
+                            + " in not full available. Cannot TRUNCATE table " + table.tablespace + "." + table.name);
+                }
+            }
+        }
         try {
             long estimatedSize = keyToPage.size();
             LOGGER.log(Level.INFO, "TRUNCATING TABLE {0} with approx {1} records", new Object[]{table.name, estimatedSize});
@@ -1842,25 +1862,13 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
     }
 
     private void applyTruncate() throws DataStorageManagerException {
-        if (createdInTransaction > 0) {
-            throw new DataStorageManagerException("TRUNCATE TABLE cannot be executed on an uncommitted table");
-        }
-        if (checkPointRunning) {
-            throw new DataStorageManagerException("TRUNCATE TABLE cannot be executed during a checkpoint");
-        }
-        if (tableSpaceManager.isTransactionRunningOnTable(table.name)) {
-            throw new DataStorageManagerException("TRUNCATE TABLE cannot be executed table " + table.tablespace + "."
-                    + table.name + ": at least one transaction is pending on it");
-        }
+        // A TRUNCATE found in the log has already been accepted: the leader validates it before writing
+        // it (see executeTruncate), so here it is applied unconditionally, on the leader as well as on
+        // replay and on followers. Validating it again here would let the outcome depend on state that
+        // is not rebuilt in the same way on replay (for instance the locks held by transactions).
+        // A checkpoint cannot run concurrently: on the leader the statement holds the checkpoint read
+        // lock, and a follower applies entries under the tablespace lock that a checkpoint needs.
         Map<String, AbstractIndexManager> indexes = tableSpaceManager.getIndexesOnTable(table.name);
-        if (indexes != null) {
-            for (AbstractIndexManager index : indexes.values()) {
-                if (!index.isAvailable()) {
-                    throw new DataStorageManagerException("index " + index.getIndexName()
-                            + " in not full available. Cannot TRUNCATE table " + table.tablespace + "." + table.name);
-                }
-            }
-        }
 
         unloadAllPagesForTruncate();
 

@@ -97,6 +97,7 @@ import herddb.model.commands.DropTableStatement;
 import herddb.model.commands.RollbackTransactionStatement;
 import herddb.model.commands.SQLPlannedOperationStatement;
 import herddb.model.commands.ScanStatement;
+import herddb.model.commands.TruncateTableStatement;
 import herddb.network.Channel;
 import herddb.network.ServerHostData;
 import herddb.proto.Pdu;
@@ -1455,8 +1456,13 @@ public class TableSpaceManager {
     private CompletableFuture<StatementExecutionResult> executeTableAwareStatement(Statement statement, Transaction transaction, StatementEvaluationContext context) throws StatementExecutionException {
         long lockStamp = context.getTableSpaceLock();
         boolean lockAcquired = false;
+        // TRUNCATE TABLE refuses to run while a transaction holds changes on the table, and that check
+        // must happen before the entry is written to the log. Every statement that can add changes to a
+        // transaction (DML, BEGIN, COMMIT, ROLLBACK) runs under the tablespace read lock, so the
+        // exclusive lock keeps the set of pending transactions stable from the check to the apply.
+        boolean exclusive = statement instanceof TruncateTableStatement;
         if (lockStamp == 0) {
-            lockStamp = acquireReadLock(statement);
+            lockStamp = exclusive ? acquireWriteLock(statement) : acquireReadLock(statement);
             context.setTableSpaceLock(lockStamp);
             lockAcquired = true;
         }
@@ -1473,10 +1479,18 @@ public class TableSpaceManager {
             res = manager.executeStatementAsync(statement, transaction, context);
         }
         if (lockAcquired) {
-            res = releaseReadLock(res, lockStamp, statement)
-                    .whenComplete((s, err) -> {
-                        context.setTableSpaceLock(0);
-                    });
+            if (exclusive) {
+                final long writeLockStamp = lockStamp;
+                res = res.whenComplete((s, err) -> {
+                    releaseWriteLock(writeLockStamp, statement);
+                    context.setTableSpaceLock(0);
+                });
+            } else {
+                res = releaseReadLock(res, lockStamp, statement)
+                        .whenComplete((s, err) -> {
+                            context.setTableSpaceLock(0);
+                        });
+            }
         }
         return res;
 

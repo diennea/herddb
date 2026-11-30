@@ -554,12 +554,22 @@ public class Transaction {
         return newTables != null && newTables.containsKey(name);
     }
 
+    /**
+     * Tells whether this transaction holds any change, or any lock, on the given table.
+     * <p>
+     * Every kind of change is considered, not only the locks: the locks of a transaction are not
+     * rebuilt when the log is replayed, so a check that relied on them would not see a transaction
+     * that only updated records of the table.
+     *
+     * @param name the name of the table
+     * @return true if the transaction is working on the table
+     */
     public boolean isOnTable(String name) {
-        // best effort guess
         return locks.containsKey(name)
-                || (newIndexes != null && newIndexes.containsKey(name))
                 || newRecords.containsKey(name)
+                || changedRecords.containsKey(name)
                 || deletedRecords.containsKey(name)
+                || (newIndexes != null && newIndexes.values().stream().anyMatch(index -> index.table.equals(name)))
                 || (droppedTables != null && droppedTables.contains(name))
                 || (newTables != null && newTables.containsKey(name));
     }
