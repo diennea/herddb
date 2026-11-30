@@ -1680,6 +1680,7 @@ public class TableSpaceManager {
                         + ", there is already an index " + exists.getIndex().name + " on table " + exists.getIndex().table);
                 throw new IndexAlreadyExistsException(statement.getIndexDefinition().name);
             }
+            validateNewIndex(statement.getIndexDefinition(), transaction);
             LogEntry entry = LogEntryFactory.createIndex(statement.getIndexDefinition(), transaction);
             CommitLogResult pos;
             try {
@@ -1697,6 +1698,31 @@ public class TableSpaceManager {
             if (lockAcquired) {
                 releaseWriteLock(context.getTableSpaceLock(), statement);
                 context.setTableSpaceLock(0);
+            }
+        }
+    }
+
+    /**
+     * Checks that an index can be created, before its entry is written to the log: the apply of a
+     * CREATE INDEX entry cannot fail without making the log impossible to replay. The caller holds
+     * the tablespace write lock, so the table cannot disappear before the entry is applied.
+     */
+    private void validateNewIndex(Index index, Transaction transaction) throws StatementExecutionException {
+        AbstractTableManager tableManager = tables.get(index.table);
+        if (tableManager == null) {
+            throw new TableDoesNotExistException("no table " + index.table + " in tablespace " + tableSpaceName);
+        }
+        long createdInTransaction = tableManager.getCreatedInTransaction();
+        if (createdInTransaction > 0
+                && (transaction == null || transaction.transactionId != createdInTransaction)) {
+            throw new TableDoesNotExistException("no table " + index.table + " in tablespace " + tableSpaceName
+                    + ". created temporary in transaction " + createdInTransaction);
+        }
+        Table table = tableManager.getTable();
+        for (String columnName : index.columnNames) {
+            if (table.getColumn(columnName) == null) {
+                throw new StatementExecutionException("no such column " + columnName + " on table " + index.table
+                        + " in tablespace " + tableSpaceName);
             }
         }
     }
