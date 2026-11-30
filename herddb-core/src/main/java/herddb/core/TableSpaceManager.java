@@ -110,6 +110,7 @@ import herddb.storage.FullTableScanConsumer;
 import herddb.utils.Bytes;
 import herddb.utils.Futures;
 import herddb.utils.KeyValue;
+import herddb.utils.SystemInstrumentation;
 import herddb.utils.SystemProperties;
 import java.io.EOFException;
 import java.io.IOException;
@@ -1253,18 +1254,46 @@ public class TableSpaceManager {
             log.startWriting(expectedReplicaCount);
             LOGGER.log(Level.INFO, "startAsLeader {0} tablespace {1} log, there were {2} pending transactions to be rolledback", new Object[]{nodeId, tableSpaceName, pending_transactions.size()});
             for (long tx : pending_transactions) {
+                Transaction transaction = transactions.get(tx);
+                if (transaction == null || !transaction.claimCompletion()) {
+                    LOGGER.log(Level.INFO, "startAsLeader {0} tablespace {1}, transaction {2} is already being completed",
+                            new Object[]{nodeId, tableSpaceName, tx});
+                    continue;
+                }
                 forceTransactionRollback(tx);
             }
         }
         leader = true;
     }
 
+    /**
+     * Writes and applies the ROLLBACK of a transaction. The caller must own the completion of the
+     * transaction (see {@link Transaction#claimCompletion()}).
+     */
     private void forceTransactionRollback(long tx) throws LogNotAvailableException, DataStorageManagerException, DDLException {
         LOGGER.log(Level.FINER, "rolling back transaction {0}", tx);
         LogEntry rollback = LogEntryFactory.rollbackTransaction(tx);
         // let followers see the rollback on the log
-        CommitLogResult pos = log.log(rollback, true);
+        CommitLogResult pos = logTransactionCompletion(tx, rollback);
         apply(pos, rollback, false);
+    }
+
+    /**
+     * Writes the COMMIT or the ROLLBACK of a transaction whose completion the caller owns. If the log
+     * refuses the entry before writing it the claim is given back, so that the completion can be
+     * attempted again; once the write has been issued the claim is kept, because the entry may be in
+     * the log even if the write is later reported as failed.
+     */
+    private CommitLogResult logTransactionCompletion(long txId, LogEntry entry) throws LogNotAvailableException {
+        try {
+            return log.log(entry, true);
+        } catch (RuntimeException err) {
+            Transaction transaction = transactions.get(txId);
+            if (transaction != null) {
+                transaction.releaseCompletionClaim();
+            }
+            throw err;
+        }
     }
 
     private final ConcurrentHashMap<Long, Transaction> transactions = new ConcurrentHashMap<>();
@@ -1356,6 +1385,13 @@ public class TableSpaceManager {
             transaction.touch();
             if (!isTransactionCommand) {
                 transaction.increaseRefcount();
+                // checked after increasing the refcount, see Transaction.claimCompletion
+                if (transaction.isCompletionClaimed()) {
+                    transaction.decreaseRefCount();
+                    return Futures.exception(
+                            new StatementExecutionException("transaction " + transaction.transactionId + " is being committed or rolled back"
+                                    + " in tablespace " + tableSpaceName));
+                }
             }
         }
         CompletableFuture<StatementExecutionResult> res;
@@ -2194,7 +2230,16 @@ public class TableSpaceManager {
             lockAcquired = true;
         }
 
-        CommitLogResult pos = log.log(entry, true);
+        CommitLogResult pos;
+        try {
+            pos = logTransactionCompletion(txId, entry);
+        } catch (RuntimeException err) {
+            if (lockAcquired) {
+                releaseReadLock(lockStamp, statement);
+                context.setTableSpaceLock(0);
+            }
+            throw err;
+        }
         CompletableFuture<StatementExecutionResult> res = pos.logSequenceNumber.thenApplyAsync((lsn) -> {
             apply(pos, entry, false);
             return new TransactionResult(txId, TransactionResult.OutcomeType.ROLLBACK);
@@ -2222,7 +2267,16 @@ public class TableSpaceManager {
             context.setTableSpaceLock(lockStamp);
             lockAcquired = true;
         }
-        CommitLogResult pos = log.log(entry, true);
+        CommitLogResult pos;
+        try {
+            pos = logTransactionCompletion(txId, entry);
+        } catch (RuntimeException err) {
+            if (lockAcquired) {
+                releaseReadLock(lockStamp, statement);
+                context.setTableSpaceLock(0);
+            }
+            throw err;
+        }
         CompletableFuture<StatementExecutionResult> res = pos.logSequenceNumber.handleAsync((lsn, error) -> {
             if (error == null) {
                 apply(pos, entry, false);
@@ -2250,31 +2304,54 @@ public class TableSpaceManager {
         validateTransactionBeforeTxCommand(txId, true);
     }
 
+    /**
+     * Validates a COMMIT or a ROLLBACK and claims the completion of the transaction, so that no other
+     * COMMIT or ROLLBACK of the same transaction can be written to the log. When it returns true the
+     * caller owns the completion and must write it.
+     *
+     * @param txId the transaction
+     * @param wait if true waits for the statements still running in the transaction, otherwise returns
+     * false, without keeping the claim, when there are any
+     * @return true if the caller now owns the completion of the transaction
+     */
     private boolean validateTransactionBeforeTxCommand(long txId, boolean wait) throws StatementExecutionException {
         Transaction tc = transactions.get(txId);
         if (tc == null) {
             throw new StatementExecutionException("no such transaction " + txId + " in tablespace " + tableSpaceName);
         }
-        while (tc.hasPendingActivities() && !closed) {
-            LOGGER.log(Level.INFO, "Transaction {0} ({1}) has {2} pending activities",
-                    new Object[]{txId, tableSpaceName, tc.getRefCount()});
-            if (!ENABLE_PENDING_TRANSACTION_CHECK) {
-                return true;
+        if (!tc.claimCompletion()) {
+            throw new StatementExecutionException("transaction " + txId + " is already being committed or rolled back"
+                    + " in tablespace " + tableSpaceName);
+        }
+        boolean claimed = false;
+        try {
+            while (tc.hasPendingActivities() && !closed) {
+                LOGGER.log(Level.INFO, "Transaction {0} ({1}) has {2} pending activities",
+                        new Object[]{txId, tableSpaceName, tc.getRefCount()});
+                if (!ENABLE_PENDING_TRANSACTION_CHECK) {
+                    break;
+                }
+                if (!wait) {
+                    return false;
+                }
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new StatementExecutionException("Error while waiting for pending activities of transaction " + txId + " in " + tableSpaceName,
+                            ex);
+                }
             }
-            if (!wait) {
-                return false;
+            if (closed) {
+                throw new StatementExecutionException("tablespace closed during commit of transaction " + txId + " in tablespace " + tableSpaceName);
             }
-            try {
-                Thread.sleep(1000);
-            } catch (InterruptedException ex) {
-                Thread.currentThread().interrupt();
-                throw new StatementExecutionException("Error while waiting for pending activities of transaction " + txId + " in " + tableSpaceName,
-                        ex);
+            claimed = true;
+        } finally {
+            if (!claimed) {
+                tc.releaseCompletionClaim();
             }
         }
-        if (closed) {
-            throw new StatementExecutionException("tablespace closed during commit of transaction " + txId + " in tablespace " + tableSpaceName);
-        }
+        SystemInstrumentation.instrumentationPoint("transactionCompletionClaimed");
         return true;
     }
 

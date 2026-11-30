@@ -40,6 +40,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -69,6 +70,7 @@ public class Transaction {
     public volatile long lastActivityTs = System.currentTimeMillis();
 
     private final AtomicInteger refCount = new AtomicInteger();
+    private final AtomicBoolean completionClaimed = new AtomicBoolean();
 
     public Transaction(long transactionId, String tableSpace, CommitLogResult lastSequenceNumber) {
         this.transactionId = transactionId;
@@ -113,6 +115,34 @@ public class Transaction {
 
     public int getRefCount() {
         return refCount.get();
+    }
+
+    /**
+     * Claims the right to complete this transaction, that is to write its COMMIT or its ROLLBACK to
+     * the log. Only one completion can be written: a second one would be found by the replay of the
+     * log after the transaction has already gone, and the replay would fail.
+     * <p>
+     * The claim is taken before checking {@link #hasPendingActivities()}, and a new statement checks
+     * {@link #isCompletionClaimed()} after {@link #increaseRefcount()}: since both sides write their
+     * own flag before reading the other one, at least one of them sees the other, so a statement
+     * cannot slip in between the check and the completion.
+     *
+     * @return true if the caller now owns the completion, false if somebody else already owns it
+     */
+    public boolean claimCompletion() {
+        return completionClaimed.compareAndSet(false, true);
+    }
+
+    /**
+     * Gives back a claim taken with {@link #claimCompletion()}, to be used only when nothing has been
+     * written to the log.
+     */
+    public void releaseCompletionClaim() {
+        completionClaimed.set(false);
+    }
+
+    public boolean isCompletionClaimed() {
+        return completionClaimed.get();
     }
 
     public void touch() {
