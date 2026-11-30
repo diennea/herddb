@@ -2193,6 +2193,15 @@ public class TableSpaceManager {
         }
     }
 
+    /**
+     * Allocates the id of a transaction that a statement writes to the log in one go, BEGIN, changes
+     * and COMMIT, without registering it in this tablespace (see TableManager): the id must not clash
+     * with the ids of the other transactions.
+     */
+    long newInternalTransactionId() {
+        return newTransactionId.incrementAndGet();
+    }
+
     private CompletableFuture<StatementExecutionResult> beginTransactionAsync(StatementEvaluationContext context, boolean releaseLock) throws StatementExecutionException {
 
         long id = newTransactionId.incrementAndGet();

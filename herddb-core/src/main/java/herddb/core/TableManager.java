@@ -1528,6 +1528,8 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
          the update will simply override the value of the row, assigning a null page to the row
          the update can have a 'where' predicate which is to be evaluated against the decoded row, the update will be executed only if the predicate returns boolean 'true' value  (CAS operation)
          locks: the update  uses a lock on the the key
+         every matching record is validated before anything is written to the log: an UPDATE which fails
+         leaves no trace in the log, see logAndApplyChanges
          */
         RecordFunction function = update.getFunction();
         long transactionId = transaction != null ? transaction.transactionId : 0;
@@ -1535,7 +1537,8 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
 
         Map<String, AbstractIndexManager> indexes = tableSpaceManager.getIndexesOnTable(table.name);
         ScanStatement scan = new ScanStatement(table.tablespace, table, predicate);
-        List<CompletableFuture<PendingLogEntryWork>> writes = new ArrayList<>();
+        List<PendingRecordChange> changes = new ArrayList<>();
+        Holder<StatementExecutionException> validationError = new Holder<>();
         try {
             accessTableData(scan, context, new ScanResultOperation() {
                 @Override
@@ -1580,37 +1583,23 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                                 }
                             }
                         }
+                        final long size = DataPage.estimateEntrySize(current.key, newValue);
+                        if (size > maxLogicalPageSize) {
+                            throw new RecordTooBigException("New version of record " + current.key
+                                    + " is to big to be update: new size " + size + ", actual size " + DataPage.estimateEntrySize(current)
+                                    + ", max size " + maxLogicalPageSize);
+                        }
                     } catch (IllegalArgumentException | herddb.utils.IllegalDataAccessException | StatementExecutionException err) {
+                        validationError.value = rejectRecordChange(err, lockHandle, uniqueIndexes);
+                        // the statement fails as a whole: stop scanning, nothing has been written to the log yet
+                        throw new ExitLoop(false);
+                    } catch (RuntimeException err) {
                         locksManager.releaseLock(lockHandle);
-                        StatementExecutionException finalError;
-                        if (!(err instanceof StatementExecutionException)) {
-                            finalError = new StatementExecutionException(err.getMessage(), err);
-                        } else {
-                            finalError = (StatementExecutionException) err;
-                        }
-                        CompletableFuture<PendingLogEntryWork> res = Futures.exception(finalError);
-                        if (uniqueIndexes != null) {
-                            for (UniqueIndexLockReference lock : uniqueIndexes) {
-                                res = releaseWriteLock(res, lock.lockHandle, lock.indexManager.getLockManager());
-                            }
-                        }
-                        writes.add(res);
-                        return;
+                        releaseUniqueIndexLocks(uniqueIndexes);
+                        throw err;
                     }
 
-                    final long size = DataPage.estimateEntrySize(current.key, newValue);
-                    if (size > maxLogicalPageSize) {
-                        locksManager.releaseLock(lockHandle);
-                        writes.add(Futures.exception(new RecordTooBigException("New version of record " + current.key
-                                + " is to big to be update: new size " + size + ", actual size " + DataPage.estimateEntrySize(current)
-                                + ", max size " + maxLogicalPageSize)));
-                        return;
-                    }
-
-                    LogEntry entry = LogEntryFactory.update(table, current.key, Bytes.from_array(newValue), transaction);
-                    CommitLogResult pos = log.log(entry, entry.transactionId <= 0);
-                    final List<UniqueIndexLockReference> _uniqueIndexes = uniqueIndexes;
-                    writes.add(pos.logSequenceNumber.thenApply(lsn -> new PendingLogEntryWork(entry, pos, lockHandle, _uniqueIndexes)));
+                    changes.add(new PendingRecordChange(current.key, Bytes.from_array(newValue), lockHandle, uniqueIndexes));
                     lastKey.value = current.key;
                     lastValue.value = newValue;
                     updateCount.incrementAndGet();
@@ -1618,77 +1607,19 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             }, transaction, true, true);
         } catch (HerdDBInternalException err) {
             LOGGER.log(Level.SEVERE, "bad error during an update", err);
+            releaseLocks(changes);
             return Futures.exception(err);
         }
-
-        if (writes.isEmpty()) {
-            return CompletableFuture
-                    .completedFuture(new DMLStatementExecutionResult(transactionId, 0, null, null));
+        if (validationError.value != null) {
+            releaseLocks(changes);
+            return Futures.exception(validationError.value);
         }
 
-        if (writes.size() == 1) {
-            return writes.get(0)
-                    .whenCompleteAsync((pending, error) -> {
-                        try {
-                            // in case of any error (write to log + validations) we do not
-                            // apply any of the DML operations
-                            if (error == null) {
-                                apply(pending.pos, pending.entry, false);
-                            }
-                        } finally {
-                            releaseMultiplePendingLogEntryWorks(writes);
-                        }
-                    }, tableSpaceManager.getCallbacksExecutor())
-                    .thenApply((pending) -> {
-                        return new DMLStatementExecutionResult(transactionId, updateCount.get(), lastKey.value,
-                                update.isReturnValues() ? (lastValue.value != null ? Bytes.from_array(lastValue.value) : null) : null);
-                    });
-        } else {
-            return Futures
-                    .collect(writes)
-                    .whenCompleteAsync((pendings, error) -> {
-                        try {
-                            // in case of any error (write to log + validations) we do not
-                            // apply any of the DML operations
-                            if (error == null) {
-                                for (PendingLogEntryWork pending : pendings) {
-                                    apply(pending.pos, pending.entry, false);
-                                }
-                            }
-                        } finally {
-                            releaseMultiplePendingLogEntryWorks(writes);
-                        }
-                    }, tableSpaceManager.getCallbacksExecutor())
-                    .thenApply((pendings) -> {
-                        return new DMLStatementExecutionResult(transactionId, updateCount.get(), lastKey.value,
-                                update.isReturnValues() ? (lastValue.value != null ? Bytes.from_array(lastValue.value) : null) : null);
-                    });
-        }
-
-    }
-
-    private void releaseMultiplePendingLogEntryWorks(List<CompletableFuture<PendingLogEntryWork>> writes) {
-        for (CompletableFuture<PendingLogEntryWork> pending : writes) {
-            PendingLogEntryWork now = Futures.getIfSuccess(pending);
-            if (now != null) {
-                releasePendingLogEntryWorkLocks(now);
-            }
-        }
-    }
-
-    private static class PendingLogEntryWork {
-        final LogEntry entry;
-        final CommitLogResult pos;
-        final LockHandle lockHandle;
-        final List<UniqueIndexLockReference> uniqueIndexes;
-
-        public PendingLogEntryWork(LogEntry entry, CommitLogResult pos, LockHandle lockHandle, List<UniqueIndexLockReference> uniqueIndexes) {
-            super();
-            this.entry = entry;
-            this.pos = pos;
-            this.lockHandle = lockHandle;
-            this.uniqueIndexes = uniqueIndexes;
-        }
+        return logAndApplyChanges(changes, transaction)
+                .thenApply((v) -> {
+                    return new DMLStatementExecutionResult(transactionId, updateCount.get(), lastKey.value,
+                            update.isReturnValues() ? (lastValue.value != null ? Bytes.from_array(lastValue.value) : null) : null);
+                });
     }
 
     private CompletableFuture<StatementExecutionResult> executeDeleteAsync(DeleteStatement delete, Transaction transaction, StatementEvaluationContext context) {
@@ -1699,7 +1630,8 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
 
         long transactionId = transaction != null ? transaction.transactionId : 0;
         Predicate predicate = delete.getPredicate();
-        List<CompletableFuture<PendingLogEntryWork>> writes = new ArrayList<>();
+        List<PendingRecordChange> changes = new ArrayList<>();
+        Holder<StatementExecutionException> validationError = new Holder<>();
 
         Map<String, AbstractIndexManager> indexes = tableSpaceManager.getIndexesOnTable(table.name);
 
@@ -1736,28 +1668,16 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                             }
                         }
                     } catch (IllegalArgumentException | herddb.utils.IllegalDataAccessException | StatementExecutionException err) {
+                        validationError.value = rejectRecordChange(err, lockHandle, uniqueIndexes);
+                        // the statement fails as a whole: stop scanning, nothing has been written to the log yet
+                        throw new ExitLoop(false);
+                    } catch (RuntimeException err) {
                         locksManager.releaseLock(lockHandle);
-                        StatementExecutionException finalError;
-                        if (!(err instanceof StatementExecutionException)) {
-                            finalError = new StatementExecutionException(err.getMessage(), err);
-                        } else {
-                            finalError = (StatementExecutionException) err;
-                        }
-                        CompletableFuture<PendingLogEntryWork> res = Futures.exception(finalError);
-                        if (uniqueIndexes != null) {
-                            for (UniqueIndexLockReference lock : uniqueIndexes) {
-                                res = releaseWriteLock(res, lockHandle, lock.indexManager.getLockManager());
-                            }
-                        }
-                        writes.add(res);
-                        return;
+                        releaseUniqueIndexLocks(uniqueIndexes);
+                        throw err;
                     }
 
-
-                    LogEntry entry = LogEntryFactory.delete(table, current.key, transaction);
-                    CommitLogResult pos = log.log(entry, entry.transactionId <= 0);
-                    final List<UniqueIndexLockReference> _uniqueIndexes = uniqueIndexes;
-                    writes.add(pos.logSequenceNumber.thenApply(lsn -> new PendingLogEntryWork(entry, pos, lockHandle, _uniqueIndexes)));
+                    changes.add(new PendingRecordChange(current.key, null, lockHandle, uniqueIndexes));
                     lastKey.value = current.key;
                     lastValue.value = current.value;
                     updateCount.incrementAndGet();
@@ -1765,62 +1685,212 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             }, transaction, true, true);
         } catch (HerdDBInternalException err) {
             LOGGER.log(Level.SEVERE, "bad error during a delete", err);
+            releaseLocks(changes);
             return Futures.exception(err);
         }
-        if (writes.isEmpty()) {
-            return CompletableFuture
-                    .completedFuture(new DMLStatementExecutionResult(transactionId, 0, null, null));
+        if (validationError.value != null) {
+            releaseLocks(changes);
+            return Futures.exception(validationError.value);
         }
 
-        if (writes.size() == 1) {
-            return writes.get(0)
-                    .whenCompleteAsync((pending, error) -> {
-                        try {
-                            // in case of any error (write to log + validations) we do not
-                            // apply any of the DML operations
-                            if (error == null) {
-                                apply(pending.pos, pending.entry, false);
-                            }
-                        } finally {
-                            releaseMultiplePendingLogEntryWorks(writes);
-                        }
-                    }, tableSpaceManager.getCallbacksExecutor())
-                    .thenApply((pending) -> {
-                        return new DMLStatementExecutionResult(transactionId, updateCount.get(), lastKey.value,
-                                delete.isReturnValues() ? lastValue.value : null);
-                    });
-        } else {
-            return Futures
-                    .collect(writes)
-                    .whenCompleteAsync((pendings, error) -> {
-                        try {
-                            // in case of any error (write to log + validations) we do not
-                            // apply any of the DML operations
-                            if (error == null) {
-                                for (PendingLogEntryWork pending : pendings) {
-                                    apply(pending.pos, pending.entry, false);
-                                }
-                            }
-                        } finally {
-                            releaseMultiplePendingLogEntryWorks(writes);
-                        }
-                    }, tableSpaceManager.getCallbacksExecutor())
-                    .thenApply((pendings) -> {
-                        return new DMLStatementExecutionResult(transactionId, updateCount.get(), lastKey.value,
-                                delete.isReturnValues() ? lastValue.value : null);
-                    });
+        return logAndApplyChanges(changes, transaction)
+                .thenApply((v) -> {
+                    return new DMLStatementExecutionResult(transactionId, updateCount.get(), lastKey.value,
+                            delete.isReturnValues() ? lastValue.value : null);
+                });
+    }
+
+    /**
+     * A change of a record, computed and validated while an UPDATE or a DELETE scans the table, and
+     * not yet written to the log.
+     */
+    private static final class PendingRecordChange {
+
+        final Bytes key;
+        /**
+         * The new value of the record, null for a DELETE.
+         */
+        final Bytes newValue;
+        /**
+         * The lock on the record, null inside a transaction, which owns the lock.
+         */
+        final LockHandle lockHandle;
+        final List<UniqueIndexLockReference> uniqueIndexes;
+
+        PendingRecordChange(Bytes key, Bytes newValue, LockHandle lockHandle, List<UniqueIndexLockReference> uniqueIndexes) {
+            this.key = key;
+            this.newValue = newValue;
+            this.lockHandle = lockHandle;
+            this.uniqueIndexes = uniqueIndexes;
+        }
+
+        LogEntry toLogEntry(Table table, long transactionId) {
+            return newValue != null
+                    ? LogEntryFactory.update(table, key, newValue, transactionId)
+                    : LogEntryFactory.delete(table, key, transactionId);
         }
     }
 
-    private void releasePendingLogEntryWorkLocks(PendingLogEntryWork pending) {
-        if (pending.uniqueIndexes != null) {
-            for (UniqueIndexLockReference ref : pending.uniqueIndexes) {
+    private StatementExecutionException rejectRecordChange(RuntimeException err, LockHandle lockHandle, List<UniqueIndexLockReference> uniqueIndexes) {
+        locksManager.releaseLock(lockHandle);
+        releaseUniqueIndexLocks(uniqueIndexes);
+        if (err instanceof StatementExecutionException) {
+            return (StatementExecutionException) err;
+        }
+        return new StatementExecutionException(err.getMessage(), err);
+    }
+
+    private static void releaseUniqueIndexLocks(List<UniqueIndexLockReference> uniqueIndexes) {
+        if (uniqueIndexes != null) {
+            for (UniqueIndexLockReference ref : uniqueIndexes) {
                 ref.indexManager.getLockManager().releaseLock(ref.lockHandle);
             }
         }
-        if (pending.lockHandle != null) {
-            locksManager.releaseLock(pending.lockHandle);
+    }
+
+    private void releaseLocks(List<PendingRecordChange> changes) {
+        for (PendingRecordChange change : changes) {
+            releaseUniqueIndexLocks(change.uniqueIndexes);
+            locksManager.releaseLock(change.lockHandle);
         }
+    }
+
+    /**
+     * Writes to the log the changes of an UPDATE or a DELETE whose records have all been validated,
+     * then applies them and releases their locks. If the log fails nothing is applied.
+     * <p>
+     * Inside a transaction the changes join the transaction, which decides their fate. Outside of a
+     * transaction a single change is atomic by itself, while several changes are written as an
+     * internal transaction, see {@link #logAndApplyChangesAtomically(List)}.
+     */
+    private CompletableFuture<Void> logAndApplyChanges(List<PendingRecordChange> changes, Transaction transaction) {
+        if (changes.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        if (transaction == null && changes.size() > 1) {
+            return logAndApplyChangesAtomically(changes);
+        }
+        long transactionId = transaction != null ? transaction.transactionId : 0;
+        if (changes.size() == 1) {
+            // the most common case, UPDATE or DELETE by primary key
+            LogEntry entry;
+            CommitLogResult pos;
+            try {
+                entry = changes.get(0).toLogEntry(table, transactionId);
+                pos = log.log(entry, entry.transactionId <= 0);
+            } catch (RuntimeException err) {
+                releaseLocks(changes);
+                return Futures.exception(err);
+            }
+            return pos.logSequenceNumber
+                    .whenCompleteAsync((lsn, error) -> {
+                        try {
+                            if (error == null) {
+                                apply(pos, entry, false);
+                            }
+                        } finally {
+                            releaseLocks(changes);
+                        }
+                    }, tableSpaceManager.getCallbacksExecutor())
+                    .thenApply((lsn) -> null);
+        }
+        List<LogEntry> entries = new ArrayList<>(changes.size());
+        List<CommitLogResult> positions = new ArrayList<>(changes.size());
+        List<CompletableFuture<LogSequenceNumber>> writes = new ArrayList<>(changes.size());
+        try {
+            for (PendingRecordChange change : changes) {
+                LogEntry entry = change.toLogEntry(table, transactionId);
+                CommitLogResult pos = log.log(entry, entry.transactionId <= 0);
+                entries.add(entry);
+                positions.add(pos);
+                writes.add(pos.logSequenceNumber);
+            }
+        } catch (RuntimeException err) {
+            releaseLocks(changes);
+            return Futures.exception(err);
+        }
+        return Futures
+                .collect(writes)
+                .whenCompleteAsync((lsns, error) -> {
+                    try {
+                        // in case of any error writing to the log we do not
+                        // apply any of the DML operations
+                        if (error == null) {
+                            for (int i = 0; i < entries.size(); i++) {
+                                apply(positions.get(i), entries.get(i), false);
+                            }
+                        }
+                    } finally {
+                        releaseLocks(changes);
+                    }
+                }, tableSpaceManager.getCallbacksExecutor())
+                .thenApply((lsns) -> null);
+    }
+
+    /**
+     * Writes to the log the changes of an UPDATE or a DELETE executed outside of any transaction that
+     * modifies more than one record, enclosing them between the BEGIN and the COMMIT of an internal
+     * transaction: a replay of the log, on recovery or on a follower, applies all of them or none,
+     * even if the server stops while they are being written.
+     * <p>
+     * The leader does not register this transaction: the statement already holds the locks of every
+     * record, and once the COMMIT is acknowledged it applies the changes directly, which is what the
+     * replay does when it reaches the COMMIT. No checkpoint can observe the transaction half written,
+     * because the statement holds the tablespace read lock and the checkpoint read lock of this table
+     * until the changes are applied.
+     */
+    private CompletableFuture<Void> logAndApplyChangesAtomically(List<PendingRecordChange> changes) {
+        long transactionId = tableSpaceManager.newInternalTransactionId();
+        List<CompletableFuture<LogSequenceNumber>> writes = new ArrayList<>(changes.size() + 2);
+        boolean beginWritten = false;
+        try {
+            writes.add(log.log(LogEntryFactory.beginTransaction(transactionId), false).logSequenceNumber);
+            beginWritten = true;
+            for (PendingRecordChange change : changes) {
+                writes.add(log.log(change.toLogEntry(table, transactionId), false).logSequenceNumber);
+            }
+        } catch (RuntimeException err) {
+            if (beginWritten) {
+                // the COMMIT has not been written: let the followers forget the transaction now, a
+                // replay drops it anyway because it never completes. Without its BEGIN in the log a
+                // ROLLBACK would make the replay fail, so it is written only after the BEGIN.
+                try {
+                    log.log(LogEntryFactory.rollbackTransaction(transactionId), true);
+                } catch (RuntimeException rollbackError) {
+                    err.addSuppressed(rollbackError);
+                }
+            }
+            releaseLocks(changes);
+            return Futures.exception(err);
+        }
+        CommitLogResult commit;
+        try {
+            commit = log.log(LogEntryFactory.commitTransaction(transactionId), true);
+        } catch (RuntimeException err) {
+            releaseLocks(changes);
+            return Futures.exception(err);
+        }
+        writes.add(commit.logSequenceNumber);
+        return Futures
+                .collect(writes)
+                .whenCompleteAsync((lsns, error) -> {
+                    try {
+                        // in case of any error writing to the log we do not
+                        // apply any of the DML operations
+                        if (error == null) {
+                            for (PendingRecordChange change : changes) {
+                                if (change.newValue != null) {
+                                    applyUpdate(change.key, change.newValue);
+                                } else {
+                                    applyDelete(change.key);
+                                }
+                            }
+                        }
+                    } finally {
+                        releaseLocks(changes);
+                    }
+                }, tableSpaceManager.getCallbacksExecutor())
+                .thenApply((lsns) -> null);
     }
 
     private StatementExecutionResult executeTruncate(TruncateTableStatement truncate, Transaction transaction, StatementEvaluationContext context) throws StatementExecutionException, DataStorageManagerException {
