@@ -1370,16 +1370,50 @@ public class TableSpaceManager {
 
     /**
      * Rolls back in memory a transaction whose ROLLBACK, or COMMIT, was issued to the log but reported
-     * as failed.
-     * The transaction must not survive: it would keep its locks, and the completion claim would refuse
-     * any further COMMIT or ROLLBACK. Dropping it is consistent with any replay of the log: either the
-     * ROLLBACK reached the log, or the transaction is still pending there and is rolled back when a
-     * leader starts (see startAsLeader).
+     * as failed. The transaction must not survive: it would keep its locks, and the completion claim
+     * would refuse any further COMMIT or ROLLBACK.
+     * <p>
+     * We cannot know whether the entry reached the log, so after this rollback the memory of this
+     * node may differ from what a replay of the log rebuilds: the log may still hold the transaction
+     * pending (rolled back only when a leader starts, see startAsLeader), or even committed. This is
+     * harmless only if nothing else is written to the log by this instance of the tablespace, which
+     * validates new statements against its memory (for instance TRUNCATE TABLE and DROP TABLE check
+     * the pending transactions): the invariant this relies on is that a write reported as failed
+     * fails the log for good, so that the log refuses every later entry and the tablespace, seen as
+     * failed by the activator, is restarted and rebuilds its memory from the log. See
+     * {@link #failIfLogStillWritable(long)} for the logs that do not keep it.
      */
     private void applyRollbackAfterLogFailure(long txId) {
         LogEntry rollback = LogEntryFactory.rollbackTransaction(txId);
         // a deferred position: there is no position in the log to wait for or to record
         apply(new CommitLogResult(LogSequenceNumber.START_OF_TIME, true, false), rollback, false);
+        failIfLogStillWritable(txId);
+    }
+
+    /**
+     * Enforces the invariant described in {@link #applyRollbackAfterLogFailure(long)} when the log
+     * does not: the BookKeeper log fails itself on every failed append, and the file log on failures
+     * of the writer thread and of fsync, but the file log reports an I/O error on the write of a
+     * single entry without failing (the entries after it are still written), and other logs may do
+     * the same.
+     * <p>
+     * The log offers no way to be failed from outside, so the tablespace is marked as failed and the
+     * activator is woken up: it stops the tablespace and starts it again, recovering from the last
+     * checkpoint and the log, which is the only source of truth. Statements may still be accepted
+     * until the tablespace is stopped (the stop waits for those holding the tablespace lock); that
+     * window is the cost of not failing the log itself. Leaving the tablespace running instead would
+     * keep this node validating statements against a state that the log, and the followers, do not
+     * share.
+     */
+    private void failIfLogStillWritable(long txId) {
+        if (closed || log.isClosed() || log.isFailed()) {
+            return;
+        }
+        LOGGER.log(Level.SEVERE, "tablespace {0}: the completion of transaction {1} failed in the log but the log has not failed;"
+                + " the transaction has been rolled back in memory, marking the tablespace as failed so that it is restarted"
+                + " from the log", new Object[]{tableSpaceName, txId});
+        setFailed();
+        dbmanager.triggerActivator(ActivatorRunRequest.FULL);
     }
 
     /**

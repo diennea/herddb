@@ -66,7 +66,10 @@ import org.junit.rules.TemporaryFolder;
  * any further COMMIT or ROLLBACK, so the locks are never released until a restart.
  * <p>
  * The simulated failure does not write the ROLLBACK at all, so after a restart the transaction is
- * found pending in the log and rolled back when the tablespace starts as leader.
+ * found pending in the log and rolled back when the tablespace starts as leader. Unlike a real log,
+ * the simulated one does not fail after the failed write: the tablespace must then mark itself as
+ * failed, so that the activator restarts it from the log instead of letting it go on with a memory
+ * that the log does not reflect.
  */
 public class RollbackLogFailureTest {
 
@@ -194,6 +197,22 @@ public class RollbackLogFailureTest {
         return manager;
     }
 
+    /**
+     * The log used by these tests keeps working after the simulated failure, so the tablespace marks
+     * itself as failed and the activator restarts it from the log: waits for the new instance.
+     */
+    private static TableSpaceManager awaitRestartedFromTheLog(DBManager manager, TableSpaceManager failed) throws Exception {
+        assertTrue("the tablespace must be marked as failed", failed.isFailed());
+        for (int i = 0; i < 300; i++) {
+            TableSpaceManager current = manager.getTableSpaceManager("tblspace1");
+            if (current != null && current != failed && !current.isFailed() && manager.waitForTablespace("tblspace1", 1000)) {
+                return current;
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("the failed tablespace has not been restarted");
+    }
+
     private static List<String> rows(DBManager manager) throws Exception {
         try (DataScanner scan = scan(manager, "SELECT k, v FROM tblspace1.t ORDER BY k", Collections.emptyList())) {
             List<String> result = new ArrayList<>();
@@ -219,7 +238,9 @@ public class RollbackLogFailureTest {
             }
             commitLogManager.failAsyncOn = (entry) -> false;
 
-            assertNull("the transaction must be gone", manager.getTableSpaceManager("tblspace1").getTransaction(tx));
+            TableSpaceManager failed = manager.getTableSpaceManager("tblspace1");
+            assertNull("the transaction must be gone", failed.getTransaction(tx));
+            awaitRestartedFromTheLog(manager, failed);
             try {
                 roolbackTransaction(manager, "tblspace1", tx);
                 fail("the transaction does not exist anymore");
@@ -260,6 +281,8 @@ public class RollbackLogFailureTest {
             commitLogManager.failAsyncOn = (entry) -> false;
 
             assertNull("the transaction must be gone", tableSpaceManager.getTransaction(tx));
+            awaitRestartedFromTheLog(manager, tableSpaceManager);
+            assertTrue(manager.getTableSpaceManager("tblspace1").getTransactions().isEmpty());
             assertEquals(Arrays.asList("1=1"), rows(manager));
             executeUpdate(manager, "UPDATE tblspace1.t set v=3 where k=1", Collections.emptyList());
             assertEquals(Arrays.asList("1=3"), rows(manager));
@@ -300,6 +323,7 @@ public class RollbackLogFailureTest {
 
             assertNull("the transaction must be gone", tableSpaceManager.getTransaction(tx));
             assertEquals(before, actualLogSequenceNumber(tableSpaceManager));
+            awaitRestartedFromTheLog(manager, tableSpaceManager);
             assertEquals(Arrays.asList("1=1"), rows(manager));
         }
         try (DBManager manager = restart()) {
