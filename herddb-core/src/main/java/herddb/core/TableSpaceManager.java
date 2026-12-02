@@ -1369,7 +1369,8 @@ public class TableSpaceManager {
     }
 
     /**
-     * Rolls back in memory a transaction whose ROLLBACK was issued to the log but reported as failed.
+     * Rolls back in memory a transaction whose ROLLBACK, or COMMIT, was issued to the log but reported
+     * as failed.
      * The transaction must not survive: it would keep its locks, and the completion claim would refuse
      * any further COMMIT or ROLLBACK. Dropping it is consistent with any replay of the log: either the
      * ROLLBACK reached the log, or the transaction is still pending there and is rolled back when a
@@ -2467,8 +2468,7 @@ public class TableSpaceManager {
                 // if the log is not able to write the commit
                 // apply a dummy "rollback", we are no more going to accept commands
                 // in the scope of this transaction
-                LogEntry rollback = LogEntryFactory.rollbackTransaction(txId);
-                apply(new CommitLogResult(LogSequenceNumber.START_OF_TIME, false, false), rollback, false);
+                applyRollbackAfterLogFailure(txId);
                 throw new CompletionException(error);
             }
         }, callbacksExecutor);

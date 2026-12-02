@@ -21,6 +21,7 @@
 package herddb.core;
 
 import static herddb.core.TestUtils.beginTransaction;
+import static herddb.core.TestUtils.commitTransaction;
 import static herddb.core.TestUtils.execute;
 import static herddb.core.TestUtils.executeUpdate;
 import static herddb.core.TestUtils.roolbackTransaction;
@@ -46,6 +47,7 @@ import herddb.model.TransactionContext;
 import herddb.model.commands.CreateTableSpaceStatement;
 import herddb.server.ServerConfiguration;
 import herddb.utils.DataAccessor;
+import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -264,6 +266,44 @@ public class RollbackLogFailureTest {
         }
         try (DBManager manager = restart()) {
             assertEquals(Arrays.asList("1=3"), rows(manager));
+            assertTrue(manager.getTableSpaceManager("tblspace1").getTransactions().isEmpty());
+        }
+    }
+
+    private static LogSequenceNumber actualLogSequenceNumber(TableSpaceManager tableSpaceManager) throws Exception {
+        Field field = TableSpaceManager.class.getDeclaredField("actualLogSequenceNumber");
+        field.setAccessible(true);
+        return (LogSequenceNumber) field.get(tableSpaceManager);
+    }
+
+    /**
+     * The in-memory rollback applied when the COMMIT fails in the log must not touch the position of
+     * the log recorded by the tablespace: there is no position to record.
+     */
+    @Test
+    public void commitFailingInTheLogKeepsTheLogPosition() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
+            long tx = beginTransaction(manager, "tblspace1");
+            executeUpdate(manager, "UPDATE tblspace1.t set v=2 where k=1", Collections.emptyList(), new TransactionContext(tx));
+            LogSequenceNumber before = actualLogSequenceNumber(tableSpaceManager);
+            assertTrue(before + "", !before.isStartOfTime());
+
+            commitLogManager.failAsyncOn = (entry) -> entry.type == LogEntryType.COMMITTRANSACTION;
+            try {
+                commitTransaction(manager, "tblspace1", tx);
+                fail("the COMMIT must report the failure of the log");
+            } catch (StatementExecutionException expected) {
+                assertTrue(expected.toString(), expected.toString().contains("simulated asynchronous failure of the log"));
+            }
+            commitLogManager.failAsyncOn = (entry) -> false;
+
+            assertNull("the transaction must be gone", tableSpaceManager.getTransaction(tx));
+            assertEquals(before, actualLogSequenceNumber(tableSpaceManager));
+            assertEquals(Arrays.asList("1=1"), rows(manager));
+        }
+        try (DBManager manager = restart()) {
+            assertEquals(Arrays.asList("1=1"), rows(manager));
             assertTrue(manager.getTableSpaceManager("tblspace1").getTransactions().isEmpty());
         }
     }
