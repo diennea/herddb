@@ -1958,7 +1958,11 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
 
         initNewPages();
 
-        locksManager.clear();
+        // The record locks are not cleared: on the leader no statement holds any of them now (DML runs
+        // under the tablespace read lock, and executeTruncate refused the TRUNCATE if a transaction
+        // holds locks on the table), except for a lock that a scan inside a transaction took while the
+        // TRUNCATE was running; scans do not take the tablespace lock. Clearing such a lock would make
+        // its later release, at the end of that transaction, fail.
         keyToPage.truncate();
         if (indexes != null) {
             for (AbstractIndexManager index : indexes.values()) {

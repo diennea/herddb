@@ -674,19 +674,37 @@ public class TableSpaceManager {
         }
         if (transaction != null) {
             transaction.touch();
+            // as for statements, see executeStatementAsyncInternal: a scan takes row locks on behalf of
+            // the transaction, and locks taken after its COMMIT or ROLLBACK has released them would
+            // never be released. The refcount is held until the scanner is created; a scanner that
+            // takes locks while it is consumed holds its own refcount until it is closed.
+            transaction.increaseRefcount();
+            // checked after increasing the refcount, see Transaction.claimCompletion
+            if (transaction.isCompletionClaimed()) {
+                transaction.decreaseRefCount();
+                throw new StatementExecutionException("transaction " + transaction.transactionId + " is being committed or rolled back"
+                        + " in tablespace " + tableSpaceName);
+            }
         }
         try {
-            String table = statement.getTable();
-            AbstractTableManager tableManager = tables.get(table);
-            if (tableManager == null) {
-                throw new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName);
-            }
-            if (tableManager.getCreatedInTransaction() > 0) {
-                if (transaction == null || transaction.transactionId != tableManager.getCreatedInTransaction()) {
-                    throw new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName + ". created temporary in transaction " + tableManager.getCreatedInTransaction());
+            try {
+                String table = statement.getTable();
+                AbstractTableManager tableManager = tables.get(table);
+                if (tableManager == null) {
+                    throw new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName);
+                }
+                if (tableManager.getCreatedInTransaction() > 0) {
+                    if (transaction == null || transaction.transactionId != tableManager.getCreatedInTransaction()) {
+                        throw new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName + ". created temporary in transaction " + tableManager.getCreatedInTransaction());
+                    }
+                }
+                return tableManager.scan(statement, context, transaction, lockRequired, forWrite);
+            } finally {
+                // given back before the implicit transaction is rolled back below, which waits for it
+                if (transaction != null) {
+                    transaction.decreaseRefCount();
                 }
             }
-            return tableManager.scan(statement, context, transaction, lockRequired, forWrite);
         } catch (StatementExecutionException error) {
             if (rollbackOnError) {
                 LOGGER.log(Level.FINE, tableSpaceName + " forcing rollback of implicit tx " + transactionContext.transactionId, error);
