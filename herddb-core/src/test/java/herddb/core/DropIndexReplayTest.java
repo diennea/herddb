@@ -32,6 +32,7 @@ import herddb.file.FileCommitLogManager;
 import herddb.file.FileDataStorageManager;
 import herddb.file.FileMetadataStorageManager;
 import herddb.model.DataScanner;
+import herddb.model.IndexAlreadyExistsException;
 import herddb.model.StatementEvaluationContext;
 import herddb.model.StatementExecutionException;
 import herddb.model.TransactionContext;
@@ -208,6 +209,97 @@ public class DropIndexReplayTest {
             try (DataScanner scan = scan(manager, "SELECT k FROM tblspace1.t WHERE n=5", Collections.emptyList())) {
                 assertEquals(1, scan.consume().size());
             }
+        }
+    }
+
+    /**
+     * Dropping a table drops its indexes: it must be refused while another transaction has a pending
+     * DROP INDEX on one of them, otherwise that transaction, committing after an index with the same
+     * name has been created on another table, disposes the new index (indexes are disposed by name).
+     */
+    @Test
+    public void dropTableRefusedWhileAnotherTransactionDropsOneOfItsIndexes() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            long dropping = beginTransaction(manager, "tblspace1");
+            execute(manager, "DROP INDEX tblspace1.iv", Collections.emptyList(), new TransactionContext(dropping));
+
+            try {
+                execute(manager, "DROP TABLE tblspace1.t", Collections.emptyList());
+                fail("DROP TABLE must be refused while another transaction is dropping one of its indexes");
+            } catch (StatementExecutionException expected) {
+                assertTrue(expected.getMessage(), expected.getMessage().contains(
+                        "DROP TABLE cannot be executed on table tblspace1.t: transaction " + dropping + " is pending on its index iv"));
+            }
+            long other = beginTransaction(manager, "tblspace1");
+            try {
+                execute(manager, "DROP TABLE tblspace1.t", Collections.emptyList(), new TransactionContext(other));
+                fail("DROP TABLE must be refused while another transaction is dropping one of its indexes");
+            } catch (StatementExecutionException expected) {
+                assertTrue(expected.getMessage(), expected.getMessage().contains(
+                        "DROP TABLE cannot be executed on table tblspace1.t: transaction " + dropping + " is pending on its index iv"));
+            }
+            commitTransaction(manager, "tblspace1", other);
+
+            commitTransaction(manager, "tblspace1", dropping);
+            assertTrue(!indexExists(manager, "iv"));
+            // with the transaction gone the table can be dropped, and an index with the same name lives on
+            execute(manager, "DROP TABLE tblspace1.t", Collections.emptyList());
+            execute(manager, "CREATE TABLE tblspace1.u (k int primary key, v int)", Collections.emptyList());
+            execute(manager, "CREATE UNIQUE INDEX iv ON tblspace1.u(v)", Collections.emptyList());
+            executeUpdate(manager, "INSERT INTO tblspace1.u (k,v) values(1,1)", Collections.emptyList());
+            assertTrue(manager.getTableSpaceManager("tblspace1").getTransactions().isEmpty());
+            assertTrue(manager.getTableSpaceManager("tblspace1").getIndexesOnTable("u").containsKey("iv"));
+        }
+        try (DBManager manager = restart()) {
+            assertTrue(manager.getTableSpaceManager("tblspace1").getTableManager("t") == null);
+            assertTrue(manager.getTableSpaceManager("tblspace1").getIndexesOnTable("u").containsKey("iv"));
+            try (DataScanner scan = scan(manager, "SELECT k FROM tblspace1.u WHERE v=1", Collections.emptyList())) {
+                assertEquals(1, scan.consume().size());
+            }
+        }
+    }
+
+    /**
+     * The other way round: an index of a table that another transaction is dropping cannot be dropped,
+     * nor can an index be created with the name of an index that another transaction is dropping.
+     */
+    @Test
+    public void indexOfATableBeingDroppedCannotBeDroppedOrReplaced() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            long dropping = beginTransaction(manager, "tblspace1");
+            execute(manager, "DROP TABLE tblspace1.t", Collections.emptyList(), new TransactionContext(dropping));
+
+            try {
+                execute(manager, "DROP INDEX tblspace1.iv", Collections.emptyList());
+                fail("DROP INDEX must be refused while another transaction is dropping its table");
+            } catch (StatementExecutionException expected) {
+                assertTrue(expected.getMessage(), expected.getMessage().contains(
+                        "DROP INDEX cannot be executed on index iv in tablespace tblspace1: transaction " + dropping + " is pending on it"));
+            }
+            long other = beginTransaction(manager, "tblspace1");
+            try {
+                execute(manager, "DROP INDEX tblspace1.iv", Collections.emptyList(), new TransactionContext(other));
+                fail("DROP INDEX must be refused while another transaction is dropping its table");
+            } catch (StatementExecutionException expected) {
+                assertTrue(expected.getMessage(), expected.getMessage().contains(
+                        "DROP INDEX cannot be executed on index iv in tablespace tblspace1: transaction " + dropping + " is pending on it"));
+            }
+            commitTransaction(manager, "tblspace1", other);
+            execute(manager, "CREATE TABLE tblspace1.u (k int primary key, v int)", Collections.emptyList());
+            try {
+                execute(manager, "CREATE UNIQUE INDEX iv ON tblspace1.u(v)", Collections.emptyList());
+                fail("an index cannot be created with the name of an index another transaction is dropping");
+            } catch (IndexAlreadyExistsException expected) {
+            }
+
+            commitTransaction(manager, "tblspace1", dropping);
+            assertTrue(manager.getTableSpaceManager("tblspace1").getTableManager("t") == null);
+            execute(manager, "CREATE UNIQUE INDEX iv ON tblspace1.u(v)", Collections.emptyList());
+            assertTrue(manager.getTableSpaceManager("tblspace1").getTransactions().isEmpty());
+        }
+        try (DBManager manager = restart()) {
+            assertTrue(manager.getTableSpaceManager("tblspace1").getTableManager("t") == null);
+            assertTrue(manager.getTableSpaceManager("tblspace1").getIndexesOnTable("u").containsKey("iv"));
         }
     }
 }

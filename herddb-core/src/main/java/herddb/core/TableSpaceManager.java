@@ -1975,8 +1975,21 @@ public class TableSpaceManager {
                 throw new StatementExecutionException("DROP TABLE cannot be executed on table " + table.tablespace + "." + table.name
                         + ": transaction " + pending.transactionId + " is pending on it");
             }
-            SystemInstrumentation.instrumentationPoint("dropTableValidated", table.tablespace, table.name);
+            // Dropping the table drops its indexes too, so the checks of DROP INDEX apply to each of
+            // them. In particular another pending transaction may have dropped one of them: when it
+            // commits it disposes the indexes by name, which after this drop would be any index created
+            // in the meantime with the same name, on another table.
             Map<String, AbstractIndexManager> indexesOnTable = indexesByTable.get(tableNameNormalized);
+            if (indexesOnTable != null) {
+                for (String index : indexesOnTable.keySet()) {
+                    Transaction pendingOnIndex = findOtherTransactionOnIndex(index, transaction);
+                    if (pendingOnIndex != null) {
+                        throw new StatementExecutionException("DROP TABLE cannot be executed on table " + table.tablespace + "." + table.name
+                                + ": transaction " + pendingOnIndex.transactionId + " is pending on its index " + index);
+                    }
+                }
+            }
+            SystemInstrumentation.instrumentationPoint("dropTableValidated", table.tablespace, table.name);
             if (indexesOnTable != null) {
                 for (String index : new ArrayList<>(indexesOnTable.keySet())) {
                     LogEntry entry = LogEntryFactory.dropIndex(index, transaction);
