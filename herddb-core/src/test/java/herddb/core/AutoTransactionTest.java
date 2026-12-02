@@ -37,8 +37,14 @@ import herddb.model.commands.GetStatement;
 import herddb.model.commands.InsertStatement;
 import herddb.model.commands.ScanStatement;
 import herddb.utils.Bytes;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import org.junit.Test;
 
 /**
@@ -85,6 +91,51 @@ public class AutoTransactionTest extends BaseTestcase {
         }
         assertTrue(manager.getTableSpaceManager(tableSpace).getOpenTransactions().isEmpty());
 
+    }
+
+    @Test
+    public void testFailedAutoTransactionIsRolledBackOnce() throws Exception {
+        Map<String, Object> data = new HashMap<>();
+        data.put("number", 1);
+        data.put("id", 1);
+        Record record = RecordSerializer.toRecord(data, table);
+        manager.executeUpdate(new InsertStatement(tableSpace, tableName, record),
+                StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), TransactionContext.NO_TRANSACTION);
+        // a second rollback of the implicit transaction finds no transaction and reports it
+        List<String> rollbackFailures = new CopyOnWriteArrayList<>();
+        Handler handler = new Handler() {
+            @Override
+            public void publish(LogRecord logRecord) {
+                if (logRecord.getMessage() != null && logRecord.getMessage().contains("Cannot rollback")) {
+                    rollbackFailures.add(logRecord.getMessage() + ": " + logRecord.getThrown());
+                }
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        Logger logger = Logger.getLogger(TableSpaceManager.class.getName());
+        logger.addHandler(handler);
+        try {
+            try {
+                manager.executeUpdate(new InsertStatement(tableSpace, tableName, record),
+                        StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), TransactionContext.AUTOTRANSACTION_TRANSACTION);
+                fail();
+            } catch (DuplicatePrimaryKeyException expected) {
+            }
+            // the implicit transaction is gone as soon as the failure is reported
+            assertTrue(manager.getTableSpaceManager(tableSpace).getOpenTransactions().isEmpty());
+            // give a late second rollback the time to run
+            Thread.sleep(500);
+            assertEquals(Collections.emptyList(), rollbackFailures);
+        } finally {
+            logger.removeHandler(handler);
+        }
     }
 
     @Test

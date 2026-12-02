@@ -1370,12 +1370,11 @@ public class TableSpaceManager {
                     .thenCompose((StatementExecutionResult begineTransactionResult) -> {
                         TransactionContext newtransactionContext = new TransactionContext(begineTransactionResult.transactionId);
                         capturedTx.set(newtransactionContext.transactionId);
-                        return executeStatementAsyncInternal(statement, context, newtransactionContext, true);
+                        return executeStatementAsyncInternal(statement, context, newtransactionContext);
                     });
-            finalResult.whenComplete((xx, error) -> {
-                if (!wasHoldingTableSpaceLock) {
-                    releaseReadLock(context.getTableSpaceLock(), "begin implicit transaction");
-                }
+            // the implicit transaction is rolled back here, exactly once, while the tablespace read lock
+            // taken by the BEGIN is still held, and the caller sees the outcome only after the rollback
+            finalResult = finalResult.whenComplete((xx, error) -> {
                 long txId = capturedTx.get();
                 if (error != null && txId > 0) {
                     LOGGER.log(Level.FINE, tableSpaceName + " force rollback of implicit transaction " + txId, error);
@@ -1394,16 +1393,19 @@ public class TableSpaceManager {
                         error.addSuppressed(t);
                     }
                 }
+                if (!wasHoldingTableSpaceLock) {
+                    releaseReadLock(context.getTableSpaceLock(), "begin implicit transaction");
+                }
             });
             return finalResult;
         } else {
-            return executeStatementAsyncInternal(statement, context, transactionContext, false);
+            return executeStatementAsyncInternal(statement, context, transactionContext);
         }
     }
 
     private CompletableFuture<StatementExecutionResult> executeStatementAsyncInternal(
             Statement statement, StatementEvaluationContext context,
-            TransactionContext transactionContext, boolean rollbackOnError
+            TransactionContext transactionContext
     ) throws StatementExecutionException {
         Transaction transaction = transactions.get(transactionContext.transactionId);
         if (transaction != null
@@ -1471,26 +1473,6 @@ public class TableSpaceManager {
             res = res.whenComplete((a, b) -> {
                 transaction.decreaseRefCount();
             });
-        }
-        if (rollbackOnError) {
-            long txId = transactionContext.transactionId;
-            if (txId > 0) {
-                res = res.whenComplete((xx, error) -> {
-                    if (error != null) {
-                        LOGGER.log(Level.FINE, tableSpaceName + " force rollback of implicit transaction " + txId, error);
-                        try {
-                            rollbackTransaction(new RollbackTransactionStatement(tableSpaceName, txId), context)
-                                    .get(); // block until operation completes
-                        } catch (InterruptedException ex) {
-                            Thread.currentThread().interrupt();
-                            error.addSuppressed(ex);
-                        } catch (ExecutionException ex) {
-                            error.addSuppressed(ex.getCause());
-                        }
-                        throw new HerdDBInternalException(error);
-                    }
-                });
-            }
         }
         return res;
     }
