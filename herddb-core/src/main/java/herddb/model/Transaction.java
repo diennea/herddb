@@ -426,6 +426,19 @@ public class Transaction {
 
     }
 
+    /**
+     * Tells whether this transaction has inserted or updated records of the given table, changes that
+     * are applied to the table, and to its indexes, only when the transaction commits.
+     *
+     * @param tableName the name of the table
+     * @return true if the transaction holds pending inserts or updates on the table
+     */
+    public synchronized boolean hasNewOrChangedRecords(String tableName) {
+        Map<Bytes, Record> inserted = newRecords.get(tableName);
+        Map<Bytes, Record> updated = changedRecords.get(tableName);
+        return (inserted != null && !inserted.isEmpty()) || (updated != null && !updated.isEmpty());
+    }
+
     public Collection<Record> getNewRecordsForTable(String tableName) {
         Map<Bytes, Record> inserted = newRecords.get(tableName);
         if (inserted == null || inserted.isEmpty()) {

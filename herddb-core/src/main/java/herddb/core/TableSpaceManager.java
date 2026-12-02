@@ -1993,6 +1993,37 @@ public class TableSpaceManager {
                         + " in tablespace " + tableSpaceName);
             }
         }
+        if (index.unique) {
+            checkNoPendingValuesForUniqueIndex(index, tableManager, transaction);
+        }
+    }
+
+    /**
+     * Refuses a UNIQUE index on a table with pending changes that the index could not check.
+     * <p>
+     * The index is built from the committed records, while the uniqueness of a value is enforced
+     * only by the statements that run after the index exists: they look for the value in the index
+     * and take a lock on it. The values written by a transaction pending before the index was created
+     * are neither in the index nor locked, so another statement could write the same value, and both
+     * would end up in the table once the transaction commits. Therefore no other transaction may be
+     * pending on the table, and the transaction creating the index, if any, may not have inserted or
+     * updated records of the table: its deletes and its locks are harmless, the index simply keeps
+     * the deleted values until the transaction commits. The only exception is a table created by the
+     * same transaction, which no other transaction can see. The caller holds the tablespace write
+     * lock, so no transaction can start working on the table before the index is applied.
+     */
+    private void checkNoPendingValuesForUniqueIndex(Index index, AbstractTableManager tableManager, Transaction transaction) throws StatementExecutionException {
+        Transaction pending = findOtherTransactionOnTable(index.table, transaction);
+        if (pending != null) {
+            throw new StatementExecutionException("cannot create UNIQUE index " + index.name + " on table " + tableSpaceName + "." + index.table
+                    + ": transaction " + pending.transactionId + " is pending on it");
+        }
+        if (transaction != null
+                && tableManager.getCreatedInTransaction() != transaction.transactionId
+                && transaction.hasNewOrChangedRecords(index.table)) {
+            throw new StatementExecutionException("cannot create UNIQUE index " + index.name + " on table " + tableSpaceName + "." + index.table
+                    + " in transaction " + transaction.transactionId + ", which has inserted or updated records of the table");
+        }
     }
 
     /**
