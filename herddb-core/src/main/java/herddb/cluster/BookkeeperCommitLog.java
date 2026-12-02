@@ -29,6 +29,7 @@ import herddb.log.LogNotAvailableException;
 import herddb.log.LogSequenceNumber;
 import herddb.utils.EnsureLongIncrementAccumulator;
 import herddb.utils.ExtendedDataInputStream;
+import herddb.utils.SystemInstrumentation;
 import herddb.utils.SystemProperties;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufInputStream;
@@ -123,9 +124,15 @@ public class BookkeeperCommitLog extends CommitLog {
         long _lastWriteTs = lastApplicationWriteTs;
         long idleTime = System.currentTimeMillis() - _lastWriteTs;
         if (_lastWriteTs > 0 && idleTime > maxIdleTime && !failed && !closed) {
-            CommitFileWriter _writer = writer;
-            if (_writer != null) {
-                _writer.writeNoop();
+            // issued under the read lock, as every append, see log()
+            lock.readLock().lock();
+            try {
+                CommitFileWriter _writer = writer;
+                if (_writer != null && !closed) {
+                    _writer.writeNoop();
+                }
+            } finally {
+                lock.readLock().unlock();
             }
         }
     }
@@ -236,6 +243,12 @@ public class BookkeeperCommitLog extends CommitLog {
                         throw new LogNotAvailableException(gotWriterError);
                     }
                     Thread.sleep(1000);
+                }
+                // a write may have failed after the last check, or before this method was called: a
+                // ledger with a failed write must fail the log, not be silently replaced by a new one
+                Throwable gotWriterError = writeError.get();
+                if (gotWriterError != null) {
+                    throw new LogNotAvailableException(gotWriterError);
                 }
             } catch (LogNotAvailableException err) {
                 throw err;
@@ -373,73 +386,89 @@ public class BookkeeperCommitLog extends CommitLog {
         this.writeLedgerHeader = writeLedgerHeader;
     }
 
-    private CommitFileWriter getValidWriter() {
-        lock.readLock().lock();
-        try {
-            CommitFileWriter _writer = writer;
-            if (closed) {
-                // we are "closed", no need to create a new writer
-                return _writer;
-            }
-            if (_writer == null || !_writer.isWritable()) {
-                LOGGER.log(Level.INFO, "Writer {0} is no more writable, need to open a new writer", _writer);
-                lock.readLock().unlock();
-                lock.writeLock().lock();
+    /**
+     * Returns the writer to append to, opening a new ledger if the current one cannot take more
+     * entries. The caller must hold the read lock, and still holds it when this method returns or
+     * throws: when a new ledger is needed the read lock is released, the write lock is taken to open
+     * it, and the read lock is taken again before the write lock is released, so that the writer
+     * returned cannot be closed by another rollover before the caller has issued its append.
+     */
+    private CommitFileWriter getValidWriterHoldingReadLock() {
+        CommitFileWriter _writer = writer;
+        if (closed) {
+            // we are "closed", no need to create a new writer
+            return _writer;
+        }
+        if (_writer == null || !_writer.isWritable()) {
+            LOGGER.log(Level.INFO, "Writer {0} is no more writable, need to open a new writer", _writer);
+            lock.readLock().unlock();
+            lock.writeLock().lock();
+            try {
                 if (closed) {
                     // we are "closed", no need to create a new writer
-                    return _writer;
+                    return writer;
                 }
-                try {
-                    _writer = writer;
-                    if (_writer == null || !_writer.isWritable()) {
-                        return openNewLedger();
-                    }
-                } finally {
-                    lock.writeLock().unlock();
-                    lock.readLock().lock();
+                _writer = writer;
+                if (_writer == null || !_writer.isWritable()) {
+                    _writer = openNewLedger();
                 }
+            } finally {
+                // downgrade to the read lock without letting another rollover in
+                lock.readLock().lock();
+                lock.writeLock().unlock();
             }
-            return _writer;
-        } finally {
-            lock.readLock().unlock();
         }
+        return _writer;
     }
 
     @Override
     public CommitLogResult log(LogEntry edit, boolean sync)  {
         CompletableFuture<LogSequenceNumber> res;
-        CommitFileWriter _writer = null;
+        // The append is issued while holding the read lock. A ledger rollover (openNewLedger) needs the
+        // write lock, so it can start closing the current ledger only once every append chosen for that
+        // ledger has been issued, and it then waits for those appends to complete before closing it:
+        // an entry lands on the old ledger or on the new one, a rollover never makes it fail.
+        // appendAsync does not wait for the completion of other appends (at most it is briefly
+        // throttled by the BookKeeper client), so holding the read lock here cannot deadlock with a
+        // rollover waiting for the pending appends while holding the write lock.
+        lock.readLock().lock();
         try {
-            _writer = getValidWriter();
-        } catch (LogNotAvailableException errorWhileRollingLedger) {
-            LOGGER.log(Level.SEVERE, "Cannot get a valid writer for " + tableSpaceDescription(), errorWhileRollingLedger);
-        }
-        if (failed) {
-            res = FutureUtils.exception(new LogNotAvailableException(new Exception("this commitlog is failed, tablespace "
-                    + tableSpaceDescription() + ", node " + this.localNodeId))
-                    .fillInStackTrace());
-        } else if (closed || _writer == null) {
-            res = FutureUtils.exception(new LogNotAvailableException(new Exception("this commitlog has been closed, tablespace "
-                    + tableSpaceDescription() + ", node " + this.localNodeId))
-                    .fillInStackTrace());
-        } else {
-            res = _writer.writeEntry(edit);
-
-            // publish the lastSequenceNumber
-            // we must return a new CompletableFuture that completes only
-            // AFTER lastSequenceNumber is updated
-            // otherwise while doing a checkpoint we could observe
-            // an old value for lastSequenceNumber
-            // in case of a slow system
-            res = res.thenApply((pos) -> {
-                if (lastLedgerId == pos.ledgerId) {
-                    lastSequenceNumber.accumulateAndGet(pos.offset,
-                            EnsureLongIncrementAccumulator.INSTANCE);
-                }
-                notifyListeners(pos, edit);
-                return pos;
+            CommitFileWriter _writer = null;
+            try {
+                _writer = getValidWriterHoldingReadLock();
+            } catch (LogNotAvailableException errorWhileRollingLedger) {
+                LOGGER.log(Level.SEVERE, "Cannot get a valid writer for " + tableSpaceDescription(), errorWhileRollingLedger);
             }
-            );
+            if (failed) {
+                res = FutureUtils.exception(new LogNotAvailableException(new Exception("this commitlog is failed, tablespace "
+                        + tableSpaceDescription() + ", node " + this.localNodeId))
+                        .fillInStackTrace());
+            } else if (closed || _writer == null) {
+                res = FutureUtils.exception(new LogNotAvailableException(new Exception("this commitlog has been closed, tablespace "
+                        + tableSpaceDescription() + ", node " + this.localNodeId))
+                        .fillInStackTrace());
+            } else {
+                SystemInstrumentation.instrumentationPoint("bookkeeperCommitLogBeforeAppend");
+                res = _writer.writeEntry(edit);
+
+                // publish the lastSequenceNumber
+                // we must return a new CompletableFuture that completes only
+                // AFTER lastSequenceNumber is updated
+                // otherwise while doing a checkpoint we could observe
+                // an old value for lastSequenceNumber
+                // in case of a slow system
+                res = res.thenApply((pos) -> {
+                    if (lastLedgerId == pos.ledgerId) {
+                        lastSequenceNumber.accumulateAndGet(pos.offset,
+                                EnsureLongIncrementAccumulator.INSTANCE);
+                    }
+                    notifyListeners(pos, edit);
+                    return pos;
+                }
+                );
+            }
+        } finally {
+            lock.readLock().unlock();
         }
         if (!sync) {
             // client is not really interested to the result of the write
@@ -469,8 +498,11 @@ public class BookkeeperCommitLog extends CommitLog {
         LOGGER.log(Level.SEVERE, "bookkeeper async failure on tablespace " + tableSpaceDescription()
                 + " while writing entry " + edit, cause);
         if (cause instanceof BKException.BKLedgerClosedException) {
-            LOGGER.log(Level.SEVERE, "ledger has been closed, need to open a new ledger for tablespace "
+            // a rollover never closes a ledger with appends still to be issued (see log()), so the ledger
+            // has been closed by something else and the entry is lost: the log cannot go on
+            LOGGER.log(Level.SEVERE, "ledger has been closed while writing to it, tablespace "
                     + tableSpaceDescription(), cause);
+            signalLogFailed();
         } else if (cause instanceof BKException.BKLedgerFencedException) {
             LOGGER.log(Level.SEVERE, "this server was fenced for tablespace " + tableSpaceDescription() + " !", cause);
             signalLogFailed();
