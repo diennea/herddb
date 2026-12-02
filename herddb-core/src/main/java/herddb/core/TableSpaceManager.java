@@ -1275,7 +1275,27 @@ public class TableSpaceManager {
         LogEntry rollback = LogEntryFactory.rollbackTransaction(tx);
         // let followers see the rollback on the log
         CommitLogResult pos = logTransactionCompletion(tx, rollback);
+        try {
+            // wait for the write
+            pos.getLogSequenceNumber();
+        } catch (LogNotAvailableException err) {
+            applyRollbackAfterLogFailure(tx);
+            throw err;
+        }
         apply(pos, rollback, false);
+    }
+
+    /**
+     * Rolls back in memory a transaction whose ROLLBACK was issued to the log but reported as failed.
+     * The transaction must not survive: it would keep its locks, and the completion claim would refuse
+     * any further COMMIT or ROLLBACK. Dropping it is consistent with any replay of the log: either the
+     * ROLLBACK reached the log, or the transaction is still pending there and is rolled back when a
+     * leader starts (see startAsLeader).
+     */
+    private void applyRollbackAfterLogFailure(long txId) {
+        LogEntry rollback = LogEntryFactory.rollbackTransaction(txId);
+        // a deferred position: there is no position in the log to wait for or to record
+        apply(new CommitLogResult(LogSequenceNumber.START_OF_TIME, true, false), rollback, false);
     }
 
     /**
@@ -2257,9 +2277,14 @@ public class TableSpaceManager {
             }
             throw err;
         }
-        CompletableFuture<StatementExecutionResult> res = pos.logSequenceNumber.thenApplyAsync((lsn) -> {
-            apply(pos, entry, false);
-            return new TransactionResult(txId, TransactionResult.OutcomeType.ROLLBACK);
+        CompletableFuture<StatementExecutionResult> res = pos.logSequenceNumber.handleAsync((lsn, error) -> {
+            if (error == null) {
+                apply(pos, entry, false);
+                return new TransactionResult(txId, TransactionResult.OutcomeType.ROLLBACK);
+            } else {
+                applyRollbackAfterLogFailure(txId);
+                throw new CompletionException(error);
+            }
         }, callbacksExecutor);
 
         if (lockAcquired) {
