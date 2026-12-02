@@ -656,17 +656,14 @@ public class TableSpaceManager {
         boolean rollbackOnError = false;
         if (transactionContext.transactionId == TransactionContext.AUTOTRANSACTION_ID
                 && (lockRequired || forWrite || context.isForceAcquireWriteLock() || context.isForceRetainReadLock())) {
+            // on the calling thread, see beginTransactionSync
+            long lockStamp = context.getTableSpaceLock() == 0 ? acquireReadLock("begin transaction") : 0;
             try {
-                // sync on beginTransaction
-                StatementExecutionResult newTransaction = Futures.result(beginTransactionAsync(context, true, false));
-                transactionContext = new TransactionContext(newTransaction.transactionId);
+                transactionContext = new TransactionContext(beginTransactionSync());
                 rollbackOnError = true;
-            } catch (Exception err) {
-                // Futures.result throws the cause of the failure itself, not a wrapper
-                if (err instanceof HerdDBInternalException) {
-                    throw (HerdDBInternalException) err;
-                } else {
-                    throw new StatementExecutionException(err);
+            } finally {
+                if (lockStamp != 0) {
+                    releaseReadLock(lockStamp, "begin transaction");
                 }
             }
         }
@@ -722,13 +719,7 @@ public class TableSpaceManager {
             if (rollbackOnError) {
                 LOGGER.log(Level.FINE, tableSpaceName + " forcing rollback of implicit tx " + transactionContext.transactionId, error);
                 try {
-                    rollbackTransaction(new RollbackTransactionStatement(tableSpaceName, transactionContext.transactionId), context).get();
-                } catch (ExecutionException err) {
-                    LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback implicit tx " + transactionContext.transactionId, err.getCause());
-                    error.addSuppressed(err.getCause());
-                } catch (InterruptedException ex) {
-                    Thread.currentThread().interrupt();
-                    error.addSuppressed(ex);
+                    rollbackTransactionSync(transactionContext.transactionId, context);
                 } catch (RuntimeException err) {
                     LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback implicit tx " + transactionContext.transactionId, err);
                     error.addSuppressed(err);
@@ -1474,55 +1465,108 @@ public class TableSpaceManager {
         if (transactionContext.transactionId == TransactionContext.AUTOTRANSACTION_ID
                 && statement.supportsTransactionAutoCreate() // Do not autostart transaction on alter table statements
         ) {
-            AtomicLong capturedTx = new AtomicLong();
-            boolean wasHoldingTableSpaceLock = context.getTableSpaceLock() != 0;
-            // DDL statements validate what they do against the state of the tablespace (for instance
-            // the pending transactions) and rely on the tablespace write lock to keep it stable until
-            // their entries are applied; they take it themselves only when the context holds no lock,
-            // so the lock taken here for the implicit transaction must already be the write lock
-            boolean exclusive = statement instanceof CreateTableStatement
+            if (statement instanceof CreateTableStatement
                     || statement instanceof CreateIndexStatement
                     || statement instanceof DropTableStatement
-                    || statement instanceof DropIndexStatement;
-            CompletableFuture<StatementExecutionResult> newTransaction = beginTransactionAsync(context, false, exclusive);
-            CompletableFuture<StatementExecutionResult> finalResult = newTransaction
+                    || statement instanceof DropIndexStatement) {
+                return executeDDLInImplicitTransaction(statement, context);
+            }
+            AtomicLong capturedTx = new AtomicLong();
+            boolean wasHoldingTableSpaceLock = context.getTableSpaceLock() != 0;
+            CompletableFuture<StatementExecutionResult> newTransaction = beginTransactionAsync(context, false);
+            CompletableFuture<StatementExecutionResult> statementResult = newTransaction
                     .thenCompose((StatementExecutionResult begineTransactionResult) -> {
                         TransactionContext newtransactionContext = new TransactionContext(begineTransactionResult.transactionId);
                         capturedTx.set(newtransactionContext.transactionId);
                         return executeStatementAsyncInternal(statement, context, newtransactionContext);
                     });
             // the implicit transaction is rolled back here, exactly once, while the tablespace lock
-            // taken by the BEGIN is still held, and the caller sees the outcome only after the rollback
-            finalResult = finalResult.whenComplete((xx, error) -> {
+            // taken by the BEGIN is still held, and the caller sees the outcome only after the rollback.
+            // The rollback is chained, not waited for: it completes on callbacksExecutor, and this
+            // callback may itself run on a thread of that pool.
+            CompletableFuture<StatementExecutionResult> finalResult = new CompletableFuture<>();
+            statementResult.whenComplete((result, error) -> {
                 long txId = capturedTx.get();
-                if (error != null && txId > 0) {
-                    LOGGER.log(Level.FINE, tableSpaceName + " force rollback of implicit transaction " + txId, error);
-                    try {
-                        rollbackTransaction(new RollbackTransactionStatement(tableSpaceName, txId), context)
-                                .get(); // block until rollback is complete
-                    } catch (InterruptedException ex) {
-                        LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback implicit tx " + txId, ex);
-                        Thread.currentThread().interrupt();
-                        error.addSuppressed(ex);
-                    } catch (ExecutionException ex) {
-                        LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback implicit tx " + txId, ex.getCause());
-                        error.addSuppressed(ex.getCause());
-                    } catch (Throwable t) {
-                        LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback  implicittx " + txId, t);
-                        error.addSuppressed(t);
-                    }
-                }
-                if (!wasHoldingTableSpaceLock) {
-                    if (exclusive) {
-                        releaseWriteLock(context.getTableSpaceLock(), "begin implicit transaction");
+                if (error == null || txId <= 0) {
+                    releaseImplicitTransactionLock(context, wasHoldingTableSpaceLock);
+                    if (error == null) {
+                        finalResult.complete(result);
                     } else {
-                        releaseReadLock(context.getTableSpaceLock(), "begin implicit transaction");
+                        finalResult.completeExceptionally(error);
                     }
+                    return;
                 }
+                LOGGER.log(Level.FINE, tableSpaceName + " force rollback of implicit transaction " + txId, error);
+                CompletableFuture<StatementExecutionResult> rollback;
+                try {
+                    rollback = rollbackTransaction(new RollbackTransactionStatement(tableSpaceName, txId), context);
+                } catch (Throwable t) {
+                    rollback = Futures.exception(t);
+                }
+                rollback.whenComplete((rollbackResult, rollbackError) -> {
+                    if (rollbackError != null) {
+                        Throwable cause = rollbackError instanceof CompletionException && rollbackError.getCause() != null
+                                ? rollbackError.getCause() : rollbackError;
+                        LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback implicit tx " + txId, cause);
+                        error.addSuppressed(cause);
+                    }
+                    releaseImplicitTransactionLock(context, wasHoldingTableSpaceLock);
+                    finalResult.completeExceptionally(error);
+                });
             });
             return finalResult;
         } else {
             return executeStatementAsyncInternal(statement, context, transactionContext);
+        }
+    }
+
+    private void releaseImplicitTransactionLock(StatementEvaluationContext context, boolean wasHoldingTableSpaceLock) {
+        if (!wasHoldingTableSpaceLock) {
+            releaseReadLock(context.getTableSpaceLock(), "begin implicit transaction");
+            context.setTableSpaceLock(0);
+        }
+    }
+
+    /**
+     * Runs a DDL statement that starts an implicit transaction: BEGIN, the statement and, if it fails,
+     * the ROLLBACK of the transaction, all on the calling thread and under the tablespace write lock.
+     * <p>
+     * DDL statements validate what they do against the state of the tablespace (for instance the
+     * pending transactions) and rely on the write lock to keep it stable until their entries are
+     * applied, so the lock taken for the implicit transaction must already be the write lock. Nothing
+     * here waits for a task on callbacksExecutor: holding the write lock, that would deadlock as soon
+     * as the threads of the pool are all blocked waiting for the tablespace lock (for instance running
+     * the next statement of a batch). The log writes are awaited on the calling thread, as the DDL
+     * statements already do for their own entries.
+     */
+    private CompletableFuture<StatementExecutionResult> executeDDLInImplicitTransaction(Statement statement, StatementEvaluationContext context) {
+        boolean lockAcquired = false;
+        if (context.getTableSpaceLock() == 0) {
+            context.setTableSpaceLock(acquireWriteLock(statement));
+            lockAcquired = true;
+        }
+        long txId = 0;
+        try {
+            txId = beginTransactionSync();
+            // the DDL statements complete synchronously
+            return CompletableFuture.completedFuture(Futures.result(
+                    executeStatementAsyncInternal(statement, context, new TransactionContext(txId))));
+        } catch (Throwable error) {
+            if (txId > 0) {
+                LOGGER.log(Level.FINE, tableSpaceName + " force rollback of implicit transaction " + txId, error);
+                try {
+                    rollbackTransactionSync(txId, context);
+                } catch (Throwable t) {
+                    LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback implicit tx " + txId, t);
+                    error.addSuppressed(t);
+                }
+            }
+            return Futures.exception(error);
+        } finally {
+            if (lockAcquired) {
+                releaseWriteLock(context.getTableSpaceLock(), statement);
+                context.setTableSpaceLock(0);
+            }
         }
     }
 
@@ -1567,7 +1611,7 @@ public class TableSpaceManager {
                 if (transaction != null) {
                     res = Futures.exception(new StatementExecutionException("transaction already started"));
                 } else {
-                    res = beginTransactionAsync(context, true, false);
+                    res = beginTransactionAsync(context, true);
                 }
             } else if (statement instanceof CommitTransactionStatement) {
                 res = commitTransaction((CommitTransactionStatement) statement, context);
@@ -2467,18 +2511,17 @@ public class TableSpaceManager {
 
     /**
      * Writes and applies the BEGIN of a new transaction. When the context holds no tablespace lock
-     * one is taken, the write lock if exclusive is true, otherwise the read lock; it is released when
-     * the BEGIN completes if releaseLock is true, otherwise it is left in the context for the caller
-     * to release.
+     * the read lock is taken; it is released when the BEGIN completes if releaseLock is true,
+     * otherwise it is left in the context for the caller to release.
      */
-    private CompletableFuture<StatementExecutionResult> beginTransactionAsync(StatementEvaluationContext context, boolean releaseLock, boolean exclusive) throws StatementExecutionException {
+    private CompletableFuture<StatementExecutionResult> beginTransactionAsync(StatementEvaluationContext context, boolean releaseLock) throws StatementExecutionException {
 
         long id = newTransactionId.incrementAndGet();
 
         LogEntry entry = LogEntryFactory.beginTransaction(id);
         boolean lockAcquired = false;
         if (context.getTableSpaceLock() == 0) {
-            long lockStamp = exclusive ? acquireWriteLock("begin transaction") : acquireReadLock("begin transaction");
+            long lockStamp = acquireReadLock("begin transaction");
             context.setTableSpaceLock(lockStamp);
             lockAcquired = true;
         }
@@ -2499,17 +2542,59 @@ public class TableSpaceManager {
         if (lockAcquired && releaseLock) {
             long lockStamp = context.getTableSpaceLock();
             res = res.whenComplete((r, error) -> {
-                if (exclusive) {
-                    releaseWriteLock(lockStamp, "begin transaction");
-                } else {
-                    releaseReadLock(lockStamp, "begin transaction");
-                }
+                releaseReadLock(lockStamp, "begin transaction");
                 // the lock is not held anymore: a statement reusing this context must take it again
                 context.setTableSpaceLock(0);
             });
         }
         return res;
 
+    }
+
+    /**
+     * Writes and applies the BEGIN of a new transaction on the calling thread, which must hold the
+     * tablespace lock: the write to the log is awaited here instead of continuing on
+     * callbacksExecutor, so that a caller holding the tablespace lock never waits for a thread of that
+     * pool.
+     *
+     * @return the id of the new transaction
+     */
+    private long beginTransactionSync() throws LogNotAvailableException, DataStorageManagerException {
+        long id = newTransactionId.incrementAndGet();
+        LogEntry entry = LogEntryFactory.beginTransaction(id);
+        CommitLogResult pos = log.log(entry, false);
+        pos.getLogSequenceNumber();
+        apply(pos, entry, false);
+        return id;
+    }
+
+    /**
+     * Rolls back a transaction on the calling thread, with the same steps as
+     * {@link #rollbackTransaction(RollbackTransactionStatement, StatementEvaluationContext)} but
+     * without any task on callbacksExecutor, see {@link #beginTransactionSync()}. The tablespace read
+     * lock is taken if the context holds no lock.
+     */
+    private void rollbackTransactionSync(long txId, StatementEvaluationContext context) throws StatementExecutionException {
+        long lockStamp = 0;
+        if (context.getTableSpaceLock() == 0) {
+            lockStamp = acquireReadLock("rollback transaction");
+        }
+        try {
+            validateTransactionBeforeTxCommand(txId);
+            LogEntry entry = LogEntryFactory.rollbackTransaction(txId);
+            CommitLogResult pos = logTransactionCompletion(txId, entry);
+            try {
+                pos.getLogSequenceNumber();
+            } catch (LogNotAvailableException err) {
+                applyRollbackAfterLogFailure(txId);
+                throw err;
+            }
+            apply(pos, entry, false);
+        } finally {
+            if (lockStamp != 0) {
+                releaseReadLock(lockStamp, "rollback transaction");
+            }
+        }
     }
 
     private CompletableFuture<StatementExecutionResult> rollbackTransaction(RollbackTransactionStatement statement, StatementEvaluationContext context) throws StatementExecutionException {
