@@ -39,9 +39,11 @@ import herddb.model.TransactionContext;
 import herddb.model.commands.CreateTableSpaceStatement;
 import herddb.server.ServerConfiguration;
 import herddb.sql.TranslatedQuery;
+import herddb.utils.DataAccessor;
 import herddb.utils.SystemInstrumentation;
 import java.lang.reflect.Field;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -144,6 +146,56 @@ public class ImplicitTransactionCallbacksPoolTest {
             TestUtils.commitTransaction(manager, "tblspace1", result.transactionId);
             assertTrue(tableSpaceManager.getTableManager("t") == null);
             assertTrue(tableSpaceManager.getTransactions().isEmpty());
+        }
+    }
+
+    /**
+     * ALTER TABLE inside an explicit transaction commits the transaction under the tablespace write
+     * lock; meanwhile the only thread of the callbacks executor runs a statement that waits for the
+     * tablespace lock. The commit must not need that thread.
+     */
+    @Test(timeout = 60000)
+    public void alterTableInTransactionCommitsWithoutTheCallbacksExecutor() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
+            long tx = TestUtils.beginTransaction(manager, "tblspace1");
+            executeUpdate(manager, "UPDATE tblspace1.t SET v=5 WHERE k=1", Collections.emptyList(), new TransactionContext(tx));
+
+            CountDownLatch poolThreadBusy = new CountDownLatch(1);
+            CountDownLatch runStatementOnPoolThread = new CountDownLatch(1);
+            TranslatedQuery insert = manager.getPlanner().translate(TableSpace.DEFAULT, "INSERT INTO tblspace1.other (k,v) values(1,1)",
+                    Collections.emptyList(), true, true, false, -1);
+            Future<CompletableFuture<StatementExecutionResult>> poolThreadStatement = manager.getCallbacksExecutor().submit(() -> {
+                poolThreadBusy.countDown();
+                assertTrue(runStatementOnPoolThread.await(30, TimeUnit.SECONDS));
+                return manager.executePlanAsync(insert.plan, insert.context, TransactionContext.NO_TRANSACTION);
+            });
+            assertTrue(poolThreadBusy.await(30, TimeUnit.SECONDS));
+
+            // the ALTER TABLE holds the write lock when it claims the completion of the transaction:
+            // from now on the pool thread blocks waiting for the tablespace lock
+            SystemInstrumentation.addListener(new SystemInstrumentation.SingleInstrumentationPointListener("transactionCompletionClaimed") {
+                @Override
+                public void acceptSingle(Object... args) throws Exception {
+                    assertTrue(isTableSpaceWriteLocked(tableSpaceManager));
+                    runStatementOnPoolThread.countDown();
+                }
+            });
+            Future<StatementExecutionResult> alter = executor.submit(() ->
+                    execute(manager, "ALTER TABLE tblspace1.t ADD COLUMN c int", Collections.emptyList(), new TransactionContext(tx)));
+
+            StatementExecutionResult result = alter.get(20, TimeUnit.SECONDS);
+            assertEquals(0, result.transactionId);
+            poolThreadStatement.get(20, TimeUnit.SECONDS).get(20, TimeUnit.SECONDS);
+            assertTrue(tableSpaceManager.getTransactions().isEmpty());
+            try (DataScanner scanner = scan(manager, "SELECT k, v, c FROM tblspace1.t", Collections.emptyList())) {
+                List<DataAccessor> rows = scanner.consume();
+                assertEquals(1, rows.size());
+                assertEquals(5, rows.get(0).get("v"));
+            }
+            try (DataScanner scanner = scan(manager, "SELECT * FROM tblspace1.other", Collections.emptyList())) {
+                assertEquals(1, scanner.consume().size());
+            }
         }
     }
 

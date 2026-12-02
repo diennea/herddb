@@ -1772,9 +1772,12 @@ public class TableSpaceManager {
                     throw new StatementExecutionException("transaction " + transaction.transactionId + " is for tablespace " + transaction.tableSpace + ", not for " + tableSpaceName);
                 }
                 LOGGER.log(Level.INFO, "Implicitly committing transaction " + transactionContext.transactionId + " due to an ALTER TABLE statement in tablespace " + tableSpaceName);
+                // committed on this thread: the write lock is held, so waiting for a COMMIT applied on
+                // callbacksExecutor would deadlock as soon as the threads of that pool are all blocked
+                // waiting for the tablespace lock
                 try {
-                    commitTransaction(new CommitTransactionStatement(tableSpaceName, transactionContext.transactionId), context).join();
-                } catch (CompletionException err) {
+                    commitTransactionSync(transactionContext.transactionId);
+                } catch (LogNotAvailableException | DataStorageManagerException err) {
                     throw new StatementExecutionException(err);
                 }
                 transactionContext = TransactionContext.NO_TRANSACTION;
@@ -2701,6 +2704,25 @@ public class TableSpaceManager {
                 releaseReadLock(lockStamp, "rollback transaction");
             }
         }
+    }
+
+    /**
+     * Commits a transaction on the calling thread, which must hold the tablespace lock, with the same
+     * steps as {@link #commitTransaction(CommitTransactionStatement, StatementEvaluationContext)} but
+     * without any task on callbacksExecutor, see {@link #beginTransactionSync()}.
+     */
+    private void commitTransactionSync(long txId) throws StatementExecutionException, LogNotAvailableException, DataStorageManagerException {
+        validateTransactionBeforeTxCommand(txId);
+        LogEntry entry = LogEntryFactory.commitTransaction(txId);
+        CommitLogResult pos = logTransactionCompletion(txId, entry);
+        try {
+            pos.getLogSequenceNumber();
+        } catch (LogNotAvailableException err) {
+            // as in commitTransaction: the transaction must not survive a COMMIT reported as failed
+            applyRollbackAfterLogFailure(txId);
+            throw err;
+        }
+        apply(pos, entry, false);
     }
 
     private CompletableFuture<StatementExecutionResult> rollbackTransaction(RollbackTransactionStatement statement, StatementEvaluationContext context) throws StatementExecutionException {
