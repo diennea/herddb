@@ -224,14 +224,14 @@ public abstract class AbstractIndexManager implements AutoCloseable {
             createdInTransaction = 0;
         }
         if (lockManager != null) {
-            transaction.releaseLocksOnTable(getIndexName(), lockManager);
+            transaction.releaseLocks(lockManager);
         }
     }
 
 
     final void onTransactionRollback(Transaction transaction) {
         if (lockManager != null) {
-            transaction.releaseLocksOnTable(getIndexName(), lockManager);
+            transaction.releaseLocks(lockManager);
         }
     }
 

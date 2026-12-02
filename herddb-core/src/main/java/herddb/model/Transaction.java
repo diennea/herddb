@@ -36,15 +36,14 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-import org.apache.commons.collections.map.HashedMap;
 
 /**
  * A Transaction, that is a series of Statement which must be executed with ACID
@@ -56,7 +55,15 @@ public class Transaction {
 
     public final long transactionId;
     public final String tableSpace;
-    public final Map<String, HashedMap> locks;
+    /**
+     * The locks held by this transaction, grouped by the lock manager that granted them: the lock
+     * manager of a table for row locks, the lock manager of a unique index for the locks on its
+     * values. Lock managers are compared by identity, so a table dropped and created again with the
+     * same name, or an index with the name of a table, never shares an entry with another lock
+     * manager, and every lock is released through the lock manager that granted it. Concurrent maps:
+     * the validations of DDL statements read them while scans of the transaction add locks.
+     */
+    private final Map<ILocalLockManager, HeldLocks> locks = new ConcurrentHashMap<>();
     public final Map<String, Map<Bytes, Record>> changedRecords;
     public final Map<String, Map<Bytes, Record>> newRecords;
     public final Map<String, Set<Bytes>> deletedRecords;
@@ -75,7 +82,6 @@ public class Transaction {
     public Transaction(long transactionId, String tableSpace, CommitLogResult lastSequenceNumber) {
         this.transactionId = transactionId;
         this.tableSpace = tableSpace;
-        this.locks = new HashMap<>();
         this.changedRecords = new HashMap<>();
         this.newRecords = new HashMap<>();
         this.deletedRecords = new HashMap<>();
@@ -149,21 +155,51 @@ public class Transaction {
         lastActivityTs = System.currentTimeMillis();
     }
 
-    public LockHandle lookupLock(String tableName, Bytes key) {
-        HashedMap ll = locks.get(tableName);
-        if (ll == null || ll.isEmpty()) {
-            return null;
+    /**
+     * The locks granted to this transaction by one lock manager.
+     */
+    private static final class HeldLocks {
+
+        private final String name;
+        private final boolean index;
+        private final Map<Bytes, LockHandle> handles = new ConcurrentHashMap<>();
+
+        private HeldLocks(String name, boolean index) {
+            this.name = name;
+            this.index = index;
         }
-        return (LockHandle) ll.get(key);
     }
 
-    public void registerLockOnTable(String tableName, LockHandle handle) {
-        HashedMap ll = locks.get(tableName);
-        if (ll == null) {
-            ll = new HashedMap();
-            locks.put(tableName, ll);
+    public LockHandle lookupLock(ILocalLockManager lockManager, Bytes key) {
+        HeldLocks held = locks.get(lockManager);
+        if (held == null) {
+            return null;
         }
-        ll.put(handle.key, handle);
+        return held.handles.get(key);
+    }
+
+    /**
+     * Registers a lock granted to this transaction.
+     *
+     * @param lockManager the lock manager that granted the lock, the only one it can be released on
+     * @param name the name of the table, or of the index, the lock manager belongs to
+     * @param index true if the lock manager belongs to an index, false if it belongs to a table
+     * @param key the locked key
+     * @param handle the lock
+     */
+    public void registerLock(ILocalLockManager lockManager, String name, boolean index, Bytes key, LockHandle handle) {
+        locks.computeIfAbsent(lockManager, m -> new HeldLocks(name, index)).handles.put(key, handle);
+    }
+
+    /**
+     * Forgets a lock that the caller has already released, for instance a read lock upgraded to a
+     * write lock.
+     */
+    public void unregisterLock(ILocalLockManager lockManager, Bytes key, LockHandle handle) {
+        HeldLocks held = locks.get(lockManager);
+        if (held != null) {
+            held.handles.remove(key, handle);
+        }
     }
 
     public synchronized void registerNewTable(Table table, CommitLogResult writeResult) {
@@ -236,29 +272,83 @@ public class Transaction {
 
     }
 
-    public void releaseLocksOnTable(String tableName, ILocalLockManager lockManager) {
-        Map<Bytes, LockHandle> ll = locks.get(tableName);
-        if (ll != null) {
-            for (LockHandle l : ll.values()) {
+    /**
+     * Releases the locks granted to this transaction by the given lock manager.
+     */
+    public void releaseLocks(ILocalLockManager lockManager) {
+        HeldLocks held = locks.remove(lockManager);
+        if (held != null) {
+            for (LockHandle l : held.handles.values()) {
                 lockManager.releaseLock(l);
             }
         }
     }
 
-    private static final Logger LOG = Logger.getLogger(Transaction.class.getName());
-
-    public void unregisterUpgradedLocksOnTable(String tableName, LockHandle lock) {
-        Map<Bytes, LockHandle> ll = locks.get(tableName);
-        if (ll != null) {
-            for (Iterator<Map.Entry<Bytes, LockHandle>> it = ll.entrySet().iterator(); it.hasNext(); ) {
-                Map.Entry<Bytes, LockHandle> next = it.next();
-                if (next.getValue() == lock) {
-                    it.remove();
-                    break;
+    /**
+     * Releases the locks still held by this transaction once its COMMIT or ROLLBACK has been
+     * applied. Every table and index releases the locks of its own lock manager first, so what is
+     * left here belongs to the lock manager of a table or an index that has been disposed in the
+     * meantime (a scan can lock a record of a table whose DROP TABLE has been validated but not yet
+     * applied, see TableSpaceManager.scan). Nobody can use such a lock manager anymore except the
+     * statements still running on the disposed table, which are better woken up than left waiting.
+     * The completion is already in the log, so a failure here is only reported.
+     */
+    public void releaseRemainingLocks() {
+        for (Map.Entry<ILocalLockManager, HeldLocks> entry : locks.entrySet()) {
+            ILocalLockManager lockManager = entry.getKey();
+            HeldLocks held = entry.getValue();
+            locks.remove(lockManager);
+            for (LockHandle l : held.handles.values()) {
+                try {
+                    lockManager.releaseLock(l);
+                } catch (RuntimeException err) {
+                    LOG.log(Level.SEVERE, "transaction " + transactionId + " on tablespace " + tableSpace
+                            + ": cannot release a lock of " + (held.index ? "index " : "table ") + held.name, err);
                 }
             }
         }
     }
+
+    /**
+     * Returns the locks held on the records of the table with the given name, or null if the
+     * transaction has never locked any of them. For monitoring and tests only.
+     */
+    public Map<Bytes, LockHandle> getLocksOnTable(String tableName) {
+        return getLocks(tableName, false);
+    }
+
+    /**
+     * Returns the locks held on the values of the index with the given name, or null if the
+     * transaction has never locked any of them. For monitoring and tests only.
+     */
+    public Map<Bytes, LockHandle> getLocksOnIndex(String indexName) {
+        return getLocks(indexName, true);
+    }
+
+    private Map<Bytes, LockHandle> getLocks(String name, boolean index) {
+        Map<Bytes, LockHandle> result = null;
+        for (HeldLocks held : locks.values()) {
+            if (held.index == index && held.name.equals(name)) {
+                if (result == null) {
+                    result = new HashMap<>();
+                }
+                result.putAll(held.handles);
+            }
+        }
+        return result;
+    }
+
+    private boolean holdsLocks(String name, boolean index) {
+        for (HeldLocks held : locks.values()) {
+            // a read lock is released as soon as the record has been read, leaving the map empty
+            if (held.index == index && held.name.equals(name) && !held.handles.isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static final Logger LOG = Logger.getLogger(Transaction.class.getName());
 
     /**
      * @param tableName
@@ -570,12 +660,12 @@ public class Transaction {
 
     }
 
-    public void releaseLockOnKey(String tableName, Bytes key, ILocalLockManager locksManager) {
-        Map<Bytes, LockHandle> ll = locks.get(tableName);
-        if (ll != null) {
-            LockHandle lock = ll.remove(key);
+    public void releaseLockOnKey(ILocalLockManager lockManager, Bytes key) {
+        HeldLocks held = locks.get(lockManager);
+        if (held != null) {
+            LockHandle lock = held.handles.remove(key);
             if (lock != null) {
-                locksManager.releaseLock(lock);
+                lockManager.releaseLock(lock);
             }
         }
     }
@@ -595,9 +685,7 @@ public class Transaction {
      * @return true if the transaction is working on the table
      */
     public boolean isOnTable(String name) {
-        HashedMap tableLocks = locks.get(name);
-        // a read lock is released as soon as the record has been read, leaving the map empty
-        return (tableLocks != null && !tableLocks.isEmpty())
+        return holdsLocks(name, false)
                 || newRecords.containsKey(name)
                 || changedRecords.containsKey(name)
                 || deletedRecords.containsKey(name)
@@ -614,8 +702,7 @@ public class Transaction {
      * @return true if the transaction is working on the index
      */
     public boolean isOnIndex(String indexName) {
-        HashedMap indexLocks = locks.get(indexName);
-        return (indexLocks != null && !indexLocks.isEmpty())
+        return holdsLocks(indexName, true)
                 || (newIndexes != null && newIndexes.containsKey(indexName))
                 || (droppedIndexes != null && droppedIndexes.contains(indexName));
     }

@@ -413,6 +413,8 @@ public class TableSpaceManager {
                         }
                     }
                 }
+                // locks granted by the lock managers of tables and indexes disposed in the meantime
+                transaction.releaseRemainingLocks();
                 transactions.remove(transaction.transactionId);
             }
             break;
@@ -465,6 +467,8 @@ public class TableSpaceManager {
                     writeTablesOnDataStorageManager(position, false);
                     dbmanager.getPlanner().clearCache();
                 }
+                // locks granted by the lock managers of tables and indexes disposed in the meantime
+                transaction.releaseRemainingLocks();
                 transactions.remove(transaction.transactionId);
             }
             break;

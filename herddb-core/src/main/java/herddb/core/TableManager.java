@@ -1069,14 +1069,14 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
     }
 
     private LockHandle lockForWrite(Bytes key, Transaction transaction) {
-        return lockForWrite(key, transaction, table.name, locksManager);
+        return lockForWrite(key, transaction, table.name, false, locksManager);
     }
 
-    private static LockHandle lockForWrite(Bytes key, Transaction transaction, String lockKey, ILocalLockManager locksManager) {
+    private static LockHandle lockForWrite(Bytes key, Transaction transaction, String lockOwner, boolean indexLock, ILocalLockManager locksManager) {
 //        LOGGER.log(Level.SEVERE, "lockForWrite for " + key + " tx " + transaction);
         try {
             if (transaction != null) {
-                LockHandle lock = transaction.lookupLock(lockKey, key);
+                LockHandle lock = transaction.lookupLock(locksManager, key);
                 if (lock != null) {
                     if (lock.write) {
                         // transaction already locked the key for writes
@@ -1084,14 +1084,14 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                     } else {
                         // transaction already locked the key, but we need to upgrade the lock
                         locksManager.releaseLock(lock);
-                        transaction.unregisterUpgradedLocksOnTable(lockKey, lock);
+                        transaction.unregisterLock(locksManager, key, lock);
                         lock = locksManager.acquireWriteLockForKey(key);
-                        transaction.registerLockOnTable(lockKey, lock);
+                        transaction.registerLock(locksManager, lockOwner, indexLock, key, lock);
                         return lock;
                     }
                 } else {
                     lock = locksManager.acquireWriteLockForKey(key);
-                    transaction.registerLockOnTable(lockKey, lock);
+                    transaction.registerLock(locksManager, lockOwner, indexLock, key, lock);
                     return lock;
                 }
             } else {
@@ -1105,19 +1105,19 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
     }
 
     private LockHandle lockForRead(Bytes key, Transaction transaction) {
-        return lockForRead(key, transaction, table.name, locksManager);
+        return lockForRead(key, transaction, table.name, false, locksManager);
     }
 
-    private static LockHandle lockForRead(Bytes key, Transaction transaction, String lockKey, ILocalLockManager locksManager) {
+    private static LockHandle lockForRead(Bytes key, Transaction transaction, String lockOwner, boolean indexLock, ILocalLockManager locksManager) {
         try {
             if (transaction != null) {
-                LockHandle lock = transaction.lookupLock(lockKey, key);
+                LockHandle lock = transaction.lookupLock(locksManager, key);
                 if (lock != null) {
                     // transaction already locked the key
                     return lock;
                 } else {
                     lock = locksManager.acquireReadLockForKey(key);
-                    transaction.registerLockOnTable(lockKey, lock);
+                    transaction.registerLock(locksManager, lockOwner, indexLock, key, lock);
                     return lock;
                 }
             } else {
@@ -1191,7 +1191,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             if (uniqueIndexes != null) {
                 for (UniqueIndexLockReference uniqueIndexLock : uniqueIndexes) {
                     AbstractIndexManager index = uniqueIndexLock.indexManager;
-                    LockHandle lockForIndex = lockForWrite(uniqueIndexLock.key, transaction, index.getIndexName(), index.getLockManager());
+                    LockHandle lockForIndex = lockForWrite(uniqueIndexLock.key, transaction, index.getIndexName(), true, index.getLockManager());
                     if (transaction == null) {
                         uniqueIndexLock.lockHandle = lockForIndex;
                     }
@@ -1585,7 +1585,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                                         }
                                         UniqueIndexLockReference uniqueIndexLock = new UniqueIndexLockReference(index, indexKey);
                                         uniqueIndexes.add(uniqueIndexLock);
-                                        LockHandle lockForIndex = lockForWrite(uniqueIndexLock.key, transaction, index.getIndexName(), index.getLockManager());
+                                        LockHandle lockForIndex = lockForWrite(uniqueIndexLock.key, transaction, index.getIndexName(), true, index.getLockManager());
                                         if (transaction == null) {
                                             uniqueIndexLock.lockHandle = lockForIndex;
                                         }
@@ -1676,7 +1676,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                                         }
                                         UniqueIndexLockReference uniqueIndexLock = new UniqueIndexLockReference(index, indexKey);
                                         uniqueIndexes.add(uniqueIndexLock);
-                                        LockHandle lockForIndex = lockForWrite(uniqueIndexLock.key, transaction, index.getIndexName(), index.getLockManager());
+                                        LockHandle lockForIndex = lockForWrite(uniqueIndexLock.key, transaction, index.getIndexName(), true, index.getLockManager());
                                         if (transaction == null) {
                                             uniqueIndexLock.lockHandle = lockForIndex;
                                         }
@@ -2053,7 +2053,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
         } finally {
             checkpointLock.asReadLock().unlock();
         }
-        transaction.releaseLocksOnTable(table.name, locksManager);
+        transaction.releaseLocks(locksManager);
         if (forceFlushTableData) {
             LOGGER.log(Level.FINE, "forcing local checkpoint, table " + table.name + " will be visible to all transactions now");
             checkpoint(false);
@@ -2062,7 +2062,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
 
     @Override
     public void onTransactionRollback(Transaction transaction) {
-        transaction.releaseLocksOnTable(table.name, locksManager);
+        transaction.releaseLocks(locksManager);
     }
 
     @Override
@@ -2644,7 +2644,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                         locksManager.releaseReadLock(lock);
                     });
                 } else if (!context.isForceRetainReadLock() && !lock.write) {
-                    transaction.releaseLockOnKey(table.name, key, locksManager);
+                    transaction.releaseLockOnKey(locksManager, key);
                 }
             }
             return res;
@@ -3761,7 +3761,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                         transaction.touch();
                     }
                     Bytes key = entry.getKey();
-                    boolean already_locked = transaction != null && transaction.lookupLock(table.name, key) != null;
+                    boolean already_locked = transaction != null && transaction.lookupLock(locksManager, key) != null;
                     boolean record_discarded = !already_locked;
                     LockHandle lock = acquireLock ? (forWrite ? lockForWrite(key, transaction) : lockForRead(key, transaction)) : null;
 //                    LOGGER.log(Level.SEVERE, "CREATED LOCK " + lock + " for " + key);
@@ -3808,7 +3808,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                             if (transaction == null) {
                                 locksManager.releaseLock(lock);
                             } else if (!already_locked) {
-                                transaction.releaseLockOnKey(table.name, key, locksManager);
+                                transaction.releaseLockOnKey(locksManager, key);
                             }
                         }
                     }
@@ -3944,7 +3944,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
 
         Bytes key = entry.getKey();
         boolean keep_lock = false;
-        boolean already_locked = transaction != null && transaction.lookupLock(table.name, key) != null;
+        boolean already_locked = transaction != null && transaction.lookupLock(locksManager, key) != null;
         LockHandle lock = acquireLock ? (forWrite ? lockForWrite(key, transaction) : lockForRead(key, transaction)) : null;
         try {
             if (transaction != null) {
@@ -3990,7 +3990,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                     locksManager.releaseLock(lock);
                 }
             } else if (!keep_lock && !already_locked) {
-                transaction.releaseLockOnKey(table.name, key, locksManager);
+                transaction.releaseLockOnKey(locksManager, key);
             }
         }
     }
