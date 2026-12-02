@@ -29,6 +29,7 @@ import herddb.client.ClientSideMetadataProviderException;
 import herddb.client.HDBClient;
 import herddb.client.HDBConnection;
 import herddb.client.HDBException;
+import herddb.codec.RecordSerializer;
 import herddb.core.AbstractTableManager.TableCheckpoint;
 import herddb.core.stats.TableManagerStats;
 import herddb.core.stats.TableSpaceManagerStats;
@@ -74,6 +75,7 @@ import herddb.model.Index;
 import herddb.model.IndexAlreadyExistsException;
 import herddb.model.IndexDoesNotExistException;
 import herddb.model.NodeMetadata;
+import herddb.model.Record;
 import herddb.model.Statement;
 import herddb.model.StatementEvaluationContext;
 import herddb.model.StatementExecutionException;
@@ -87,6 +89,7 @@ import herddb.model.TableSpaceDoesNotExistException;
 import herddb.model.Transaction;
 import herddb.model.TransactionContext;
 import herddb.model.TransactionResult;
+import herddb.model.UniqueIndexContraintViolationException;
 import herddb.model.commands.AlterTableStatement;
 import herddb.model.commands.BeginTransactionStatement;
 import herddb.model.commands.CommitTransactionStatement;
@@ -108,6 +111,7 @@ import herddb.storage.DataStorageManager;
 import herddb.storage.DataStorageManagerException;
 import herddb.storage.FullTableScanConsumer;
 import herddb.utils.Bytes;
+import herddb.utils.DataAccessor;
 import herddb.utils.Futures;
 import herddb.utils.KeyValue;
 import herddb.utils.SystemInstrumentation;
@@ -139,6 +143,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.StampedLock;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -1995,6 +2000,76 @@ public class TableSpaceManager {
         }
         if (index.unique) {
             checkNoPendingValuesForUniqueIndex(index, tableManager, transaction);
+            checkNoDuplicateValuesForUniqueIndex(index, tableManager, transaction);
+        }
+    }
+
+    /**
+     * Refuses a UNIQUE index on a table that already holds two records with the same value. The check
+     * must happen before the CREATE INDEX entry is written to the log: the build of the index, while
+     * the entry is applied, does not check uniqueness, and failing there would leave in the log an
+     * entry that the replay applies anyway. The caller holds the tablespace write lock, and
+     * {@link #checkNoPendingValuesForUniqueIndex} has ruled out the pending changes of the other
+     * transactions, so the records checked here are exactly those the index is built from, as seen by
+     * the transaction creating it: its pending deletes, and on a table it created its pending inserts
+     * and updates, are taken into account.
+     * <p>
+     * The values are compared as the index stores them, serialized by
+     * {@link RecordSerializer#serializeIndexKey}, so NULL follows the rules of the statements that
+     * check a UNIQUE index: a record whose first indexed column is NULL is not indexed and never
+     * clashes, while a NULL in a following column truncates the value to the columns before it.
+     * <p>
+     * This costs one more scan of the table, and a set of the distinct values, on CREATE UNIQUE INDEX.
+     * The scan always runs to the end, so that no scan of the table is abandoned half way.
+     */
+    private void checkNoDuplicateValuesForUniqueIndex(Index index, AbstractTableManager tableManager, Transaction transaction)
+            throws StatementExecutionException {
+        Table table = tableManager.getTable();
+        Set<Bytes> values = new HashSet<>();
+        Record[] duplicate = new Record[1];
+        Consumer<Record> check = record -> {
+            if (duplicate[0] != null) {
+                return;
+            }
+            Bytes indexKey = RecordSerializer.serializeIndexKey(record.getDataAccessor(table), index, index.columnNames);
+            if (indexKey != null && !values.add(indexKey)) {
+                duplicate[0] = record;
+            }
+        };
+        try {
+            tableManager.scanForIndexRebuild(record -> {
+                if (transaction == null) {
+                    check.accept(record);
+                    return;
+                }
+                if (transaction.recordDeleted(table.name, record.key)) {
+                    return;
+                }
+                Record updated = transaction.recordUpdated(table.name, record.key);
+                check.accept(updated != null ? updated : record);
+            });
+            if (transaction != null) {
+                Collection<Record> inserted = transaction.getNewRecordsForTable(table.name);
+                if (inserted != null) {
+                    inserted.forEach(check);
+                }
+            }
+        } catch (DataStorageManagerException | IllegalArgumentException err) {
+            throw new StatementExecutionException("cannot create UNIQUE index " + index.name + " on table " + tableSpaceName + "." + table.name
+                    + ": " + err.getMessage(), err);
+        }
+        if (duplicate[0] != null) {
+            DataAccessor record = duplicate[0].getDataAccessor(table);
+            StringBuilder value = new StringBuilder();
+            for (String column : index.columnNames) {
+                if (value.length() > 0) {
+                    value.append(", ");
+                }
+                value.append(column).append('=').append(record.get(column));
+            }
+            throw new UniqueIndexContraintViolationException(index.name, duplicate[0].key, "cannot create UNIQUE index " + index.name
+                    + " on table " + tableSpaceName + "." + table.name + ": more than one record has " + value
+                    + " (one of them has primary key " + RecordSerializer.deserializePrimaryKey(duplicate[0].key, table) + ")");
         }
     }
 

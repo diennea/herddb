@@ -268,4 +268,125 @@ public class CreateUniqueIndexValidationTest {
             }
         }
     }
+
+    /**
+     * The build of the index never checks uniqueness, so duplicates already in the table must be
+     * found before the CREATE INDEX entry is written to the log.
+     */
+    @Test
+    public void refusedOnDuplicateCommittedValues() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            executeUpdate(manager, "INSERT INTO tblspace1.t (k,v) values(4,2)", Collections.emptyList());
+            try {
+                execute(manager, "CREATE UNIQUE INDEX iv ON tblspace1.t(v)", Collections.emptyList());
+                fail("CREATE UNIQUE INDEX should have been refused");
+            } catch (UniqueIndexContraintViolationException expected) {
+                assertTrue(expected.getMessage(), expected.getMessage().contains("more than one record has v=2"));
+            }
+            assertFalse(indexExists(manager, "iv"));
+            // also with AUTOTRANSACTION and in an explicit transaction
+            try {
+                execute(manager, "CREATE UNIQUE INDEX iv ON tblspace1.t(v)", Collections.emptyList(), TransactionContext.AUTOTRANSACTION_TRANSACTION);
+                fail("CREATE UNIQUE INDEX should have been refused");
+            } catch (UniqueIndexContraintViolationException expected) {
+            }
+            long tx = beginTransaction(manager, "tblspace1");
+            try {
+                execute(manager, "CREATE UNIQUE INDEX iv ON tblspace1.t(v)", Collections.emptyList(), new TransactionContext(tx));
+                fail("CREATE UNIQUE INDEX should have been refused");
+            } catch (UniqueIndexContraintViolationException expected) {
+            }
+            commitTransaction(manager, "tblspace1", tx);
+            assertFalse(indexExists(manager, "iv"));
+            assertEquals(Arrays.asList("2", "4"), keysWithValue(manager, 2));
+            // a non-unique index is still accepted
+            execute(manager, "CREATE INDEX iv2 ON tblspace1.t(v)", Collections.emptyList());
+        }
+        // nothing about the refused index reached the log
+        try (DBManager manager = restart()) {
+            assertFalse(indexExists(manager, "iv"));
+            assertEquals(Arrays.asList("2", "4"), keysWithValue(manager, 2));
+            executeUpdate(manager, "DELETE FROM tblspace1.t WHERE k=4", Collections.emptyList());
+            execute(manager, "CREATE UNIQUE INDEX iv ON tblspace1.t(v)", Collections.emptyList());
+            assertTrue(indexExists(manager, "iv"));
+        }
+    }
+
+    /**
+     * The values are compared as the index stores them: a record whose first indexed column is NULL
+     * is not indexed and never clashes, a NULL in a following column truncates the value to the
+     * columns before it, as for the statements that check a UNIQUE index.
+     */
+    @Test
+    public void nullValuesAreComparedAsTheIndexStoresThem() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            execute(manager, "CREATE TABLE tblspace1.s (k int primary key, a int)", Collections.emptyList());
+            executeUpdate(manager, "INSERT INTO tblspace1.s (k,a) values(1,null)", Collections.emptyList());
+            executeUpdate(manager, "INSERT INTO tblspace1.s (k,a) values(2,null)", Collections.emptyList());
+            executeUpdate(manager, "INSERT INTO tblspace1.s (k,a) values(3,3)", Collections.emptyList());
+            execute(manager, "CREATE UNIQUE INDEX isa ON tblspace1.s(a)", Collections.emptyList());
+
+            execute(manager, "CREATE TABLE tblspace1.n (k int primary key, a int, b int)", Collections.emptyList());
+            executeUpdate(manager, "INSERT INTO tblspace1.n (k,a,b) values(1,null,1)", Collections.emptyList());
+            executeUpdate(manager, "INSERT INTO tblspace1.n (k,a,b) values(2,null,1)", Collections.emptyList());
+            executeUpdate(manager, "INSERT INTO tblspace1.n (k,a,b) values(3,1,null)", Collections.emptyList());
+            executeUpdate(manager, "INSERT INTO tblspace1.n (k,a,b) values(4,1,2)", Collections.emptyList());
+            execute(manager, "CREATE UNIQUE INDEX iab ON tblspace1.n(a,b)", Collections.emptyList());
+            // as the statements do, (1,NULL) clashes with (1,NULL) but not with (1,2)
+            try {
+                executeUpdate(manager, "INSERT INTO tblspace1.n (k,a,b) values(5,1,null)", Collections.emptyList());
+                fail("the UNIQUE index must refuse a second record with a=1, b=NULL");
+            } catch (UniqueIndexContraintViolationException expected) {
+            }
+
+            execute(manager, "CREATE TABLE tblspace1.n2 (k int primary key, a int, b int)", Collections.emptyList());
+            executeUpdate(manager, "INSERT INTO tblspace1.n2 (k,a,b) values(1,1,null)", Collections.emptyList());
+            executeUpdate(manager, "INSERT INTO tblspace1.n2 (k,a,b) values(2,1,null)", Collections.emptyList());
+            try {
+                execute(manager, "CREATE UNIQUE INDEX iab2 ON tblspace1.n2(a,b)", Collections.emptyList());
+                fail("CREATE UNIQUE INDEX should have been refused");
+            } catch (UniqueIndexContraintViolationException expected) {
+                assertTrue(expected.getMessage(), expected.getMessage().contains("more than one record has a=1, b=null"));
+            }
+        }
+    }
+
+    /**
+     * Inside a transaction the records are checked as that transaction sees them.
+     */
+    @Test
+    public void duplicatesCheckedAsSeenByTheCreatingTransaction() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            executeUpdate(manager, "INSERT INTO tblspace1.t (k,v) values(4,2)", Collections.emptyList());
+            // the transaction deletes one of the duplicates
+            long tx = beginTransaction(manager, "tblspace1");
+            executeUpdate(manager, "DELETE FROM tblspace1.t WHERE k=4", Collections.emptyList(), new TransactionContext(tx));
+            execute(manager, "CREATE UNIQUE INDEX iv ON tblspace1.t(v)", Collections.emptyList(), new TransactionContext(tx));
+            commitTransaction(manager, "tblspace1", tx);
+            assertTrue(indexExists(manager, "iv"));
+            assertEquals(Arrays.asList("2"), keysWithValue(manager, 2));
+
+            // a table created in the transaction holds only pending records
+            long tx2 = beginTransaction(manager, "tblspace1");
+            TransactionContext transactionContext = new TransactionContext(tx2);
+            execute(manager, "CREATE TABLE tblspace1.t2 (k int primary key, v int)", Collections.emptyList(), transactionContext);
+            executeUpdate(manager, "INSERT INTO tblspace1.t2 (k,v) values(1,1)", Collections.emptyList(), transactionContext);
+            executeUpdate(manager, "INSERT INTO tblspace1.t2 (k,v) values(2,2)", Collections.emptyList(), transactionContext);
+            executeUpdate(manager, "UPDATE tblspace1.t2 SET v=1 WHERE k=2", Collections.emptyList(), transactionContext);
+            try {
+                execute(manager, "CREATE UNIQUE INDEX iv2 ON tblspace1.t2(v)", Collections.emptyList(), transactionContext);
+                fail("CREATE UNIQUE INDEX should have been refused");
+            } catch (UniqueIndexContraintViolationException expected) {
+                assertTrue(expected.getMessage(), expected.getMessage().contains("more than one record has v=1"));
+            }
+            executeUpdate(manager, "UPDATE tblspace1.t2 SET v=3 WHERE k=2", Collections.emptyList(), transactionContext);
+            execute(manager, "CREATE UNIQUE INDEX iv2 ON tblspace1.t2(v)", Collections.emptyList(), transactionContext);
+            commitTransaction(manager, "tblspace1", tx2);
+        }
+        try (DBManager manager = restart()) {
+            assertTrue(indexExists(manager, "iv"));
+            assertEquals(Arrays.asList("2"), keysWithValue(manager, 2));
+            assertTrue(manager.getTableSpaceManager("tblspace1").getIndexesOnTable("t2").containsKey("iv2"));
+        }
+    }
 }
