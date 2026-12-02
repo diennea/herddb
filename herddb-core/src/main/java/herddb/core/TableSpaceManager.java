@@ -869,11 +869,12 @@ public class TableSpaceManager {
 
     /**
      * Refuses a statement that would make a transaction start working on a table dropped by another
-     * pending transaction, or whose indexes have been dropped by another pending transaction: once
-     * the drop is committed the changes and the locks of the statement would belong to a table, or
-     * an index, that does not exist anymore, and they would be applied to, or released on, any table
-     * or index later created with the same name (a lock released on another lock manager fails the
-     * COMMIT after it has been written to the log).
+     * pending transaction, or whose indexes have been dropped by another pending transaction. The
+     * changes of a transaction are kept by table name: once the drop of the table is committed they
+     * would be applied to any table later created with the same name. An index dropped by another
+     * transaction is refused for the same reason DROP INDEX refuses an index another transaction is
+     * working on, see dropIndex. The locks of a transaction are not the issue: they are kept by the
+     * lock manager that granted them, and always released through it (see {@link Transaction}).
      */
     private void checkTableNotDroppedByOtherTransaction(String tableName, Transaction transaction) throws StatementExecutionException {
         if (transaction == null) {
@@ -1829,12 +1830,12 @@ public class TableSpaceManager {
             checkNewForeignKeysCanBeAdded(oldTable, newTable);
             validateAlterTable(newTable, context);
             if (!oldTable.name.equalsIgnoreCase(newTable.name)) {
-                // Checked before the entry reaches the log. A pending transaction keeps its changes and
-                // its locks on the table by name: after a rename its COMMIT would look for them under the
-                // new name, so its changes would be lost and its row locks never released. The
-                // transaction of this statement, if any, has already been committed above, and the
-                // tablespace write lock keeps any other transaction from starting to work on the table
-                // before the rename is applied.
+                // Checked before the entry reaches the log. A pending transaction keeps its changes on
+                // the table by name: after a rename its COMMIT would look for them under the new name,
+                // so its changes would be lost (its row locks are kept by the lock manager of the
+                // table, which the rename does not replace). The transaction of this statement, if any,
+                // has already been committed above, and the tablespace write lock keeps any other
+                // transaction from starting to work on the table before the rename is applied.
                 Transaction pending = findOtherTransactionOnTable(oldTable.name, null);
                 if (pending != null) {
                     throw new StatementExecutionException("cannot rename table " + oldTable.tablespace + "." + oldTable.name
@@ -2186,10 +2187,10 @@ public class TableSpaceManager {
                         + Stream.of(childrenTables).map(t -> t.name).collect(Collectors.joining(","));
                 throw new StatementExecutionException(errorMsg);
             }
-            // Checked before the entries reach the log. A pending transaction keeps its changes and
-            // its locks on the table by name: when it commits after the table has been dropped, they
-            // would be applied to, or released on, any table created in the meantime with the same name,
-            // and releasing a lock on another lock manager fails the COMMIT after it has been written.
+            // Checked before the entries reach the log. A pending transaction keeps its changes on the
+            // table by name: when it commits after the table has been dropped, they would be applied
+            // to any table created in the meantime with the same name (its row locks are kept by the
+            // lock manager of the dropped table, and released through it, see Transaction).
             // The caller holds the tablespace write lock, so no transaction can start working on the
             // table before the drop is applied; once a transactional drop is applied the other
             // transactions are kept away from the table by checkTableNotDroppedByOtherTransaction.
@@ -2258,9 +2259,11 @@ public class TableSpaceManager {
                 }
                 throw new IndexDoesNotExistException("index does not exist " + statement.getIndexName() + " on tableSpace " + statement.getTableSpace());
             }
-            // Checked before the entry reaches the log, see dropTable: a pending transaction keeps the
-            // locks it took on the values of a unique index by index name, and would release them, when
-            // it commits, on the lock manager of any index created in the meantime with the same name.
+            // Checked before the entry reaches the log, see dropTable: no other pending transaction may
+            // hold locks on the values of the index, or have created or dropped it. Such locks are kept
+            // by the lock manager of this index and would still be released through it when the
+            // transaction completes (see Transaction), but they guarantee the uniqueness of values the
+            // transaction has not committed yet, and the drop would discard the index they belong to.
             // Once a transactional drop is applied the other transactions are kept away from the table
             // of the index by checkTableNotDroppedByOtherTransaction.
             Transaction pending = findOtherTransactionOnIndex(statement.getIndexName(), transaction);

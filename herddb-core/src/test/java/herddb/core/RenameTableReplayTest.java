@@ -49,8 +49,7 @@ import org.junit.rules.TemporaryFolder;
 
 /**
  * Renaming a table must not leave a pending transaction holding changes or locks on it: the
- * transaction keeps them under the old name, so when it commits its changes are lost and its row
- * locks are never released.
+ * transaction keeps its changes under the old name, so when it commits they would be lost.
  * <p>
  * Every test restarts the server without a checkpoint, so that the state after the restart is
  * rebuilt by replaying the log.

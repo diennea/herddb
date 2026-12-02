@@ -49,9 +49,9 @@ import org.junit.rules.TemporaryFolder;
 
 /**
  * DROP INDEX must not leave a pending transaction holding locks on the values of the dropped unique
- * index: when that transaction commits after an index with the same name has been created, releasing
- * those locks on the lock manager of the new index fails the COMMIT after it has been written to the
- * log, leaving the transaction registered forever.
+ * index: those locks guarantee the uniqueness of values the transaction has not committed yet. The
+ * transactions involved must commit cleanly, also after an index with the same name has been
+ * created.
  * <p>
  * Every test restarts the server without a checkpoint, so that the state after the restart is
  * rebuilt by replaying the log.

@@ -53,10 +53,9 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 /**
- * DROP TABLE must not leave a pending transaction holding changes or locks on the dropped table: when
- * that transaction commits after a table with the same name has been created, its changes are
- * applied to the new table and releasing its locks on the lock manager of the new table fails the
- * COMMIT after it has been written to the log, leaving the transaction registered forever.
+ * DROP TABLE must not leave a pending transaction holding changes or locks on the dropped table: its
+ * changes are kept by table name, so when that transaction commits after a table with the same name
+ * has been created they would be applied to the new table.
  * <p>
  * Every test restarts the server without a checkpoint, so that the state after the restart is
  * rebuilt by replaying the log.
