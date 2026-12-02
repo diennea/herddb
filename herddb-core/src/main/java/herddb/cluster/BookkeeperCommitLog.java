@@ -84,6 +84,13 @@ public class BookkeeperCommitLog extends CommitLog {
     private final BookkeeperCommitLogManager parent;
     private final ZookeeperMetadataStorageManager metadataManager;
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+    /**
+     * Upper bound of the wait of a ledger rollover for the appends still in flight on the ledger it
+     * closes. The rollover holds the write lock meanwhile, so every writer waits with it; BookKeeper
+     * normally completes or fails an append well within this time (its add timeout), this bound only
+     * keeps a lost completion from blocking the log forever: when it expires the log fails.
+     */
+    private static final long PENDING_WRITES_TIMEOUT_MS = 5 * 60 * 1000;
     private final String tableSpaceUUID;
     private final String tableSpaceName; // only for logging
     private final String localNodeId; // only for logging
@@ -145,6 +152,11 @@ public class BookkeeperCommitLog extends CommitLog {
         private volatile boolean errorOccurredDuringWrite;
         private final AtomicLong pendingAdds = new AtomicLong();
         private final AtomicReference<Throwable> writeError = new AtomicReference<>();
+        /**
+         * Notified when the last pending append completes, or when an append fails, see
+         * {@link #waitForAllPendingWrites()}.
+         */
+        private final Object pendingAddsMonitor = new Object();
 
         private CommitFileWriter() throws LogNotAvailableException {
             try {
@@ -218,15 +230,16 @@ public class BookkeeperCommitLog extends CommitLog {
             final CompletableFuture<LogSequenceNumber> res = this.out.appendAsync(serialize)
                     .handle((offset, error) -> {
                         if (error == null) {
-                            pendingAdds.decrementAndGet();
+                            pendingAddCompleted(false);
                             if (edit.type != LogEntryType.NOOP) { // do not take into account NOOPs
                                 lastApplicationWriteTs = System.currentTimeMillis();
                             }
                             return new LogSequenceNumber(ledgerId, offset);
                         } else {
+                            // set before the count goes down, so that a waiter woken up sees it
                             writeError.set(error);
-                            pendingAdds.decrementAndGet();
                             errorOccurredDuringWrite = true;
+                            pendingAddCompleted(true);
                             handleBookKeeperFailure(error, edit);
                             throw new LogNotAvailableException(error);
                         }
@@ -234,24 +247,42 @@ public class BookkeeperCommitLog extends CommitLog {
             return res;
         }
 
-        public void waitForAllPendingWrites() throws LogNotAvailableException {
-            try {
-                while (pendingAdds.get() > 0) {
-                    LOGGER.log(Level.INFO, "{0} Waiting for {1} writes to complete on ledger {2}", new Object[]{tableSpaceDescription(), pendingAdds.get(), ledgerId});
-                    Throwable gotWriterError = writeError.get();
-                    if (gotWriterError != null) {
-                        throw new LogNotAvailableException(gotWriterError);
-                    }
-                    Thread.sleep(1000);
+        private void pendingAddCompleted(boolean failed) {
+            // the monitor is taken after the count has changed, so a waiter that has just seen a
+            // pending append is already waiting on it, or will see the new count before waiting
+            if (pendingAdds.decrementAndGet() == 0 || failed) {
+                synchronized (pendingAddsMonitor) {
+                    pendingAddsMonitor.notifyAll();
                 }
-                // a write may have failed after the last check, or before this method was called: a
-                // ledger with a failed write must fail the log, not be silently replaced by a new one
+            }
+        }
+
+        /**
+         * Waits until every append issued to this ledger has completed, failing as soon as one of them
+         * has failed, or when they do not complete within {@link #PENDING_WRITES_TIMEOUT_MS}. The
+         * caller holds the write lock of the log, so no new append can be issued meanwhile.
+         */
+        public void waitForAllPendingWrites() throws LogNotAvailableException {
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PENDING_WRITES_TIMEOUT_MS);
+            try {
+                synchronized (pendingAddsMonitor) {
+                    while (pendingAdds.get() > 0 && writeError.get() == null) {
+                        long remaining = deadline - System.nanoTime();
+                        if (remaining <= 0) {
+                            throw new LogNotAvailableException(new TimeoutException(tableSpaceDescription() + " " + pendingAdds.get()
+                                    + " writes on ledger " + ledgerId + " did not complete within " + PENDING_WRITES_TIMEOUT_MS + " ms"));
+                        }
+                        LOGGER.log(Level.INFO, "{0} Waiting for {1} writes to complete on ledger {2}", new Object[]{tableSpaceDescription(), pendingAdds.get(), ledgerId});
+                        TimeUnit.NANOSECONDS.timedWait(pendingAddsMonitor, remaining);
+                    }
+                }
+                // a write may have failed while waiting, or before this method was called: a ledger
+                // with a failed write must fail the log, not be silently replaced by a new one
                 Throwable gotWriterError = writeError.get();
                 if (gotWriterError != null) {
                     throw new LogNotAvailableException(gotWriterError);
                 }
-            } catch (LogNotAvailableException err) {
-                throw err;
+                SystemInstrumentation.instrumentationPoint("bookkeeperCommitLogPendingWritesCompleted");
             } catch (InterruptedException err) {
                 Thread.currentThread().interrupt();
                 throw new LogNotAvailableException(err);

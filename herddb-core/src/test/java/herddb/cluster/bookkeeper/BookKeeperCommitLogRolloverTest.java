@@ -39,11 +39,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.apache.bookkeeper.stats.NullStatsLogger;
@@ -161,5 +163,59 @@ public class BookKeeperCommitLogRolloverTest {
             }
         }
         assertFalse("the rollover must wait for the append to be issued", rolledOverWhileAppending);
+    }
+
+    /**
+     * A rollover with an append in flight waits for its completion, and must go on as soon as it
+     * completes: the rollover holds the write lock of the log, so every writer waits with it.
+     */
+    @Test
+    public void rolloverGoesOnAsSoonAsTheInFlightAppendCompletes() throws Exception {
+        final String tableSpaceUUID = UUID.randomUUID().toString();
+        final String name = TableSpace.DEFAULT;
+        final String nodeid = "nodeid";
+        ServerConfiguration serverConfiguration = newServerConfigurationWithAutoPort();
+        try (ZookeeperMetadataStorageManager man = new ZookeeperMetadataStorageManager(testEnv.getAddress(),
+                testEnv.getTimeout(), testEnv.getPath());
+                BookkeeperCommitLogManager logManager = new BookkeeperCommitLogManager(man, serverConfiguration, NullStatsLogger.INSTANCE)) {
+            man.start();
+            logManager.start();
+            try (BookkeeperCommitLog writer = logManager.createCommitLog(tableSpaceUUID, name, nodeid)) {
+                writer.startWriting(1);
+                long firstLedger = writer.getLastLedgerId();
+                AtomicLong pendingWritesCompleted = new AtomicLong();
+                SystemInstrumentation.addListener(new SystemInstrumentation.SingleInstrumentationPointListener("bookkeeperCommitLogPendingWritesCompleted") {
+                    @Override
+                    public void acceptSingle(Object... args) throws Exception {
+                        pendingWritesCompleted.set(System.nanoTime());
+                    }
+                });
+
+                // the bookie does not acknowledge the append until it is resumed
+                testEnv.pauseBookie();
+                AtomicLong appendCompleted = new AtomicLong();
+                CompletableFuture<LogSequenceNumber> append = writer.log(LogEntryFactory.beginTransaction(1), true).logSequenceNumber
+                        .whenComplete((lsn, error) -> appendCompleted.set(System.nanoTime()));
+                Future<?> rollover = rolloverExecutor.submit(writer::rollNewLedger);
+                // the rollover holds the write lock while it waits for the append
+                ReentrantReadWriteLock logLock = logLock(writer);
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                while (!logLock.isWriteLocked()) {
+                    assertTrue("the rollover did not start", System.nanoTime() < deadline);
+                    Thread.sleep(10);
+                }
+                assertFalse(append.isDone());
+                testEnv.resumeBookie();
+                append.get(30, TimeUnit.SECONDS);
+                rollover.get(30, TimeUnit.SECONDS);
+
+                assertTrue("a new ledger must have been opened", writer.getLastLedgerId() != firstLedger);
+                assertFalse(writer.isFailed());
+                long waitedAfterTheAppendMs = TimeUnit.NANOSECONDS.toMillis(pendingWritesCompleted.get() - appendCompleted.get());
+                // waiting by polling once per second took about a second here
+                assertTrue("the rollover went on " + waitedAfterTheAppendMs + " ms after the append completed",
+                        waitedAfterTheAppendMs < 500);
+            }
+        }
     }
 }
