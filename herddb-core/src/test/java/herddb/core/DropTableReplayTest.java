@@ -34,14 +34,20 @@ import herddb.file.FileMetadataStorageManager;
 import herddb.model.DataScanner;
 import herddb.model.StatementEvaluationContext;
 import herddb.model.StatementExecutionException;
+import herddb.model.StatementExecutionResult;
 import herddb.model.TransactionContext;
 import herddb.model.commands.CreateTableSpaceStatement;
 import herddb.utils.DataAccessor;
+import herddb.utils.SystemInstrumentation;
+import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.StampedLock;
+import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -64,6 +70,11 @@ public class DropTableReplayTest {
     private Path dataPath;
     private Path logsPath;
     private Path tmpPath;
+
+    @After
+    public void clearInstrumentation() {
+        SystemInstrumentation.clear();
+    }
 
     private DBManager startManager() throws Exception {
         DBManager manager = new DBManager("localhost",
@@ -246,6 +257,44 @@ public class DropTableReplayTest {
         }
         try (DBManager manager = restart()) {
             assertEquals(Arrays.asList("1=100"), rows(manager));
+        }
+    }
+
+    private static boolean isTableSpaceWriteLocked(TableSpaceManager tableSpaceManager) throws Exception {
+        Field field = TableSpaceManager.class.getDeclaredField("generalLock");
+        field.setAccessible(true);
+        return ((StampedLock) field.get(tableSpaceManager)).isWriteLocked();
+    }
+
+    /**
+     * A DROP TABLE that starts an implicit transaction must run under the tablespace write lock like
+     * any other DROP TABLE, otherwise a statement of another transaction can start working on the
+     * table between the validation and the apply of the drop.
+     */
+    @Test
+    public void dropTableStartingAnImplicitTransactionRunsUnderTheTableSpaceWriteLock() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
+            AtomicReference<Boolean> writeLocked = new AtomicReference<>();
+            SystemInstrumentation.addListener(new SystemInstrumentation.SingleInstrumentationPointListener("dropTableValidated") {
+                @Override
+                public void acceptSingle(Object... args) throws Exception {
+                    writeLocked.set(isTableSpaceWriteLocked(tableSpaceManager));
+                }
+            });
+            StatementExecutionResult result = execute(manager, "DROP TABLE tblspace1.t", Collections.emptyList(),
+                    TransactionContext.AUTOTRANSACTION_TRANSACTION);
+            SystemInstrumentation.clear();
+            assertEquals("the DROP TABLE has not been validated under the tablespace write lock", Boolean.TRUE, writeLocked.get());
+            assertTrue(result.transactionId > 0);
+            assertTrue(!isTableSpaceWriteLocked(tableSpaceManager));
+
+            commitTransaction(manager, "tblspace1", result.transactionId);
+            assertTrue(!tableExists(manager));
+            manager.checkpoint();
+        }
+        try (DBManager manager = restart()) {
+            assertTrue(!tableExists(manager));
         }
     }
 }

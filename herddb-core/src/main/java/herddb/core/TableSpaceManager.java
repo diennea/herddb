@@ -654,7 +654,7 @@ public class TableSpaceManager {
                 && (lockRequired || forWrite || context.isForceAcquireWriteLock() || context.isForceRetainReadLock())) {
             try {
                 // sync on beginTransaction
-                StatementExecutionResult newTransaction = Futures.result(beginTransactionAsync(context, true));
+                StatementExecutionResult newTransaction = Futures.result(beginTransactionAsync(context, true, false));
                 transactionContext = new TransactionContext(newTransaction.transactionId);
                 rollbackOnError = true;
             } catch (Exception err) {
@@ -1415,14 +1415,22 @@ public class TableSpaceManager {
         ) {
             AtomicLong capturedTx = new AtomicLong();
             boolean wasHoldingTableSpaceLock = context.getTableSpaceLock() != 0;
-            CompletableFuture<StatementExecutionResult> newTransaction = beginTransactionAsync(context, false);
+            // DDL statements validate what they do against the state of the tablespace (for instance
+            // the pending transactions) and rely on the tablespace write lock to keep it stable until
+            // their entries are applied; they take it themselves only when the context holds no lock,
+            // so the lock taken here for the implicit transaction must already be the write lock
+            boolean exclusive = statement instanceof CreateTableStatement
+                    || statement instanceof CreateIndexStatement
+                    || statement instanceof DropTableStatement
+                    || statement instanceof DropIndexStatement;
+            CompletableFuture<StatementExecutionResult> newTransaction = beginTransactionAsync(context, false, exclusive);
             CompletableFuture<StatementExecutionResult> finalResult = newTransaction
                     .thenCompose((StatementExecutionResult begineTransactionResult) -> {
                         TransactionContext newtransactionContext = new TransactionContext(begineTransactionResult.transactionId);
                         capturedTx.set(newtransactionContext.transactionId);
                         return executeStatementAsyncInternal(statement, context, newtransactionContext);
                     });
-            // the implicit transaction is rolled back here, exactly once, while the tablespace read lock
+            // the implicit transaction is rolled back here, exactly once, while the tablespace lock
             // taken by the BEGIN is still held, and the caller sees the outcome only after the rollback
             finalResult = finalResult.whenComplete((xx, error) -> {
                 long txId = capturedTx.get();
@@ -1444,7 +1452,11 @@ public class TableSpaceManager {
                     }
                 }
                 if (!wasHoldingTableSpaceLock) {
-                    releaseReadLock(context.getTableSpaceLock(), "begin implicit transaction");
+                    if (exclusive) {
+                        releaseWriteLock(context.getTableSpaceLock(), "begin implicit transaction");
+                    } else {
+                        releaseReadLock(context.getTableSpaceLock(), "begin implicit transaction");
+                    }
                 }
             });
             return finalResult;
@@ -1494,7 +1506,7 @@ public class TableSpaceManager {
                 if (transaction != null) {
                     res = Futures.exception(new StatementExecutionException("transaction already started"));
                 } else {
-                    res = beginTransactionAsync(context, true);
+                    res = beginTransactionAsync(context, true, false);
                 }
             } else if (statement instanceof CommitTransactionStatement) {
                 res = commitTransaction((CommitTransactionStatement) statement, context);
@@ -1893,6 +1905,7 @@ public class TableSpaceManager {
                 throw new StatementExecutionException("DROP TABLE cannot be executed on table " + table.tablespace + "." + table.name
                         + ": transaction " + pending.transactionId + " is pending on it");
             }
+            SystemInstrumentation.instrumentationPoint("dropTableValidated", table.tablespace, table.name);
             Map<String, AbstractIndexManager> indexesOnTable = indexesByTable.get(tableNameNormalized);
             if (indexesOnTable != null) {
                 for (String index : new ArrayList<>(indexesOnTable.keySet())) {
@@ -2297,14 +2310,20 @@ public class TableSpaceManager {
         return newTransactionId.incrementAndGet();
     }
 
-    private CompletableFuture<StatementExecutionResult> beginTransactionAsync(StatementEvaluationContext context, boolean releaseLock) throws StatementExecutionException {
+    /**
+     * Writes and applies the BEGIN of a new transaction. When the context holds no tablespace lock
+     * one is taken, the write lock if exclusive is true, otherwise the read lock; it is released when
+     * the BEGIN completes if releaseLock is true, otherwise it is left in the context for the caller
+     * to release.
+     */
+    private CompletableFuture<StatementExecutionResult> beginTransactionAsync(StatementEvaluationContext context, boolean releaseLock, boolean exclusive) throws StatementExecutionException {
 
         long id = newTransactionId.incrementAndGet();
 
         LogEntry entry = LogEntryFactory.beginTransaction(id);
         boolean lockAcquired = false;
         if (context.getTableSpaceLock() == 0) {
-            long lockStamp = acquireReadLock("begin transaction");
+            long lockStamp = exclusive ? acquireWriteLock("begin transaction") : acquireReadLock("begin transaction");
             context.setTableSpaceLock(lockStamp);
             lockAcquired = true;
         }
@@ -2325,7 +2344,11 @@ public class TableSpaceManager {
         if (lockAcquired && releaseLock) {
             long lockStamp = context.getTableSpaceLock();
             res = res.whenComplete((r, error) -> {
-                releaseReadLock(lockStamp, "begin transaction");
+                if (exclusive) {
+                    releaseWriteLock(lockStamp, "begin transaction");
+                } else {
+                    releaseReadLock(lockStamp, "begin transaction");
+                }
                 // the lock is not held anymore: a statement reusing this context must take it again
                 context.setTableSpaceLock(0);
             });
