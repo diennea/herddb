@@ -1717,6 +1717,19 @@ public class TableSpaceManager {
                 throw new StatementExecutionException(error);
             }
             validateAlterTable(newTable, context);
+            if (!oldTable.name.equalsIgnoreCase(newTable.name)) {
+                // Checked before the entry reaches the log. A pending transaction keeps its changes and
+                // its locks on the table by name: after a rename its COMMIT would look for them under the
+                // new name, so its changes would be lost and its row locks never released. The
+                // transaction of this statement, if any, has already been committed above, and the
+                // tablespace write lock keeps any other transaction from starting to work on the table
+                // before the rename is applied.
+                Transaction pending = findOtherTransactionOnTable(oldTable.name, null);
+                if (pending != null) {
+                    throw new StatementExecutionException("cannot rename table " + oldTable.tablespace + "." + oldTable.name
+                            + ": transaction " + pending.transactionId + " is pending on it");
+                }
+            }
             LogEntry entry = LogEntryFactory.alterTable(newTable, null);
             try {
                 CommitLogResult pos = log.log(entry, entry.transactionId <= 0);
