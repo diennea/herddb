@@ -711,16 +711,23 @@ public class TableSpaceManager {
                     transaction.decreaseRefCount();
                 }
             }
-        } catch (StatementExecutionException error) {
+        } catch (RuntimeException error) {
+            // any failure, not only a StatementExecutionException (a DataStorageManagerException is
+            // rethrown as it is, for instance): the implicit transaction holds the row locks taken so
+            // far, and nobody else knows about it
             if (rollbackOnError) {
                 LOGGER.log(Level.FINE, tableSpaceName + " forcing rollback of implicit tx " + transactionContext.transactionId, error);
                 try {
                     rollbackTransaction(new RollbackTransactionStatement(tableSpaceName, transactionContext.transactionId), context).get();
                 } catch (ExecutionException err) {
-                    throw new StatementExecutionException(err.getCause());
+                    LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback implicit tx " + transactionContext.transactionId, err.getCause());
+                    error.addSuppressed(err.getCause());
                 } catch (InterruptedException ex) {
                     Thread.currentThread().interrupt();
                     error.addSuppressed(ex);
+                } catch (RuntimeException err) {
+                    LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback implicit tx " + transactionContext.transactionId, err);
+                    error.addSuppressed(err);
                 }
             }
             throw error;

@@ -28,6 +28,7 @@ import herddb.model.DMLStatementExecutionResult;
 import herddb.model.DataScanner;
 import herddb.model.DuplicatePrimaryKeyException;
 import herddb.model.GetResult;
+import herddb.model.Predicate;
 import herddb.model.Projection;
 import herddb.model.Record;
 import herddb.model.StatementEvaluationContext;
@@ -242,5 +243,32 @@ public class AutoTransactionTest extends BaseTestcase {
 
         assertTrue(manager.getTableSpaceManager(tableSpace).getOpenTransactions().isEmpty());
 
+    }
+
+    /**
+     * A scan that starts an implicit transaction to take its row locks and then fails with an
+     * unexpected runtime exception, not a StatementExecutionException, must roll that transaction
+     * back: otherwise it keeps its locks until the abandoned transaction timeout.
+     */
+    @Test
+    public void testImplicitTransactionOfAScanFailingUnexpectedlyIsRolledBack() throws Exception {
+        Map<String, Object> data = new HashMap<>();
+        data.put("id", "key_1");
+        data.put("number", 1);
+        manager.executeUpdate(new InsertStatement(tableSpace, tableName, RecordSerializer.toRecord(data, table)),
+                StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), TransactionContext.NO_TRANSACTION);
+        Predicate failing = new Predicate() {
+            @Override
+            public boolean evaluate(Record record, StatementEvaluationContext context) {
+                throw new IllegalStateException("simulated unexpected failure");
+            }
+        };
+        try (DataScanner scan = manager.scan(new ScanStatement(tableSpace, tableName, Projection.IDENTITY(table.columnNames, table.getColumns()), failing, null, null),
+                StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT_KEEP_READ_LOCKS(), TransactionContext.AUTOTRANSACTION_TRANSACTION)) {
+            fail("the scan must fail");
+        } catch (IllegalStateException expected) {
+            assertEquals("simulated unexpected failure", expected.getMessage());
+        }
+        assertTrue(manager.getTableSpaceManager(tableSpace).getOpenTransactions().isEmpty());
     }
 }
