@@ -410,10 +410,11 @@ public class TableSpaceManager {
                         indexManager.onTransactionRollback(transaction);
                     }
                     // An index created by the transaction disappears with it, also when its table
-                    // existed before. The name check covers an index booted as committed from a
-                    // checkpoint taken while the transaction was pending, or received with the
-                    // snapshot of a follower: the transaction lists it among its new indexes.
-                    if (indexManager.getCreatedInTransaction() == id || transaction.isNewIndex(indexManager.getIndexName())) {
+                    // existed before. The check on the new indexes of the transaction covers an index
+                    // booted as committed from a checkpoint taken while the transaction was pending,
+                    // or received with the snapshot of a follower. It compares the uuid: another index
+                    // with the same name may have replaced the one created by the transaction.
+                    if (indexManager.getCreatedInTransaction() == id || transaction.isNewIndex(indexManager.getIndex())) {
                         LOGGER.log(Level.INFO, "rollback CREATE INDEX " + tableSpaceName + "." + indexManager.getIndexName());
                         disposeIndexManager(indexManager);
                         indexesDisposed = true;
@@ -426,7 +427,7 @@ public class TableSpaceManager {
                 for (AbstractTableManager manager : managers) {
                     if (manager.getCreatedInTransaction() == 0 || manager.getCreatedInTransaction() == id) {
                         Table table = manager.getTable();
-                        if (transaction.isNewTable(table.name)) {
+                        if (transaction.isNewTable(table)) {
                             LOGGER.log(Level.INFO, "rollback CREATE TABLE " + table.tablespace + "." + table.name);
                             disposeTable(manager);
                             Map<String, AbstractIndexManager> indexes = indexesByTable.remove(manager.getTable().name);
@@ -465,10 +466,17 @@ public class TableSpaceManager {
                         indexManager.onTransactionCommit(transaction, recovery);
                     }
                 }
+                // read before the disposals below, which remove the dropped names from the transaction
+                boolean schemaChanges = (transaction.newTables != null && !transaction.newTables.isEmpty())
+                        || (transaction.droppedTables != null && !transaction.droppedTables.isEmpty())
+                        || (transaction.newIndexes != null && !transaction.newIndexes.isEmpty())
+                        || (transaction.droppedIndexes != null && !transaction.droppedIndexes.isEmpty());
                 if ((transaction.droppedTables != null && !transaction.droppedTables.isEmpty()) || (transaction.droppedIndexes != null && !transaction.droppedIndexes.isEmpty())) {
 
+                    // copies: disposing of a table or an index removes its name from the drops of
+                    // every pending transaction, see forgetDroppedTable and forgetDroppedIndex
                     if (transaction.droppedTables != null) {
-                        for (String dropped : transaction.droppedTables) {
+                        for (String dropped : new ArrayList<>(transaction.droppedTables)) {
                             for (AbstractTableManager manager : managers) {
                                 if (manager.getTable().name.equals(dropped)) {
                                     disposeTable(manager);
@@ -477,7 +485,7 @@ public class TableSpaceManager {
                         }
                     }
                     if (transaction.droppedIndexes != null) {
-                        for (String dropped : transaction.droppedIndexes) {
+                        for (String dropped : new ArrayList<>(transaction.droppedIndexes)) {
                             for (AbstractIndexManager manager : indexManagers) {
                                 if (manager.getIndex().name.equals(dropped)) {
                                     disposeIndexManager(manager);
@@ -487,10 +495,7 @@ public class TableSpaceManager {
                     }
 
                 }
-                if ((transaction.newTables != null && !transaction.newTables.isEmpty())
-                        || (transaction.droppedTables != null && !transaction.droppedTables.isEmpty())
-                        || (transaction.newIndexes != null && !transaction.newIndexes.isEmpty())
-                        || (transaction.droppedIndexes != null && !transaction.droppedIndexes.isEmpty())) {
+                if (schemaChanges) {
                     writeTablesOnDataStorageManager(position, false);
                     dbmanager.getPlanner().clearCache();
                 }
@@ -655,6 +660,12 @@ public class TableSpaceManager {
         manager.dropTableData();
         manager.close();
         tables.remove(manager.getTable().name);
+        // A pending transaction that dropped this table must not dispose, at its COMMIT, a table
+        // created later with the same name. The statements of this release refuse such sequences
+        // before logging them, but a log written by an older release may hold them.
+        for (Transaction transaction : transactions.values()) {
+            transaction.forgetDroppedTable(manager.getTable().name);
+        }
     }
 
     private void disposeIndexManager(AbstractIndexManager indexManager) throws DataStorageManagerException {
@@ -665,6 +676,10 @@ public class TableSpaceManager {
                 indexesByTable.get(indexManager.getIndex().table);
         if (indexesForTable != null) {
             indexesForTable.remove(indexManager.getIndex().name);
+        }
+        // see disposeTable
+        for (Transaction transaction : transactions.values()) {
+            transaction.forgetDroppedIndex(indexManager.getIndex().name);
         }
     }
 

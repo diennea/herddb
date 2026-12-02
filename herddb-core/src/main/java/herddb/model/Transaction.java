@@ -695,16 +695,47 @@ public class Transaction {
         }
     }
 
-    public synchronized boolean isNewTable(String name) {
-        return newTables != null && newTables.containsKey(name);
+    /**
+     * Tells whether this transaction has created the given table (and not dropped it afterwards). The
+     * table is compared by uuid, not only by name: a log written by an older release may hold, while
+     * the transaction is pending, a DROP TABLE of the table it created followed by another CREATE
+     * TABLE with the same name, which is a different table.
+     */
+    public synchronized boolean isNewTable(Table table) {
+        Table created = newTables != null ? newTables.get(table.name) : null;
+        return created != null && created.uuid.equals(table.uuid);
     }
 
     /**
-     * Tells whether this transaction has created the index with the given name (and not dropped it
-     * afterwards).
+     * Tells whether this transaction has created the given index (and not dropped it afterwards). The
+     * index is compared by uuid, not only by name: a log written by an older release may hold, while
+     * the transaction is pending, a DROP INDEX of the index it created followed by another CREATE
+     * INDEX with the same name, which is a different index.
      */
-    public synchronized boolean isNewIndex(String name) {
-        return newIndexes != null && newIndexes.containsKey(name);
+    public synchronized boolean isNewIndex(Index index) {
+        Index created = newIndexes != null ? newIndexes.get(index.name) : null;
+        return created != null && created.uuid.equals(index.uuid);
+    }
+
+    /**
+     * Forgets the drop of a table by this transaction, because the table with that name has been
+     * disposed of by someone else. The drop names the table only, so once the table is gone a COMMIT
+     * would otherwise dispose of whatever table is later created with the same name.
+     */
+    public synchronized void forgetDroppedTable(String tableName) {
+        if (droppedTables != null) {
+            droppedTables.remove(tableName);
+        }
+    }
+
+    /**
+     * Forgets the drop of an index by this transaction, because the index with that name has been
+     * disposed of by someone else, see {@link #forgetDroppedTable(String)}.
+     */
+    public synchronized void forgetDroppedIndex(String indexName) {
+        if (droppedIndexes != null) {
+            droppedIndexes.remove(indexName);
+        }
     }
 
     /**
