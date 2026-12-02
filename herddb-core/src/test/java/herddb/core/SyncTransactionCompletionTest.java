@@ -23,6 +23,7 @@ import static herddb.core.TestUtils.beginTransaction;
 import static herddb.core.TestUtils.execute;
 import static herddb.core.TestUtils.executeUpdate;
 import static herddb.core.TestUtils.scan;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -50,6 +51,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -61,7 +63,8 @@ import org.junit.rules.TemporaryFolder;
 /**
  * COMMIT, ROLLBACK and BEGIN completed on the calling thread (by ALTER TABLE in a transaction, by
  * DDL statements and scans with an implicit transaction): an interrupt while waiting for the log
- * write must not be lost.
+ * write must not be lost, and a transaction with activities still pending must be refused at once
+ * when the caller holds the tablespace write lock, instead of being waited for.
  */
 public class SyncTransactionCompletionTest {
 
@@ -236,6 +239,44 @@ public class SyncTransactionCompletionTest {
             assertTrue("the interrupt status was lost", interrupted.get(30, TimeUnit.SECONDS));
         } finally {
             dbManagerLogger.setLevel(level);
+        }
+    }
+
+    /**
+     * An open scanner holds the transaction until it is closed. ALTER TABLE in that transaction holds
+     * the tablespace write lock while it commits the transaction: waiting for the scanner would block
+     * the whole tablespace, and forever if the scanner belongs to the same client, so the statement
+     * is refused at once and the transaction stays usable.
+     */
+    @Test
+    public void alterTableRefusedWhileTheTransactionHasAnOpenScanner() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            long tx = beginTransaction(manager, "tblspace1");
+            executeUpdate(manager, "UPDATE tblspace1.t SET v=2 WHERE k=1", Collections.emptyList(), new TransactionContext(tx));
+            try (DataScanner scanner = scan(manager, "SELECT * FROM tblspace1.t", Collections.emptyList(), new TransactionContext(tx))) {
+                Future<?> alter = executor.submit(() -> {
+                    execute(manager, "ALTER TABLE tblspace1.t ADD COLUMN c int", Collections.emptyList(), new TransactionContext(tx));
+                    return null;
+                });
+                try {
+                    alter.get(30, TimeUnit.SECONDS);
+                    fail("the ALTER TABLE was expected to be refused");
+                } catch (java.util.concurrent.ExecutionException expected) {
+                    assertTrue(String.valueOf(expected.getCause()), expected.getCause() instanceof StatementExecutionException);
+                    assertTrue(expected.getCause().getMessage(), expected.getCause().getMessage().contains("pending activities"));
+                } catch (TimeoutException hung) {
+                    // let the ALTER TABLE complete before failing
+                    scanner.close();
+                    alter.get(30, TimeUnit.SECONDS);
+                    fail("the ALTER TABLE waited for the open scanner holding the tablespace write lock");
+                }
+            }
+            // the transaction is still there, with its change, and can now be completed by ALTER TABLE
+            execute(manager, "ALTER TABLE tblspace1.t ADD COLUMN c int", Collections.emptyList(), new TransactionContext(tx));
+            assertNull(manager.getTableSpaceManager("tblspace1").getTransaction(tx));
+            try (DataScanner scanner = scan(manager, "SELECT v FROM tblspace1.t WHERE k=1", Collections.emptyList())) {
+                assertEquals(2, scanner.consume().get(0).get("v"));
+            }
         }
     }
 }

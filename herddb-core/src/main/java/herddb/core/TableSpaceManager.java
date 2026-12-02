@@ -1045,7 +1045,7 @@ public class TableSpaceManager {
                                 new java.sql.Timestamp(t.localCreationTimestamp),
                                 new java.sql.Timestamp(t.lastActivityTs)});
                 try {
-                    if (!validateTransactionBeforeTxCommand(t.transactionId, false /* no wait */)) {
+                    if (!validateTransactionBeforeTxCommand(t.transactionId, PendingActivities.GIVE_UP)) {
                         // Continue to check next transaction
                         continue;
                     }
@@ -1887,7 +1887,7 @@ public class TableSpaceManager {
                 // callbacksExecutor would deadlock as soon as the threads of that pool are all blocked
                 // waiting for the tablespace lock
                 try {
-                    commitTransactionSync(transactionContext.transactionId);
+                    commitTransactionSync(transactionContext.transactionId, context);
                 } catch (LogNotAvailableException | DataStorageManagerException err) {
                     throw new StatementExecutionException(err);
                 }
@@ -2870,7 +2870,7 @@ public class TableSpaceManager {
             lockStamp = acquireReadLock("rollback transaction");
         }
         try {
-            validateTransactionBeforeTxCommand(txId);
+            validateTransactionBeforeTxCommand(txId, pendingActivitiesPolicy(context));
             completeTransactionSync(txId, LogEntryFactory.rollbackTransaction(txId));
         } finally {
             if (lockStamp != 0) {
@@ -2880,12 +2880,13 @@ public class TableSpaceManager {
     }
 
     /**
-     * Commits a transaction on the calling thread, which must hold the tablespace lock, with the same
-     * steps as {@link #commitTransaction(CommitTransactionStatement, StatementEvaluationContext)} but
-     * without any task on callbacksExecutor, see {@link #beginTransactionSync()}.
+     * Commits a transaction on the calling thread, which must hold the tablespace lock in the given
+     * context, with the same steps as
+     * {@link #commitTransaction(CommitTransactionStatement, StatementEvaluationContext)} but without
+     * any task on callbacksExecutor, see {@link #beginTransactionSync()}.
      */
-    private void commitTransactionSync(long txId) throws StatementExecutionException, LogNotAvailableException, DataStorageManagerException {
-        validateTransactionBeforeTxCommand(txId);
+    private void commitTransactionSync(long txId, StatementEvaluationContext context) throws StatementExecutionException, LogNotAvailableException, DataStorageManagerException {
+        validateTransactionBeforeTxCommand(txId, pendingActivitiesPolicy(context));
         completeTransactionSync(txId, LogEntryFactory.commitTransaction(txId));
     }
 
@@ -2936,7 +2937,40 @@ public class TableSpaceManager {
     }
 
     private void validateTransactionBeforeTxCommand(long txId) throws StatementExecutionException {
-        validateTransactionBeforeTxCommand(txId, true);
+        validateTransactionBeforeTxCommand(txId, PendingActivities.WAIT);
+    }
+
+    /**
+     * What to do when a transaction to be committed or rolled back still has pending activities:
+     * statements running in it, or scanners opened in it and not closed yet.
+     */
+    private enum PendingActivities {
+        /**
+         * Wait for them to end.
+         */
+        WAIT,
+        /**
+         * Give up the completion, without error.
+         */
+        GIVE_UP,
+        /**
+         * Refuse the completion with an error. Used when the caller holds the tablespace write lock:
+         * a pending statement waits for the tablespace lock, so it would never end, and a scanner
+         * may belong to the very client waiting for the completion, which then never closes it; in
+         * both cases waiting would block the whole tablespace for good.
+         */
+        REFUSE
+    }
+
+    /**
+     * Chooses how a completion run with the tablespace lock held in the given context treats the
+     * pending activities of the transaction: refused at once if the lock is the write lock, waited
+     * for otherwise. A context holding a lock holds the write lock if and only if the write lock is
+     * taken, since a write lock excludes every other holder; StampedLock offers no portable way to
+     * inspect the stamp itself.
+     */
+    private PendingActivities pendingActivitiesPolicy(StatementEvaluationContext context) {
+        return context.getTableSpaceLock() != 0 && generalLock.isWriteLocked() ? PendingActivities.REFUSE : PendingActivities.WAIT;
     }
 
     /**
@@ -2945,11 +2979,11 @@ public class TableSpaceManager {
      * caller owns the completion and must write it.
      *
      * @param txId the transaction
-     * @param wait if true waits for the statements still running in the transaction, otherwise returns
-     * false, without keeping the claim, when there are any
-     * @return true if the caller now owns the completion of the transaction
+     * @param pendingActivities what to do if statements are still running in the transaction, or
+     * scanners opened in it are not closed yet; the claim is not kept unless they are waited for
+     * @return true if the caller now owns the completion of the transaction, false if it gave up
      */
-    private boolean validateTransactionBeforeTxCommand(long txId, boolean wait) throws StatementExecutionException {
+    private boolean validateTransactionBeforeTxCommand(long txId, PendingActivities pendingActivities) throws StatementExecutionException {
         Transaction tc = transactions.get(txId);
         if (tc == null) {
             throw new StatementExecutionException("no such transaction " + txId + " in tablespace " + tableSpaceName);
@@ -2966,8 +3000,13 @@ public class TableSpaceManager {
                 if (!ENABLE_PENDING_TRANSACTION_CHECK) {
                     break;
                 }
-                if (!wait) {
+                if (pendingActivities == PendingActivities.GIVE_UP) {
                     return false;
+                }
+                if (pendingActivities == PendingActivities.REFUSE) {
+                    throw new StatementExecutionException("transaction " + txId + " in tablespace " + tableSpaceName + " has "
+                            + tc.getRefCount() + " pending activities (statements still running, or scanners not closed yet):"
+                            + " it cannot be committed or rolled back while the tablespace write lock is held");
                 }
                 try {
                     Thread.sleep(1000);
