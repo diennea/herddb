@@ -352,17 +352,27 @@ public class CreateUniqueIndexValidationTest {
     }
 
     /**
-     * Inside a transaction the records are checked as that transaction sees them.
+     * Inside a transaction the records are checked as the index is built from them: the pending
+     * deletes of the transaction do not remove a duplicate, while on a table created by the same
+     * transaction its pending records are checked.
      */
     @Test
     public void duplicatesCheckedAsSeenByTheCreatingTransaction() throws Exception {
         try (DBManager manager = startNewTableSpace()) {
             executeUpdate(manager, "INSERT INTO tblspace1.t (k,v) values(4,2)", Collections.emptyList());
-            // the transaction deletes one of the duplicates
+            // the transaction deletes one of the duplicates: the delete is only pending, the record
+            // is still in the table and would be in the index, so the duplicate still counts
             long tx = beginTransaction(manager, "tblspace1");
             executeUpdate(manager, "DELETE FROM tblspace1.t WHERE k=4", Collections.emptyList(), new TransactionContext(tx));
-            execute(manager, "CREATE UNIQUE INDEX iv ON tblspace1.t(v)", Collections.emptyList(), new TransactionContext(tx));
+            try {
+                execute(manager, "CREATE UNIQUE INDEX iv ON tblspace1.t(v)", Collections.emptyList(), new TransactionContext(tx));
+                fail("CREATE UNIQUE INDEX should have been refused");
+            } catch (UniqueIndexContraintViolationException expected) {
+                assertTrue(expected.getMessage(), expected.getMessage().contains("more than one record has v=2"));
+            }
             commitTransaction(manager, "tblspace1", tx);
+            // once the delete is committed the index is accepted
+            execute(manager, "CREATE UNIQUE INDEX iv ON tblspace1.t(v)", Collections.emptyList());
             assertTrue(indexExists(manager, "iv"));
             assertEquals(Arrays.asList("2"), keysWithValue(manager, 2));
 

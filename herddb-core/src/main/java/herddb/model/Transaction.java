@@ -700,6 +700,14 @@ public class Transaction {
     }
 
     /**
+     * Tells whether this transaction has created the index with the given name (and not dropped it
+     * afterwards).
+     */
+    public synchronized boolean isNewIndex(String name) {
+        return newIndexes != null && newIndexes.containsKey(name);
+    }
+
+    /**
      * Tells whether this transaction holds any change, or any lock, on the given table.
      * <p>
      * Every kind of change is considered, not only the locks: the locks of a transaction are not

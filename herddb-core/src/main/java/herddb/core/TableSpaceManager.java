@@ -395,10 +395,23 @@ public class TableSpaceManager {
                     throw new DataStorageManagerException("invalid transaction id " + id + ", only " + transactions.keySet());
                 }
                 List<AbstractIndexManager> indexManagers = new ArrayList<>(indexes.values());
+                boolean indexesDisposed = false;
                 for (AbstractIndexManager indexManager : indexManagers) {
                     if (indexManager.getCreatedInTransaction() == 0 || indexManager.getCreatedInTransaction() == id) {
                         indexManager.onTransactionRollback(transaction);
                     }
+                    // An index created by the transaction disappears with it, also when its table
+                    // existed before. The name check covers an index booted as committed from a
+                    // checkpoint taken while the transaction was pending, or received with the
+                    // snapshot of a follower: the transaction lists it among its new indexes.
+                    if (indexManager.getCreatedInTransaction() == id || transaction.isNewIndex(indexManager.getIndexName())) {
+                        LOGGER.log(Level.INFO, "rollback CREATE INDEX " + tableSpaceName + "." + indexManager.getIndexName());
+                        disposeIndexManager(indexManager);
+                        indexesDisposed = true;
+                    }
+                }
+                if (indexesDisposed) {
+                    dbmanager.getPlanner().clearCache();
                 }
                 List<AbstractTableManager> managers = new ArrayList<>(tables.values());
                 for (AbstractTableManager manager : managers) {
@@ -2026,9 +2039,14 @@ public class TableSpaceManager {
      * the entry is applied, does not check uniqueness, and failing there would leave in the log an
      * entry that the replay applies anyway. The caller holds the tablespace write lock, and
      * {@link #checkNoPendingValuesForUniqueIndex} has ruled out the pending changes of the other
-     * transactions, so the records checked here are exactly those the index is built from, as seen by
-     * the transaction creating it: its pending deletes, and on a table it created its pending inserts
-     * and updates, are taken into account.
+     * transactions, so the records checked here are those the index is built from, plus, on a table
+     * created by the same transaction, the pending inserts and updates of that transaction.
+     * <p>
+     * A record deleted by the transaction creating the index still counts. The delete is only pending:
+     * the index is built with the record, which stays in the table, and in the index, until the
+     * transaction commits, and for good if it rolls back. Skipping it would build a UNIQUE index
+     * mapping one value to two records, and the uniqueness would then depend on how the transaction
+     * ends.
      * <p>
      * The values are compared as the index stores them, serialized by
      * {@link RecordSerializer#serializeIndexKey}, so NULL follows the rules of the statements that
@@ -2056,9 +2074,6 @@ public class TableSpaceManager {
             tableManager.scanForIndexRebuild(record -> {
                 if (transaction == null) {
                     check.accept(record);
-                    return;
-                }
-                if (transaction.recordDeleted(table.name, record.key)) {
                     return;
                 }
                 Record updated = transaction.recordUpdated(table.name, record.key);
