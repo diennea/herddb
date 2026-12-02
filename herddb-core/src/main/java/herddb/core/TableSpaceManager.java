@@ -1405,17 +1405,63 @@ public class TableSpaceManager {
      */
     private void forceTransactionRollback(long tx) throws LogNotAvailableException, DataStorageManagerException, DDLException {
         LOGGER.log(Level.FINER, "rolling back transaction {0}", tx);
-        LogEntry rollback = LogEntryFactory.rollbackTransaction(tx);
         // let followers see the rollback on the log
-        CommitLogResult pos = logTransactionCompletion(tx, rollback);
+        completeTransactionSync(tx, LogEntryFactory.rollbackTransaction(tx));
+    }
+
+    /**
+     * Writes the COMMIT or the ROLLBACK of a transaction whose completion the caller owns (see
+     * {@link #validateTransactionBeforeTxCommand}) and applies it on the calling thread, waiting for
+     * the log write here instead of continuing on callbacksExecutor: a caller holding the tablespace
+     * lock must never wait for a thread of that pool. If the log reports the write as failed the
+     * transaction is rolled back in memory and the failure is rethrown, see
+     * {@link #applyTransactionCompletion}.
+     */
+    private void completeTransactionSync(long txId, LogEntry entry) throws LogNotAvailableException, DataStorageManagerException, DDLException {
+        CommitLogResult pos = logTransactionCompletion(txId, entry);
+        LogNotAvailableException logError = null;
         try {
-            // wait for the write
             pos.getLogSequenceNumber();
         } catch (LogNotAvailableException err) {
-            applyRollbackAfterLogFailure(tx);
-            throw err;
+            logError = err;
         }
-        apply(pos, rollback, false);
+        applyTransactionCompletion(txId, pos, entry, logError);
+        if (logError != null) {
+            throw logError;
+        }
+    }
+
+    /**
+     * Writes the COMMIT or the ROLLBACK of a transaction whose completion the caller owns and applies
+     * it on callbacksExecutor once the log write completes, see {@link #applyTransactionCompletion}.
+     * The returned future fails with the error of the log if the write failed.
+     */
+    private CompletableFuture<StatementExecutionResult> completeTransactionAsync(long txId, LogEntry entry, TransactionResult.OutcomeType outcome)
+            throws LogNotAvailableException {
+        CommitLogResult pos = logTransactionCompletion(txId, entry);
+        return pos.logSequenceNumber.handleAsync((lsn, error) -> {
+            applyTransactionCompletion(txId, pos, entry, error);
+            if (error != null) {
+                throw new CompletionException(error);
+            }
+            return new TransactionResult(txId, outcome);
+        }, callbacksExecutor);
+    }
+
+    /**
+     * Completes in memory a COMMIT or a ROLLBACK whose log write has ended: the entry is applied if it
+     * was written; if the log reported the write as failed the transaction is rolled back in memory
+     * instead (see {@link #applyRollbackAfterLogFailure}), since it must not survive a completion
+     * that may or may not be in the log.
+     *
+     * @param logError the failure reported by the log, or null if the entry was written
+     */
+    private void applyTransactionCompletion(long txId, CommitLogResult pos, LogEntry entry, Throwable logError) {
+        if (logError == null) {
+            apply(pos, entry, false);
+        } else {
+            applyRollbackAfterLogFailure(txId);
+        }
     }
 
     /**
@@ -2796,15 +2842,7 @@ public class TableSpaceManager {
         }
         try {
             validateTransactionBeforeTxCommand(txId);
-            LogEntry entry = LogEntryFactory.rollbackTransaction(txId);
-            CommitLogResult pos = logTransactionCompletion(txId, entry);
-            try {
-                pos.getLogSequenceNumber();
-            } catch (LogNotAvailableException err) {
-                applyRollbackAfterLogFailure(txId);
-                throw err;
-            }
-            apply(pos, entry, false);
+            completeTransactionSync(txId, LogEntryFactory.rollbackTransaction(txId));
         } finally {
             if (lockStamp != 0) {
                 releaseReadLock(lockStamp, "rollback transaction");
@@ -2819,65 +2857,28 @@ public class TableSpaceManager {
      */
     private void commitTransactionSync(long txId) throws StatementExecutionException, LogNotAvailableException, DataStorageManagerException {
         validateTransactionBeforeTxCommand(txId);
-        LogEntry entry = LogEntryFactory.commitTransaction(txId);
-        CommitLogResult pos = logTransactionCompletion(txId, entry);
-        try {
-            pos.getLogSequenceNumber();
-        } catch (LogNotAvailableException err) {
-            // as in commitTransaction: the transaction must not survive a COMMIT reported as failed
-            applyRollbackAfterLogFailure(txId);
-            throw err;
-        }
-        apply(pos, entry, false);
+        completeTransactionSync(txId, LogEntryFactory.commitTransaction(txId));
     }
 
     private CompletableFuture<StatementExecutionResult> rollbackTransaction(RollbackTransactionStatement statement, StatementEvaluationContext context) throws StatementExecutionException {
         long txId = statement.getTransactionId();
-        validateTransactionBeforeTxCommand(txId);
-        LogEntry entry = LogEntryFactory.rollbackTransaction(txId);
-        long lockStamp = context.getTableSpaceLock();
-        boolean lockAcquired = false;
-        if (lockStamp == 0) {
-            lockStamp = acquireReadLock(statement);
-            context.setTableSpaceLock(lockStamp);
-            lockAcquired = true;
-        }
-
-        CommitLogResult pos;
-        try {
-            pos = logTransactionCompletion(txId, entry);
-        } catch (RuntimeException err) {
-            if (lockAcquired) {
-                releaseReadLock(lockStamp, statement);
-                context.setTableSpaceLock(0);
-            }
-            throw err;
-        }
-        CompletableFuture<StatementExecutionResult> res = pos.logSequenceNumber.handleAsync((lsn, error) -> {
-            if (error == null) {
-                apply(pos, entry, false);
-                return new TransactionResult(txId, TransactionResult.OutcomeType.ROLLBACK);
-            } else {
-                applyRollbackAfterLogFailure(txId);
-                throw new CompletionException(error);
-            }
-        }, callbacksExecutor);
-
-        if (lockAcquired) {
-            res = releaseReadLock(res, lockStamp, statement)
-                    .thenApply(s -> {
-                        context.setTableSpaceLock(0);
-                        return s;
-                    });
-        }
-        return res;
+        return completeTransaction(txId, LogEntryFactory.rollbackTransaction(txId), TransactionResult.OutcomeType.ROLLBACK, statement, context);
     }
 
     private CompletableFuture<StatementExecutionResult> commitTransaction(CommitTransactionStatement statement, StatementEvaluationContext context) throws StatementExecutionException {
         long txId = statement.getTransactionId();
+        return completeTransaction(txId, LogEntryFactory.commitTransaction(txId), TransactionResult.OutcomeType.COMMIT, statement, context);
+    }
 
+    /**
+     * Executes a COMMIT or ROLLBACK statement: claims the completion of the transaction, takes the
+     * tablespace read lock if the context holds no lock (released when the returned future
+     * completes), writes the entry and applies it on callbacksExecutor, see
+     * {@link #completeTransactionAsync}.
+     */
+    private CompletableFuture<StatementExecutionResult> completeTransaction(long txId, LogEntry entry, TransactionResult.OutcomeType outcome,
+            Statement statement, StatementEvaluationContext context) throws StatementExecutionException {
         validateTransactionBeforeTxCommand(txId);
-        LogEntry entry = LogEntryFactory.commitTransaction(txId);
         long lockStamp = context.getTableSpaceLock();
         boolean lockAcquired = false;
         if (lockStamp == 0) {
@@ -2885,9 +2886,9 @@ public class TableSpaceManager {
             context.setTableSpaceLock(lockStamp);
             lockAcquired = true;
         }
-        CommitLogResult pos;
+        CompletableFuture<StatementExecutionResult> res;
         try {
-            pos = logTransactionCompletion(txId, entry);
+            res = completeTransactionAsync(txId, entry, outcome);
         } catch (RuntimeException err) {
             if (lockAcquired) {
                 releaseReadLock(lockStamp, statement);
@@ -2895,18 +2896,6 @@ public class TableSpaceManager {
             }
             throw err;
         }
-        CompletableFuture<StatementExecutionResult> res = pos.logSequenceNumber.handleAsync((lsn, error) -> {
-            if (error == null) {
-                apply(pos, entry, false);
-                return new TransactionResult(txId, TransactionResult.OutcomeType.COMMIT);
-            } else {
-                // if the log is not able to write the commit
-                // apply a dummy "rollback", we are no more going to accept commands
-                // in the scope of this transaction
-                applyRollbackAfterLogFailure(txId);
-                throw new CompletionException(error);
-            }
-        }, callbacksExecutor);
         if (lockAcquired) {
             res = releaseReadLock(res, lockStamp, statement)
                     .thenApply(s -> {
