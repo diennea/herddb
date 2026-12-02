@@ -658,10 +658,11 @@ public class TableSpaceManager {
                 transactionContext = new TransactionContext(newTransaction.transactionId);
                 rollbackOnError = true;
             } catch (Exception err) {
-                if (err.getCause() instanceof HerdDBInternalException) {
-                    throw (HerdDBInternalException) err.getCause();
+                // Futures.result throws the cause of the failure itself, not a wrapper
+                if (err instanceof HerdDBInternalException) {
+                    throw (HerdDBInternalException) err;
                 } else {
-                    throw new StatementExecutionException(err.getCause());
+                    throw new StatementExecutionException(err);
                 }
             }
         }
@@ -2235,7 +2236,6 @@ public class TableSpaceManager {
         long id = newTransactionId.incrementAndGet();
 
         LogEntry entry = LogEntryFactory.beginTransaction(id);
-        CommitLogResult pos;
         boolean lockAcquired = false;
         if (context.getTableSpaceLock() == 0) {
             long lockStamp = acquireReadLock("begin transaction");
@@ -2243,13 +2243,26 @@ public class TableSpaceManager {
             lockAcquired = true;
         }
 
-        pos = log.log(entry, false);
-        CompletableFuture<StatementExecutionResult> res = pos.logSequenceNumber.thenApplyAsync((lsn) -> {
-            apply(pos, entry, false);
-            return new TransactionResult(id, TransactionResult.OutcomeType.BEGIN);
-        }, callbacksExecutor);
+        CompletableFuture<StatementExecutionResult> res;
+        // the log can refuse the entry by throwing (the file commit log does once it has failed): the
+        // error must end up in the returned future, which releases the lock taken above, or which the
+        // caller that keeps the lock waits for before releasing it
+        try {
+            CommitLogResult pos = log.log(entry, false);
+            res = pos.logSequenceNumber.thenApplyAsync((lsn) -> {
+                apply(pos, entry, false);
+                return new TransactionResult(id, TransactionResult.OutcomeType.BEGIN);
+            }, callbacksExecutor);
+        } catch (RuntimeException err) {
+            res = Futures.exception(err);
+        }
         if (lockAcquired && releaseLock) {
-            releaseReadLock(res, context.getTableSpaceLock(), "begin transaction");
+            long lockStamp = context.getTableSpaceLock();
+            res = res.whenComplete((r, error) -> {
+                releaseReadLock(lockStamp, "begin transaction");
+                // the lock is not held anymore: a statement reusing this context must take it again
+                context.setTableSpaceLock(0);
+            });
         }
         return res;
 

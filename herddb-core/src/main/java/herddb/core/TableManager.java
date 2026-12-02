@@ -1240,12 +1240,18 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             } else {
                 entry = LogEntryFactory.insert(table, key, Bytes.from_array(value), transaction);
             }
-            CommitLogResult pos = log.log(entry, entry.transactionId <= 0);
-            res = pos.logSequenceNumber.thenApplyAsync((lsn) -> {
-                apply(pos, entry, false);
-                return new DMLStatementExecutionResult(entry.transactionId, 1, key,
-                        insert.isReturnValues() ? Bytes.from_array(value) : null);
-            }, tableSpaceManager.getCallbacksExecutor());
+            // the log can refuse the entry by throwing: the error must reach the returned future, which
+            // releases the locks of the record and of the unique indexes taken above
+            try {
+                CommitLogResult pos = log.log(entry, entry.transactionId <= 0);
+                res = pos.logSequenceNumber.thenApplyAsync((lsn) -> {
+                    apply(pos, entry, false);
+                    return new DMLStatementExecutionResult(entry.transactionId, 1, key,
+                            insert.isReturnValues() ? Bytes.from_array(value) : null);
+                }, tableSpaceManager.getCallbacksExecutor());
+            } catch (RuntimeException err) {
+                res = Futures.exception(err);
+            }
         }
         if (uniqueIndexes != null) {
             // TODO: reverse order
