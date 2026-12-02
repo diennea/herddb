@@ -606,6 +606,20 @@ public class Transaction {
                 || (newTables != null && newTables.containsKey(name));
     }
 
+    /**
+     * Tells whether this transaction holds any lock on the values of the given index, or has created
+     * or dropped it.
+     *
+     * @param indexName the name of the index
+     * @return true if the transaction is working on the index
+     */
+    public boolean isOnIndex(String indexName) {
+        HashedMap indexLocks = locks.get(indexName);
+        return (indexLocks != null && !indexLocks.isEmpty())
+                || (newIndexes != null && newIndexes.containsKey(indexName))
+                || (droppedIndexes != null && droppedIndexes.contains(indexName));
+    }
+
     /* Visible for testing */
     public void sync() throws LogNotAvailableException {
         touch();

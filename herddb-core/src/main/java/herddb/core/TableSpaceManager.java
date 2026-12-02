@@ -861,34 +861,49 @@ public class TableSpaceManager {
     }
 
     /**
-     * Returns a pending transaction, other than the given one, that has dropped the table, or null if
-     * there is none. The table is disposed when that transaction commits.
-     */
-    private Transaction findOtherTransactionDroppingTable(String tableName, Transaction self) {
-        for (Transaction t : transactions.values()) {
-            if (t != self && t.isTableDropped(tableName)) {
-                return t;
-            }
-        }
-        return null;
-    }
-
-    /**
      * Refuses a statement that would make a transaction start working on a table dropped by another
-     * pending transaction: once the drop is committed the changes and the locks of the statement
-     * would belong to a table that does not exist anymore, and they would be applied to, or released
-     * on, any table later created with the same name (a lock released on another lock manager fails
-     * the COMMIT after it has been written to the log).
+     * pending transaction, or whose indexes have been dropped by another pending transaction: once
+     * the drop is committed the changes and the locks of the statement would belong to a table, or
+     * an index, that does not exist anymore, and they would be applied to, or released on, any table
+     * or index later created with the same name (a lock released on another lock manager fails the
+     * COMMIT after it has been written to the log).
      */
     private void checkTableNotDroppedByOtherTransaction(String tableName, Transaction transaction) throws StatementExecutionException {
         if (transaction == null) {
             return;
         }
-        Transaction dropping = findOtherTransactionDroppingTable(tableName, transaction);
-        if (dropping != null) {
-            throw new StatementExecutionException("table " + tableSpaceName + "." + tableName + " is being dropped by transaction "
-                    + dropping.transactionId + ", it cannot be used in transaction " + transaction.transactionId);
+        Map<String, AbstractIndexManager> tableIndexes = indexesByTable.get(tableName);
+        for (Transaction t : transactions.values()) {
+            if (t == transaction) {
+                continue;
+            }
+            if (t.isTableDropped(tableName)) {
+                throw new StatementExecutionException("table " + tableSpaceName + "." + tableName + " is being dropped by transaction "
+                        + t.transactionId + ", it cannot be used in transaction " + transaction.transactionId);
+            }
+            if (tableIndexes != null && t.droppedIndexes != null) {
+                for (String index : tableIndexes.keySet()) {
+                    if (t.isIndexDropped(index)) {
+                        throw new StatementExecutionException("index " + index + " of table " + tableSpaceName + "." + tableName
+                                + " is being dropped by transaction " + t.transactionId + ", the table cannot be used in transaction "
+                                + transaction.transactionId);
+                    }
+                }
+            }
         }
+    }
+
+    /**
+     * Returns a pending transaction, other than the given one, that holds changes or locks on the
+     * index (see {@link Transaction#isOnIndex(String)}), or null if there is none.
+     */
+    private Transaction findOtherTransactionOnIndex(String indexName, Transaction self) {
+        for (Transaction t : transactions.values()) {
+            if (t != self && t.isOnIndex(indexName)) {
+                return t;
+            }
+        }
+        return null;
     }
 
     long handleLocalMemoryUsage() {
@@ -1949,6 +1964,16 @@ public class TableSpaceManager {
                     return new DDLStatementExecutionResult(transaction.transactionId);
                 }
                 throw new IndexDoesNotExistException("index does not exist " + statement.getIndexName() + " on tableSpace " + statement.getTableSpace());
+            }
+            // Checked before the entry reaches the log, see dropTable: a pending transaction keeps the
+            // locks it took on the values of a unique index by index name, and would release them, when
+            // it commits, on the lock manager of any index created in the meantime with the same name.
+            // Once a transactional drop is applied the other transactions are kept away from the table
+            // of the index by checkTableNotDroppedByOtherTransaction.
+            Transaction pending = findOtherTransactionOnIndex(statement.getIndexName(), transaction);
+            if (pending != null) {
+                throw new StatementExecutionException("DROP INDEX cannot be executed on index " + statement.getIndexName()
+                        + " in tablespace " + tableSpaceName + ": transaction " + pending.transactionId + " is pending on it");
             }
             LogEntry entry = LogEntryFactory.dropIndex(statement.getIndexName(), transaction);
             CommitLogResult pos;
