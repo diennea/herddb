@@ -34,6 +34,7 @@ import herddb.model.TableSpace;
 import herddb.server.ServerConfiguration;
 import herddb.utils.SystemInstrumentation;
 import herddb.utils.ZKTestEnv;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -43,7 +44,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.apache.bookkeeper.stats.NullStatsLogger;
 import org.junit.After;
 import org.junit.Before;
@@ -83,6 +85,12 @@ public class BookKeeperCommitLogRolloverTest {
         }
     }
 
+    private static ReentrantReadWriteLock logLock(BookkeeperCommitLog log) throws Exception {
+        Field field = BookkeeperCommitLog.class.getDeclaredField("lock");
+        field.setAccessible(true);
+        return (ReentrantReadWriteLock) field.get(log);
+    }
+
     @Test
     public void rolloverDoesNotLoseAConcurrentAppend() throws Exception {
         final String tableSpaceUUID = UUID.randomUUID().toString();
@@ -117,13 +125,22 @@ public class BookKeeperCommitLogRolloverTest {
                 Future<?> append = appendExecutor.submit(() -> writer.log(LogEntryFactory.beginTransaction(1), false));
                 assertTrue(reached.await(30, TimeUnit.SECONDS));
 
-                Future<?> rollover = rolloverExecutor.submit(writer::rollNewLedger);
-                try {
-                    rollover.get(2, TimeUnit.SECONDS);
-                    rolledOverWhileAppending = true;
-                } catch (TimeoutException waitingForTheAppend) {
-                    rolledOverWhileAppending = false;
+                AtomicReference<Thread> rolloverThread = new AtomicReference<>();
+                Future<?> rollover = rolloverExecutor.submit(() -> {
+                    rolloverThread.set(Thread.currentThread());
+                    writer.rollNewLedger();
+                });
+                // wait, however slow the machine, until the rollover has either completed while the
+                // append is held (the entry is then lost), or queued for the write lock of the log
+                // behind the held append
+                ReentrantReadWriteLock logLock = logLock(writer);
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+                while (!rollover.isDone()
+                        && (rolloverThread.get() == null || !logLock.hasQueuedThread(rolloverThread.get()))) {
+                    assertTrue("the rollover neither completed nor waited for the append", System.nanoTime() < deadline);
+                    Thread.sleep(10);
                 }
+                rolledOverWhileAppending = rollover.isDone();
                 release.countDown();
                 append.get(30, TimeUnit.SECONDS);
                 rollover.get(30, TimeUnit.SECONDS);
