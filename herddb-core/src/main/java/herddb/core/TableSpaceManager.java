@@ -467,10 +467,7 @@ public class TableSpaceManager {
                     }
                 }
                 // read before the disposals below, which remove the dropped names from the transaction
-                boolean schemaChanges = (transaction.newTables != null && !transaction.newTables.isEmpty())
-                        || (transaction.droppedTables != null && !transaction.droppedTables.isEmpty())
-                        || (transaction.newIndexes != null && !transaction.newIndexes.isEmpty())
-                        || (transaction.droppedIndexes != null && !transaction.droppedIndexes.isEmpty());
+                boolean schemaChanges = transaction.hasSchemaChanges();
                 if ((transaction.droppedTables != null && !transaction.droppedTables.isEmpty()) || (transaction.droppedIndexes != null && !transaction.droppedIndexes.isEmpty())) {
 
                     // copies: disposing of a table or an index removes its name from the drops of
@@ -1074,11 +1071,18 @@ public class TableSpaceManager {
                     // Continue to check next transaction
                     continue;
                 }
-                long lockStamp = acquireReadLock("forceRollback" + t.transactionId);
+                // the completion is claimed: the schema changes of the transaction cannot change anymore
+                boolean exclusive = completionNeedsWriteLock(t);
+                String description = "forceRollback" + t.transactionId;
+                long lockStamp = exclusive ? acquireWriteLock(description) : acquireReadLock(description);
                 try {
                     forceTransactionRollback(t.transactionId);
                 } finally {
-                    releaseReadLock(lockStamp, "forceRollback" + t.transactionId);
+                    if (exclusive) {
+                        releaseWriteLock(lockStamp, description);
+                    } else {
+                        releaseReadLock(lockStamp, description);
+                    }
                 }
             }
         }
@@ -1423,6 +1427,9 @@ public class TableSpaceManager {
             List<Long> pending_transactions = new ArrayList<>(this.transactions.keySet());
             log.startWriting(expectedReplicaCount);
             LOGGER.log(Level.INFO, "startAsLeader {0} tablespace {1} log, there were {2} pending transactions to be rolledback", new Object[]{nodeId, tableSpaceName, pending_transactions.size()});
+            // No tablespace lock is needed, also for transactions that created or dropped tables and
+            // indexes (see completionNeedsWriteLock): DBManager publishes this tablespace only once
+            // it has started, so no statement, scan or checkpoint can run concurrently.
             for (long tx : pending_transactions) {
                 Transaction transaction = transactions.get(tx);
                 if (transaction == null || !transaction.claimCompletion()) {
@@ -2898,22 +2905,13 @@ public class TableSpaceManager {
     /**
      * Rolls back a transaction on the calling thread, with the same steps as
      * {@link #rollbackTransaction(RollbackTransactionStatement, StatementEvaluationContext)} but
-     * without any task on callbacksExecutor, see {@link #beginTransactionSync()}. The tablespace read
-     * lock is taken if the context holds no lock.
+     * without any task on callbacksExecutor, see {@link #beginTransactionSync()}. If the context holds
+     * no lock, the tablespace lock the completion needs is taken once the completion is claimed, see
+     * {@link #completeClaimedTransactionSync}.
      */
     private void rollbackTransactionSync(long txId, StatementEvaluationContext context) throws StatementExecutionException {
-        long lockStamp = 0;
-        if (context.getTableSpaceLock() == 0) {
-            lockStamp = acquireReadLock("rollback transaction");
-        }
-        try {
-            validateTransactionBeforeTxCommand(txId, pendingActivitiesPolicy(context));
-            completeTransactionSync(txId, LogEntryFactory.rollbackTransaction(txId));
-        } finally {
-            if (lockStamp != 0) {
-                releaseReadLock(lockStamp, "rollback transaction");
-            }
-        }
+        validateTransactionBeforeTxCommand(txId, pendingActivitiesPolicy(context));
+        completeClaimedTransactionSync(txId, LogEntryFactory.rollbackTransaction(txId), context, "rollback transaction");
     }
 
     /**
@@ -2924,7 +2922,63 @@ public class TableSpaceManager {
      */
     private void commitTransactionSync(long txId, StatementEvaluationContext context) throws StatementExecutionException, LogNotAvailableException, DataStorageManagerException {
         validateTransactionBeforeTxCommand(txId, pendingActivitiesPolicy(context));
-        completeTransactionSync(txId, LogEntryFactory.commitTransaction(txId));
+        completeClaimedTransactionSync(txId, LogEntryFactory.commitTransaction(txId), context, "commit transaction");
+    }
+
+    /**
+     * Tells whether the COMMIT or ROLLBACK of a transaction must run under the tablespace write lock:
+     * when the transaction has created or dropped tables or indexes. The apply of its ROLLBACK then
+     * disposes of the tables and indexes it created (also those it created and then dropped, which
+     * only their createdInTransaction identifies), the apply of its COMMIT disposes of those it
+     * dropped, and both write the tablespace metadata. Every statement working on a table runs under
+     * the read lock and updates every index registered on it, without looking at who created the
+     * index, so a disposal under the read lock could close an index or a table under a running
+     * statement, after that statement had written its entry to the log; and every other writer of the
+     * tablespace metadata (DDL statements, checkpoints) holds the write lock.
+     * <p>
+     * The answer is stable once the caller owns the completion: no statement of the transaction can
+     * start after the claim, and none is still running once the claim is granted.
+     */
+    private static boolean completionNeedsWriteLock(Transaction transaction) {
+        return transaction.hasSchemaChanges();
+    }
+
+    /**
+     * Writes and applies, on the calling thread, the COMMIT or the ROLLBACK of a transaction whose
+     * completion the caller owns, see {@link #completeTransactionSync}. If the context holds no lock,
+     * the write lock is taken when {@link #completionNeedsWriteLock} says so, the read lock otherwise,
+     * and released before returning. If the context already holds the write lock it is used as it is.
+     * <p>
+     * A read lock held by the context cannot be upgraded (StampedLock offers that only to its single
+     * holder, and waiting for the other readers while holding a read lock would deadlock with any
+     * writer waiting too): such a completion of a transaction that needs the write lock is refused,
+     * the claim is given back and nothing is logged. No caller does that: the contexts holding the
+     * read lock are those of the implicit transactions of DML statements and scans, which never hold
+     * schema changes, while DDL statements always run under the write lock.
+     */
+    private void completeClaimedTransactionSync(long txId, LogEntry entry, StatementEvaluationContext context, Object description)
+            throws StatementExecutionException {
+        Transaction transaction = transactions.get(txId);
+        boolean exclusive = completionNeedsWriteLock(transaction);
+        long lockStamp = 0;
+        if (context.getTableSpaceLock() == 0) {
+            lockStamp = exclusive ? acquireWriteLock(description) : acquireReadLock(description);
+        } else if (exclusive && !generalLock.isWriteLocked()) {
+            transaction.releaseCompletionClaim();
+            throw new StatementExecutionException("transaction " + txId + " in tablespace " + tableSpaceName + " created or dropped"
+                    + " tables or indexes: it must be committed or rolled back under the tablespace write lock, not under the read lock");
+        }
+        try {
+            completeTransactionSync(txId, entry);
+        } finally {
+            if (lockStamp != 0) {
+                if (exclusive) {
+                    releaseWriteLock(lockStamp, description);
+                } else {
+                    releaseReadLock(lockStamp, description);
+                }
+            }
+        }
     }
 
     private CompletableFuture<StatementExecutionResult> rollbackTransaction(RollbackTransactionStatement statement, StatementEvaluationContext context) throws StatementExecutionException {
@@ -2942,10 +2996,24 @@ public class TableSpaceManager {
      * tablespace read lock if the context holds no lock (released when the returned future
      * completes), writes the entry and applies it on callbacksExecutor, see
      * {@link #completeTransactionAsync}.
+     * <p>
+     * A transaction that created or dropped tables or indexes is instead completed under the write
+     * lock, on the calling thread, see {@link #completeClaimedTransactionSync}: the write lock must
+     * not be held while waiting for a thread of callbacksExecutor. Its pending activities are waited
+     * for, as for any transaction, before the lock is taken, so an open scanner of the transaction
+     * delays its COMMIT or ROLLBACK but never blocks the tablespace.
      */
     private CompletableFuture<StatementExecutionResult> completeTransaction(long txId, LogEntry entry, TransactionResult.OutcomeType outcome,
             Statement statement, StatementEvaluationContext context) throws StatementExecutionException {
         validateTransactionBeforeTxCommand(txId);
+        if (completionNeedsWriteLock(transactions.get(txId))) {
+            try {
+                completeClaimedTransactionSync(txId, entry, context, statement);
+            } catch (RuntimeException err) {
+                return Futures.exception(err);
+            }
+            return CompletableFuture.completedFuture(new TransactionResult(txId, outcome));
+        }
         long lockStamp = context.getTableSpaceLock();
         boolean lockAcquired = false;
         if (lockStamp == 0) {

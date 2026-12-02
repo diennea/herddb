@@ -27,6 +27,7 @@ import static herddb.core.TestUtils.executeUpdate;
 import static herddb.core.TestUtils.roolbackTransaction;
 import static herddb.core.TestUtils.scan;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -249,6 +250,40 @@ public class RollbackLogFailureTest {
             }
             // the change of the transaction has been discarded and its lock released
             assertEquals(Arrays.asList("1=1"), rows(manager));
+            executeUpdate(manager, "UPDATE tblspace1.t set v=3 where k=1", Collections.emptyList());
+            assertEquals(Arrays.asList("1=3"), rows(manager));
+        }
+        try (DBManager manager = restart()) {
+            assertEquals(Arrays.asList("1=3"), rows(manager));
+            assertTrue(manager.getTableSpaceManager("tblspace1").getTransactions().isEmpty());
+        }
+    }
+
+    /**
+     * A transaction that created an index is committed under the tablespace write lock, on the calling
+     * thread: when the log fails the COMMIT, the transaction is rolled back in memory, which disposes
+     * of the index, and the write lock is released (the tablespace restarts, which needs it).
+     */
+    @Test
+    public void clientCommitOfACreatedIndexFailingInTheLogDisposesOfTheIndex() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            long tx = beginTransaction(manager, "tblspace1");
+            execute(manager, "CREATE BRIN INDEX iv ON tblspace1.t(v)", Collections.emptyList(), new TransactionContext(tx));
+
+            commitLogManager.failAsyncOn = (entry) -> entry.type == LogEntryType.COMMITTRANSACTION;
+            try {
+                commitTransaction(manager, "tblspace1", tx);
+                fail("the COMMIT must report the failure of the log");
+            } catch (StatementExecutionException expected) {
+                assertTrue(expected.toString(), expected.toString().contains("simulated asynchronous failure of the log"));
+            }
+            commitLogManager.failAsyncOn = (entry) -> false;
+
+            TableSpaceManager failed = manager.getTableSpaceManager("tblspace1");
+            assertNull("the transaction must be gone", failed.getTransaction(tx));
+            assertFalse("the index must be gone", failed.getIndexesOnTable("t") != null && failed.getIndexesOnTable("t").containsKey("iv"));
+            TableSpaceManager restarted = awaitRestartedFromTheLog(manager, failed);
+            assertFalse(restarted.getIndexesOnTable("t") != null && restarted.getIndexesOnTable("t").containsKey("iv"));
             executeUpdate(manager, "UPDATE tblspace1.t set v=3 where k=1", Collections.emptyList());
             assertEquals(Arrays.asList("1=3"), rows(manager));
         }

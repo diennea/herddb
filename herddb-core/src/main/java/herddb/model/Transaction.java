@@ -718,6 +718,17 @@ public class Transaction {
     }
 
     /**
+     * Tells whether this transaction has created or dropped any table or index. The apply of its
+     * COMMIT or ROLLBACK may then dispose of tables and indexes and writes the tablespace metadata.
+     */
+    public synchronized boolean hasSchemaChanges() {
+        return (newTables != null && !newTables.isEmpty())
+                || (newIndexes != null && !newIndexes.isEmpty())
+                || (droppedTables != null && !droppedTables.isEmpty())
+                || (droppedIndexes != null && !droppedIndexes.isEmpty());
+    }
+
+    /**
      * Forgets the drop of a table by this transaction, because the table with that name has been
      * disposed of by someone else. The drop names the table only, so once the table is gone a COMMIT
      * would otherwise dispose of whatever table is later created with the same name.
