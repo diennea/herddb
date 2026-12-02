@@ -595,7 +595,9 @@ public class Transaction {
      * @return true if the transaction is working on the table
      */
     public boolean isOnTable(String name) {
-        return locks.containsKey(name)
+        HashedMap tableLocks = locks.get(name);
+        // a read lock is released as soon as the record has been read, leaving the map empty
+        return (tableLocks != null && !tableLocks.isEmpty())
                 || newRecords.containsKey(name)
                 || changedRecords.containsKey(name)
                 || deletedRecords.containsKey(name)

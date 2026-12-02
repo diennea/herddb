@@ -699,6 +699,11 @@ public class TableSpaceManager {
                         throw new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName + ". created temporary in transaction " + tableManager.getCreatedInTransaction());
                     }
                 }
+                if (lockRequired || forWrite || context.isForceAcquireWriteLock() || context.isForceRetainReadLock()) {
+                    // the scan takes row locks on behalf of the transaction; scans do not take the
+                    // tablespace lock, so unlike for statements this check is not atomic with DROP TABLE
+                    checkTableNotDroppedByOtherTransaction(table, transaction);
+                }
                 return tableManager.scan(statement, context, transaction, lockRequired, forWrite);
             } finally {
                 // given back before the implicit transaction is rolled back below, which waits for it
@@ -840,6 +845,50 @@ public class TableSpaceManager {
                 .values()
                 .stream()
                 .anyMatch((t) -> (t.isOnTable(name)));
+    }
+
+    /**
+     * Returns a pending transaction, other than the given one, that holds changes or locks on the
+     * table (see {@link Transaction#isOnTable(String)}), or null if there is none.
+     */
+    private Transaction findOtherTransactionOnTable(String tableName, Transaction self) {
+        for (Transaction t : transactions.values()) {
+            if (t != self && t.isOnTable(tableName)) {
+                return t;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Returns a pending transaction, other than the given one, that has dropped the table, or null if
+     * there is none. The table is disposed when that transaction commits.
+     */
+    private Transaction findOtherTransactionDroppingTable(String tableName, Transaction self) {
+        for (Transaction t : transactions.values()) {
+            if (t != self && t.isTableDropped(tableName)) {
+                return t;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Refuses a statement that would make a transaction start working on a table dropped by another
+     * pending transaction: once the drop is committed the changes and the locks of the statement
+     * would belong to a table that does not exist anymore, and they would be applied to, or released
+     * on, any table later created with the same name (a lock released on another lock manager fails
+     * the COMMIT after it has been written to the log).
+     */
+    private void checkTableNotDroppedByOtherTransaction(String tableName, Transaction transaction) throws StatementExecutionException {
+        if (transaction == null) {
+            return;
+        }
+        Transaction dropping = findOtherTransactionDroppingTable(tableName, transaction);
+        if (dropping != null) {
+            throw new StatementExecutionException("table " + tableSpaceName + "." + tableName + " is being dropped by transaction "
+                    + dropping.transactionId + ", it cannot be used in transaction " + transaction.transactionId);
+        }
     }
 
     long handleLocalMemoryUsage() {
@@ -1539,6 +1588,8 @@ public class TableSpaceManager {
                     && (transaction == null || transaction.transactionId != manager.getCreatedInTransaction())) {
                 res = Futures.exception(new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName + ". created temporary in transaction " + manager.getCreatedInTransaction()));
             } else {
+                // stable until the statement completes: DROP TABLE runs under the tablespace write lock
+                checkTableNotDroppedByOtherTransaction(table, transaction);
                 res = manager.executeStatementAsync(statement, transaction, context);
             }
         } catch (RuntimeException err) {
@@ -1827,6 +1878,20 @@ public class TableSpaceManager {
                         + " because it has children tables: "
                         + Stream.of(childrenTables).map(t -> t.name).collect(Collectors.joining(","));
                 throw new StatementExecutionException(errorMsg);
+            }
+            // Checked before the entries reach the log. A pending transaction keeps its changes and
+            // its locks on the table by name: when it commits after the table has been dropped, they
+            // would be applied to, or released on, any table created in the meantime with the same name,
+            // and releasing a lock on another lock manager fails the COMMIT after it has been written.
+            // The caller holds the tablespace write lock, so no transaction can start working on the
+            // table before the drop is applied; once a transactional drop is applied the other
+            // transactions are kept away from the table by checkTableNotDroppedByOtherTransaction.
+            // The dropping transaction itself may have worked on the table: its changes are applied
+            // before the table is disposed, when it commits.
+            Transaction pending = findOtherTransactionOnTable(tableNameNormalized, transaction);
+            if (pending != null) {
+                throw new StatementExecutionException("DROP TABLE cannot be executed on table " + table.tablespace + "." + table.name
+                        + ": transaction " + pending.transactionId + " is pending on it");
             }
             Map<String, AbstractIndexManager> indexesOnTable = indexesByTable.get(tableNameNormalized);
             if (indexesOnTable != null) {
