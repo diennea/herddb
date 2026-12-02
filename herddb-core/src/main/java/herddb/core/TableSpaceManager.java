@@ -1529,6 +1529,7 @@ public class TableSpaceManager {
         // from here on every exception must end up in the returned future, which releases the
         // tablespace lock when it completes: an exception thrown from here would leave the lock held
         try {
+            SystemInstrumentation.instrumentationPoint("tableAwareStatementLocked");
             TableAwareStatement st = (TableAwareStatement) statement;
             String table = st.getTable();
             AbstractTableManager manager = tables.get(table);

@@ -591,6 +591,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
         // any exception must end up in the returned future: the checkpoint lock is released when the
         // future completes, an exception thrown from here would leave it held forever
         try {
+            SystemInstrumentation.instrumentationPoint("tableStatementCheckpointLocked");
             if (statement instanceof UpdateStatement) {
                 UpdateStatement update = (UpdateStatement) statement;
                 res = executeUpdateAsync(update, transaction, context);

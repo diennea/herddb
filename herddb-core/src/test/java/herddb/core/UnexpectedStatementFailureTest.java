@@ -26,6 +26,7 @@ import static herddb.core.TestUtils.scan;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import herddb.codec.RecordSerializer;
 import herddb.mem.MemoryCommitLogManager;
 import herddb.mem.MemoryDataStorageManager;
 import herddb.mem.MemoryMetadataStorageManager;
@@ -129,22 +130,56 @@ public class UnexpectedStatementFailureTest {
         }
     }
 
-    @Test
-    public void dmlFailingWithRuntimeExceptionReleasesTheTableSpaceLock() throws Exception {
-        startManager();
-        RecordFunction failing = new RecordFunction() {
+    private static void throwAt(String instrumentationPoint) {
+        SystemInstrumentation.addListener(new SystemInstrumentation.SingleInstrumentationPointListener(instrumentationPoint) {
+            @Override
+            public void acceptSingle(Object... args) throws Exception {
+                throw new IllegalStateException("simulated unexpected failure");
+            }
+        });
+    }
+
+    private void runFailingUpdate() throws Exception {
+        RecordFunction setTo3 = new RecordFunction() {
             @Override
             public byte[] computeNewValue(Record previous, StatementEvaluationContext context, TableContext tableContext) {
-                throw new NullPointerException("simulated unexpected failure");
+                return RecordSerializer.makeRecord(tableContext.getTable(), "k", 1, "v", 3).value.to_array();
             }
         };
         try {
-            manager.executeUpdate(new UpdateStatement("tblspace1", "t", null, failing, null),
+            // a statement object, not SQL: the tablespace lock is taken by executeTableAwareStatement
+            manager.executeUpdate(new UpdateStatement("tblspace1", "t", null, setTo3, null),
                     StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), TransactionContext.NO_TRANSACTION);
             fail("the UPDATE must fail");
-        } catch (StatementExecutionException expected) {
+        } catch (RuntimeException expected) {
+            // what matters here are the locks, checked by the caller
             assertTrue(expected.toString(), expected.toString().contains("simulated unexpected failure"));
         }
+        SystemInstrumentation.clear();
+    }
+
+    /**
+     * The failure is thrown in the tablespace, after the tablespace read lock has been taken and
+     * before the statement reaches the table.
+     */
+    @Test
+    public void dmlFailingBeforeReachingTheTableReleasesTheTableSpaceLock() throws Exception {
+        startManager();
+        throwAt("tableAwareStatementLocked");
+        runFailingUpdate();
+
+        assertNotLocked();
+    }
+
+    /**
+     * The failure is thrown in the table, after the table checkpoint lock has been taken and before
+     * the statement is executed.
+     */
+    @Test
+    public void dmlFailingInTheTableReleasesTheTableCheckpointLock() throws Exception {
+        startManager();
+        throwAt("tableStatementCheckpointLocked");
+        runFailingUpdate();
 
         assertNotLocked();
     }
