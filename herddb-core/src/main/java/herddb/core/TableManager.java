@@ -87,6 +87,7 @@ import herddb.utils.ILocalLockManager;
 import herddb.utils.LocalLockManager;
 import herddb.utils.LockHandle;
 import herddb.utils.NullLockManager;
+import herddb.utils.SystemInstrumentation;
 import herddb.utils.SystemProperties;
 import java.util.AbstractMap;
 import java.util.ArrayList;
@@ -587,31 +588,38 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
     public CompletableFuture<StatementExecutionResult> executeStatementAsync(Statement statement, Transaction transaction, StatementEvaluationContext context) {
         CompletableFuture<StatementExecutionResult> res;
         long lockStamp = checkpointLock.readLock();
-        if (statement instanceof UpdateStatement) {
-            UpdateStatement update = (UpdateStatement) statement;
-            res = executeUpdateAsync(update, transaction, context);
-        } else if (statement instanceof InsertStatement) {
-            InsertStatement insert = (InsertStatement) statement;
-            res = executeInsertAsync(insert, transaction, context);
-        } else if (statement instanceof GetStatement) {
-            GetStatement get = (GetStatement) statement;
-            res = executeGetAsync(get, transaction, context);
-        } else if (statement instanceof DeleteStatement) {
-            DeleteStatement delete = (DeleteStatement) statement;
-            res = executeDeleteAsync(delete, transaction, context);
-        } else if (statement instanceof TruncateTableStatement) {
-            try {
-                TruncateTableStatement truncate = (TruncateTableStatement) statement;
-                res = CompletableFuture.completedFuture(executeTruncate(truncate, transaction, context));
-            } catch (StatementExecutionException err) {
-                LOGGER.log(Level.SEVERE, "Truncate table failed", err);
-                res = Futures.exception(err);
+        // any exception must end up in the returned future: the checkpoint lock is released when the
+        // future completes, an exception thrown from here would leave it held forever
+        try {
+            if (statement instanceof UpdateStatement) {
+                UpdateStatement update = (UpdateStatement) statement;
+                res = executeUpdateAsync(update, transaction, context);
+            } else if (statement instanceof InsertStatement) {
+                InsertStatement insert = (InsertStatement) statement;
+                res = executeInsertAsync(insert, transaction, context);
+            } else if (statement instanceof GetStatement) {
+                GetStatement get = (GetStatement) statement;
+                res = executeGetAsync(get, transaction, context);
+            } else if (statement instanceof DeleteStatement) {
+                DeleteStatement delete = (DeleteStatement) statement;
+                res = executeDeleteAsync(delete, transaction, context);
+            } else if (statement instanceof TruncateTableStatement) {
+                try {
+                    TruncateTableStatement truncate = (TruncateTableStatement) statement;
+                    res = CompletableFuture.completedFuture(executeTruncate(truncate, transaction, context));
+                } catch (StatementExecutionException err) {
+                    LOGGER.log(Level.SEVERE, "Truncate table failed", err);
+                    res = Futures.exception(err);
+                }
+            } else if (statement instanceof TableConsistencyCheckStatement) {
+                DBManager manager = this.tableSpaceManager.getDbmanager();
+                res = CompletableFuture.completedFuture(manager.createTableCheckSum((TableConsistencyCheckStatement) statement, context));
+            } else {
+                res = Futures.exception(new StatementExecutionException("not implemented " + statement.getClass()));
             }
-        } else if (statement instanceof TableConsistencyCheckStatement) {
-            DBManager manager = this.tableSpaceManager.getDbmanager();
-            res = CompletableFuture.completedFuture(manager.createTableCheckSum((TableConsistencyCheckStatement) statement, context));
-        } else {
-            res = Futures.exception(new StatementExecutionException("not implemented " + statement.getClass()));
+        } catch (RuntimeException err) {
+            LOGGER.log(Level.SEVERE, "Unexpected error executing " + statement, err);
+            res = Futures.exception(err);
         }
         res = res.whenComplete((r, error) -> {
             checkpointLock.unlockRead(lockStamp);
@@ -1917,6 +1925,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                 }
             }
         }
+        SystemInstrumentation.instrumentationPoint("truncateTableValidated", table.tablespace, table.name);
         try {
             long estimatedSize = keyToPage.size();
             LOGGER.log(Level.INFO, "TRUNCATING TABLE {0} with approx {1} records", new Object[]{table.name, estimatedSize});

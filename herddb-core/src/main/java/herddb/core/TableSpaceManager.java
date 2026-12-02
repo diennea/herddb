@@ -1424,7 +1424,9 @@ public class TableSpaceManager {
                 res = Futures.exception(new StatementExecutionException("unsupported statement " + statement)
                         .fillInStackTrace());
             }
-        } catch (StatementExecutionException error) {
+        } catch (RuntimeException error) {
+            // not only StatementExecutionException: the refcount taken above is given back, and an
+            // implicit transaction rolled back, only when the returned future completes
             res = Futures.exception(error);
         }
         if (transaction != null && !isTransactionCommand) {
@@ -1471,7 +1473,7 @@ public class TableSpaceManager {
         CompletableFuture<StatementExecutionResult> res;
         try {
             res = planned.getRootOp().executeAsync(this, transactionContext, context, false, false);
-        } catch (HerdDBInternalException err) {
+        } catch (RuntimeException err) {
             // ensure we are able to release locks correctly
             LOGGER.log(Level.SEVERE, "Internal error", err);
             res = Futures.exception(err);
@@ -1502,17 +1504,23 @@ public class TableSpaceManager {
             context.setTableSpaceLock(lockStamp);
             lockAcquired = true;
         }
-        TableAwareStatement st = (TableAwareStatement) statement;
-        String table = st.getTable();
-        AbstractTableManager manager = tables.get(table);
         CompletableFuture<StatementExecutionResult> res;
-        if (manager == null) {
-            res = Futures.exception(new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName));
-        } else if (manager.getCreatedInTransaction() > 0
-                && (transaction == null || transaction.transactionId != manager.getCreatedInTransaction())) {
-            res = Futures.exception(new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName + ". created temporary in transaction " + manager.getCreatedInTransaction()));
-        } else {
-            res = manager.executeStatementAsync(statement, transaction, context);
+        // from here on every exception must end up in the returned future, which releases the
+        // tablespace lock when it completes: an exception thrown from here would leave the lock held
+        try {
+            TableAwareStatement st = (TableAwareStatement) statement;
+            String table = st.getTable();
+            AbstractTableManager manager = tables.get(table);
+            if (manager == null) {
+                res = Futures.exception(new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName));
+            } else if (manager.getCreatedInTransaction() > 0
+                    && (transaction == null || transaction.transactionId != manager.getCreatedInTransaction())) {
+                res = Futures.exception(new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName + ". created temporary in transaction " + manager.getCreatedInTransaction()));
+            } else {
+                res = manager.executeStatementAsync(statement, transaction, context);
+            }
+        } catch (RuntimeException err) {
+            res = Futures.exception(err);
         }
         if (lockAcquired) {
             if (exclusive) {
