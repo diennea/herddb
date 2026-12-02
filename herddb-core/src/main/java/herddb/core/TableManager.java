@@ -2417,10 +2417,18 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
 
     @Override
     public void scanForIndexRebuild(Consumer<Record> records) throws DataStorageManagerException {
+        // No row lock is taken. An index is built while its CREATE INDEX entry is applied, under the
+        // tablespace write lock on the leader, or by the follower or the recovery applying the log,
+        // and at boot: no statement is changing the records meanwhile. The only possible holders of
+        // row locks are pending transactions (and scans taking locks on their behalf), whose changes
+        // are not in the table yet: they are applied at COMMIT to every index existing at that moment,
+        // this one included, or discarded by a ROLLBACK, so the index built from the committed records
+        // stays correct. Waiting for their locks would instead wait forever, or until the lock timeout,
+        // since a COMMIT or ROLLBACK needs the tablespace lock that CREATE INDEX holds, and the timeout
+        // would fail the apply of a CREATE INDEX entry that is already in the log.
         LocalScanPageCache localPageCache = new LocalScanPageCache();
         Consumer<Map.Entry<Bytes, Long>> scanExecutor = (Map.Entry<Bytes, Long> entry) -> {
             Bytes key = entry.getKey();
-            LockHandle lock = lockForRead(key, null);
             try {
                 Long pageId = entry.getValue();
                 if (pageId != null) {
@@ -2431,8 +2439,6 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                 }
             } catch (DataStorageManagerException | StatementExecutionException error) {
                 throw new RuntimeException(error);
-            } finally {
-                locksManager.releaseReadLock(lock);
             }
         };
         try {

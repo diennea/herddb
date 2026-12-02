@@ -199,7 +199,6 @@ public class DropIndexReplayTest {
 
             commitTransaction(manager, "tblspace1", tx);
             assertTrue(manager.getTableSpaceManager("tblspace1").getTransactions().isEmpty());
-            // created after the COMMIT: building an index waits for the row locks of the pending transactions
             execute(manager, "CREATE INDEX ino ON tblspace1.t(n)", Collections.emptyList());
             try (DataScanner scan = scan(manager, "SELECT k FROM tblspace1.t WHERE n=5", Collections.emptyList())) {
                 assertEquals(1, scan.consume().size());
