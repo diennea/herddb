@@ -1758,6 +1758,7 @@ public class TableSpaceManager {
             } catch (IllegalArgumentException error) {
                 throw new StatementExecutionException(error);
             }
+            checkNewForeignKeysCanBeAdded(oldTable, newTable);
             validateAlterTable(newTable, context);
             if (!oldTable.name.equalsIgnoreCase(newTable.name)) {
                 // Checked before the entry reaches the log. A pending transaction keeps its changes and
@@ -1788,6 +1789,34 @@ public class TableSpaceManager {
             }
         }
 
+    }
+
+    /**
+     * Checks the parent tables of the foreign keys that an ALTER TABLE adds, see
+     * {@link #checkTableCanBeReferenced(String, Transaction)}. ALTER TABLE never runs in a transaction.
+     */
+    private void checkNewForeignKeysCanBeAdded(Table oldTable, Table newTable) throws StatementExecutionException {
+        if (newTable.foreignKeys == null) {
+            return;
+        }
+        for (ForeignKeyDef fk : newTable.foreignKeys) {
+            boolean existing = oldTable.foreignKeys != null
+                    && Stream.of(oldTable.foreignKeys).anyMatch(old -> old.name.equalsIgnoreCase(fk.name));
+            if (existing) {
+                continue;
+            }
+            AbstractTableManager parentTableManager = null;
+            for (AbstractTableManager ab : tables.values()) {
+                if (ab.getTable().uuid.equals(fk.parentTableId)) {
+                    parentTableManager = ab;
+                    break;
+                }
+            }
+            if (parentTableManager == null) {
+                throw new StatementExecutionException("Table " + fk.parentTableId + " does not exist in tablespace " + tableSpaceName);
+            }
+            checkTableCanBeReferenced(parentTableManager.getTable().name, null);
+        }
     }
 
     private StatementExecutionResult createTable(CreateTableStatement statement, Transaction transaction, StatementEvaluationContext context) throws StatementExecutionException {
@@ -1826,6 +1855,7 @@ public class TableSpaceManager {
                     if (parentTableManager == null) {
                         throw new StatementExecutionException("Table " + def.parentTableId + " does not exist in tablespace " + tableSpaceName);
                     }
+                    checkTableCanBeReferenced(parentTableManager.getTable().name, transaction);
                     Table parentTable = parentTableManager.getTable();
                     int i = 0;
                     for (String col : def.columns) {
@@ -1907,16 +1937,7 @@ public class TableSpaceManager {
      * the tablespace write lock, so the table cannot disappear before the entry is applied.
      */
     private void validateNewIndex(Index index, Transaction transaction) throws StatementExecutionException {
-        AbstractTableManager tableManager = tables.get(index.table);
-        if (tableManager == null) {
-            throw new TableDoesNotExistException("no table " + index.table + " in tablespace " + tableSpaceName);
-        }
-        long createdInTransaction = tableManager.getCreatedInTransaction();
-        if (createdInTransaction > 0
-                && (transaction == null || transaction.transactionId != createdInTransaction)) {
-            throw new TableDoesNotExistException("no table " + index.table + " in tablespace " + tableSpaceName
-                    + ". created temporary in transaction " + createdInTransaction);
-        }
+        AbstractTableManager tableManager = checkTableCanBeReferenced(index.table, transaction);
         Table table = tableManager.getTable();
         for (String columnName : index.columnNames) {
             if (table.getColumn(columnName) == null) {
@@ -1924,6 +1945,41 @@ public class TableSpaceManager {
                         + " in tablespace " + tableSpaceName);
             }
         }
+    }
+
+    /**
+     * Checks that a DDL statement can make a new object depend on a table: an index on it, or a
+     * foreign key referencing it. The table must exist and be visible to the transaction of the
+     * statement, and no pending transaction may be dropping it: once the drop is committed an index
+     * would stay registered under a table that does not exist anymore (the COMMIT disposes only the
+     * indexes the dropping transaction knew about), and a foreign key would refer to a missing parent,
+     * making every INSERT into the child table fail. The caller holds the tablespace write lock, so
+     * nothing checked here can change before the entries of the statement are applied.
+     *
+     * @return the manager of the table
+     */
+    private AbstractTableManager checkTableCanBeReferenced(String tableName, Transaction transaction) throws StatementExecutionException {
+        AbstractTableManager tableManager = tables.get(tableName);
+        if (tableManager == null) {
+            throw new TableDoesNotExistException("no table " + tableName + " in tablespace " + tableSpaceName);
+        }
+        long createdInTransaction = tableManager.getCreatedInTransaction();
+        if (createdInTransaction > 0
+                && (transaction == null || transaction.transactionId != createdInTransaction)) {
+            throw new TableDoesNotExistException("no table " + tableName + " in tablespace " + tableSpaceName
+                    + ". created temporary in transaction " + createdInTransaction);
+        }
+        if (transaction != null && transaction.isTableDropped(tableName)) {
+            throw new TableDoesNotExistException("no table " + tableName + " in tablespace " + tableSpaceName
+                    + ", it has been dropped in transaction " + transaction.transactionId);
+        }
+        for (Transaction t : transactions.values()) {
+            if (t != transaction && t.isTableDropped(tableName)) {
+                throw new StatementExecutionException("table " + tableSpaceName + "." + tableName + " is being dropped by transaction "
+                        + t.transactionId);
+            }
+        }
+        return tableManager;
     }
 
     private StatementExecutionResult dropTable(DropTableStatement statement, Transaction transaction, StatementEvaluationContext context) throws StatementExecutionException {
