@@ -32,6 +32,7 @@
         <buildTimestamp>${maven.build.timestamp}</buildTimestamp>
     </properties> 
     <modules>
+        <module>pulsar-source</module>
         <module>openjpa</module>
         <module>openjpa-test</module>
     </modules>    
