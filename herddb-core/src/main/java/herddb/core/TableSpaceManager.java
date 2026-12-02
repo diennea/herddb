@@ -1111,6 +1111,28 @@ public class TableSpaceManager {
     }
 
     /**
+     * Loads a chunk of the records of a table being restored (see {@link #beginRestoreTable}). The
+     * table is visible to statements since beginRestoreTable, and the load takes no row lock, so the
+     * tablespace write lock keeps every statement, COMMIT and ROLLBACK out while the chunk is
+     * written, as for the other steps of the restore. The lock is taken for each chunk, not for the
+     * whole restore of the table, which can be long: statements can run between two chunks. Nothing
+     * here waits for callbacksExecutor.
+     */
+    public void restoreTableData(String table, List<Record> records) throws DataStorageManagerException {
+        long lockStamp = acquireWriteLock("restoreTableData " + table);
+        try {
+            AbstractTableManager tableManager = tables.get(table);
+            if (!(tableManager instanceof TableManager)) {
+                throw new TableDoesNotExistException("no table " + table + " being restored in tablespace " + tableSpaceName);
+            }
+            SystemInstrumentation.instrumentationPoint("restoreTableDataLocked", tableSpaceName, table);
+            ((TableManager) tableManager).writeFromDump(records);
+        } finally {
+            releaseWriteLock(lockStamp, "restoreTableData " + table);
+        }
+    }
+
+    /**
      * Completes the restore of a table and builds its indexes. The table is visible since
      * beginRestoreTable, so statements could change it while the indexes are built from its records:
      * the build takes no row lock, so the tablespace write lock keeps every statement, COMMIT and
