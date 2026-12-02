@@ -143,7 +143,6 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.StampedLock;
 import java.util.function.BiConsumer;
-import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -365,6 +364,16 @@ public class TableSpaceManager {
     }
 
     void apply(CommitLogResult position, LogEntry entry, boolean recovery) throws DataStorageManagerException, DDLException {
+        apply(position, entry, recovery, null);
+    }
+
+    /**
+     * Applies an entry written to the log.
+     *
+     * @param builtIndex for a CREATE_INDEX entry written by this node as leader, the index already
+     * built by {@link #buildNewIndex}, registered instead of building it again; null otherwise
+     */
+    private void apply(CommitLogResult position, LogEntry entry, boolean recovery, AbstractIndexManager builtIndex) throws DataStorageManagerException, DDLException {
         if (!position.deferred || position.sync) {
             // this will wait for the write to be acknowledged by the log
             // it can throw LogNotAvailableException
@@ -515,7 +524,15 @@ public class TableSpaceManager {
                 if (tableManager == null) {
                     throw new RuntimeException("table " + index.table + " does not exists");
                 }
-                bootIndex(index, tableManager, true, entry.transactionId, true, false);
+                if (builtIndex != null) {
+                    if (!builtIndex.getIndex().uuid.equals(index.uuid) || builtIndex.getCreatedInTransaction() != entry.transactionId) {
+                        throw new DataStorageManagerException("index " + builtIndex.getIndexName() + " built for another CREATE INDEX than " + index.name);
+                    }
+                    registerIndexManager(builtIndex);
+                    dbmanager.getPlanner().clearCache();
+                } else {
+                    bootIndex(index, tableManager, true, entry.transactionId, true, false);
+                }
                 if (entry.transactionId <= 0) {
                     writeTablesOnDataStorageManager(position, false);
                 }
@@ -1985,24 +2002,34 @@ public class TableSpaceManager {
             lockAcquired = true;
         }
         try {
-            AbstractIndexManager exists = indexes.get(statement.getIndexDefinition().name);
+            Index index = statement.getIndexDefinition();
+            AbstractIndexManager exists = indexes.get(index.name);
             if (exists != null) {
-                LOGGER.log(Level.INFO, "Error while creating index " + statement.getIndexDefinition().name
+                LOGGER.log(Level.INFO, "Error while creating index " + index.name
                         + ", there is already an index " + exists.getIndex().name + " on table " + exists.getIndex().table);
-                throw new IndexAlreadyExistsException(statement.getIndexDefinition().name);
+                throw new IndexAlreadyExistsException(index.name);
             }
-            validateNewIndex(statement.getIndexDefinition(), transaction);
-            LogEntry entry = LogEntryFactory.createIndex(statement.getIndexDefinition(), transaction);
-            CommitLogResult pos;
+            AbstractTableManager tableManager = validateNewIndex(index, transaction);
+            AbstractIndexManager newIndex = buildNewIndex(index, tableManager, transaction);
             try {
-                pos = log.log(entry, entry.transactionId <= 0);
-            } catch (LogNotAvailableException ex) {
-                throw new StatementExecutionException(ex);
+                LogEntry entry = LogEntryFactory.createIndex(index, transaction);
+                CommitLogResult pos;
+                try {
+                    pos = log.log(entry, entry.transactionId <= 0);
+                } catch (LogNotAvailableException ex) {
+                    throw new StatementExecutionException(ex);
+                }
+
+                apply(pos, entry, false, newIndex);
+
+                return new DDLStatementExecutionResult(entry.transactionId);
+            } finally {
+                // not installed by the apply: the log refused the entry, or the apply failed before
+                // reaching the index (for instance waiting for the log write)
+                if (indexes.get(index.name) != newIndex) {
+                    disposeUnregisteredIndexManager(newIndex);
+                }
             }
-
-            apply(pos, entry, false);
-
-            return new DDLStatementExecutionResult(entry.transactionId);
         } catch (DataStorageManagerException err) {
             throw new StatementExecutionException(err);
         } finally {
@@ -2017,8 +2044,10 @@ public class TableSpaceManager {
      * Checks that an index can be created, before its entry is written to the log: the apply of a
      * CREATE INDEX entry cannot fail without making the log impossible to replay. The caller holds
      * the tablespace write lock, so the table cannot disappear before the entry is applied.
+     *
+     * @return the manager of the table of the index
      */
-    private void validateNewIndex(Index index, Transaction transaction) throws StatementExecutionException {
+    private AbstractTableManager validateNewIndex(Index index, Transaction transaction) throws StatementExecutionException {
         AbstractTableManager tableManager = checkTableCanBeReferenced(index.table, transaction);
         Table table = tableManager.getTable();
         for (String columnName : index.columnNames) {
@@ -2029,78 +2058,119 @@ public class TableSpaceManager {
         }
         if (index.unique) {
             checkNoPendingValuesForUniqueIndex(index, tableManager, transaction);
-            checkNoDuplicateValuesForUniqueIndex(index, tableManager, transaction);
+        }
+        return tableManager;
+    }
+
+    /**
+     * Builds the index of a CREATE INDEX statement before its entry is written to the log, so that
+     * the leader scans the table once and the apply of the entry has nothing left that can fail: it
+     * only registers the index built here (see {@link #apply(CommitLogResult, LogEntry, boolean,
+     * AbstractIndexManager)}). Followers, the recovery and the restore keep building the index while
+     * applying the entry ({@link #bootIndex}), from the same records: the caller holds the tablespace
+     * write lock, so the committed records cannot change before the entry is applied, and the build
+     * reads only committed records, exactly as the apply does.
+     * <p>
+     * A UNIQUE index cannot be built over duplicate values, and the refusal must come before the entry
+     * is written to the log, since the replay of an entry rebuilds the index without checking
+     * uniqueness. The build therefore stops adding values at the
+     * first value already mapped to another record ({@link AbstractIndexManager#build(boolean)}),
+     * comparing the values exactly as the index stores them, and the statement is refused. A record
+     * deleted by the transaction creating the index still counts, because it is still in the table:
+     * the delete is only pending, it is applied by the COMMIT, and if the transaction rolls back
+     * the record stays. {@link #checkNoPendingValuesForUniqueIndex} has ruled out the pending changes
+     * of other transactions, and inserted or updated records of the creating transaction except on a
+     * table created by that same transaction: those records, which the COMMIT adds to the index
+     * without checking them, are checked here too.
+     * <p>
+     * On any failure the index is disposed of, data written to the data storage included (a paged
+     * index can write pages while it is built), and nothing has reached the log. A crash after the
+     * build and before the log write leaves at most index files that no metadata refers to, and that
+     * the boot therefore never reads.
+     */
+    private AbstractIndexManager buildNewIndex(Index index, AbstractTableManager tableManager, Transaction transaction)
+            throws StatementExecutionException {
+        Table table = tableManager.getTable();
+        AbstractIndexManager indexManager = newIndexManager(index, tableManager, transaction != null ? transaction.transactionId : 0);
+        boolean built = false;
+        try {
+            Record duplicate = indexManager.build(index.unique);
+            if (duplicate == null && index.unique && transaction != null) {
+                duplicate = findDuplicateAmongPendingRecords(indexManager, table, transaction);
+            }
+            if (duplicate != null) {
+                DataAccessor record = duplicate.getDataAccessor(table);
+                StringBuilder value = new StringBuilder();
+                for (String column : index.columnNames) {
+                    if (value.length() > 0) {
+                        value.append(", ");
+                    }
+                    value.append(column).append('=').append(record.get(column));
+                }
+                throw new UniqueIndexContraintViolationException(index.name, duplicate.key, "cannot create UNIQUE index " + index.name
+                        + " on table " + tableSpaceName + "." + table.name + ": more than one record has " + value
+                        + " (one of them has primary key " + RecordSerializer.deserializePrimaryKey(duplicate.key, table) + ")");
+            }
+            built = true;
+            return indexManager;
+        } catch (DataStorageManagerException | IllegalArgumentException err) {
+            throw new StatementExecutionException("cannot create index " + index.name + " on table " + tableSpaceName + "." + table.name
+                    + ": " + err.getMessage(), err);
+        } finally {
+            if (!built) {
+                disposeUnregisteredIndexManager(indexManager);
+            }
         }
     }
 
     /**
-     * Refuses a UNIQUE index on a table that already holds two records with the same value. The check
-     * must happen before the CREATE INDEX entry is written to the log: the build of the index, while
-     * the entry is applied, does not check uniqueness, and failing there would leave in the log an
-     * entry that the replay applies anyway. The caller holds the tablespace write lock, and
-     * {@link #checkNoPendingValuesForUniqueIndex} has ruled out the pending changes of the other
-     * transactions, so the records checked here are those the index is built from, plus, on a table
-     * created by the same transaction, the pending inserts and updates of that transaction.
-     * <p>
-     * A record deleted by the transaction creating the index still counts. The delete is only pending:
-     * the index is built with the record, which stays in the table, and in the index, until the
-     * transaction commits, and for good if it rolls back. Skipping it would build a UNIQUE index
-     * mapping one value to two records, and the uniqueness would then depend on how the transaction
-     * ends.
-     * <p>
-     * The values are compared as the index stores them, serialized by
-     * {@link RecordSerializer#serializeIndexKey}, so NULL follows the rules of the statements that
-     * check a UNIQUE index: a record whose first indexed column is NULL is not indexed and never
-     * clashes, while a NULL in a following column truncates the value to the columns before it.
-     * <p>
-     * This costs one more scan of the table, and a set of the distinct values, on CREATE UNIQUE INDEX.
-     * The scan always runs to the end, so that no scan of the table is abandoned half way.
+     * Looks for a value of the pending inserts and updates of the transaction creating a UNIQUE index
+     * that clashes with the index built from the committed records, or with another of those pending
+     * records. Only a table created by the transaction can hold such records (see
+     * {@link #checkNoPendingValuesForUniqueIndex}); they are already held in memory by the
+     * transaction, so the set of their values is bounded by them.
      */
-    private void checkNoDuplicateValuesForUniqueIndex(Index index, AbstractTableManager tableManager, Transaction transaction)
-            throws StatementExecutionException {
-        Table table = tableManager.getTable();
-        Set<Bytes> values = new HashSet<>();
-        Record[] duplicate = new Record[1];
-        Consumer<Record> check = record -> {
-            if (duplicate[0] != null) {
-                return;
-            }
-            Bytes indexKey = RecordSerializer.serializeIndexKey(record.getDataAccessor(table), index, index.columnNames);
-            if (indexKey != null && !values.add(indexKey)) {
-                duplicate[0] = record;
-            }
-        };
-        try {
-            tableManager.scanForIndexRebuild(record -> {
-                if (transaction == null) {
-                    check.accept(record);
-                    return;
-                }
-                Record updated = transaction.recordUpdated(table.name, record.key);
-                check.accept(updated != null ? updated : record);
-            });
-            if (transaction != null) {
-                Collection<Record> inserted = transaction.getNewRecordsForTable(table.name);
-                if (inserted != null) {
-                    inserted.forEach(check);
-                }
-            }
-        } catch (DataStorageManagerException | IllegalArgumentException err) {
-            throw new StatementExecutionException("cannot create UNIQUE index " + index.name + " on table " + tableSpaceName + "." + table.name
-                    + ": " + err.getMessage(), err);
+    private Record findDuplicateAmongPendingRecords(AbstractIndexManager indexManager, Table table, Transaction transaction)
+            throws DataStorageManagerException {
+        List<Record> pending = new ArrayList<>();
+        Collection<Record> inserted = transaction.getNewRecordsForTable(table.name);
+        if (inserted != null) {
+            pending.addAll(inserted);
         }
-        if (duplicate[0] != null) {
-            DataAccessor record = duplicate[0].getDataAccessor(table);
-            StringBuilder value = new StringBuilder();
-            for (String column : index.columnNames) {
-                if (value.length() > 0) {
-                    value.append(", ");
-                }
-                value.append(column).append('=').append(record.get(column));
+        Map<Bytes, Record> updated = transaction.changedRecords.get(table.name);
+        if (updated != null) {
+            pending.addAll(updated.values());
+        }
+        Set<Bytes> values = new HashSet<>();
+        Index index = indexManager.getIndex();
+        for (Record record : pending) {
+            Bytes indexKey = RecordSerializer.serializeIndexKey(record.getDataAccessor(table), index, index.columnNames);
+            if (indexKey == null) {
+                continue;
             }
-            throw new UniqueIndexContraintViolationException(index.name, duplicate[0].key, "cannot create UNIQUE index " + index.name
-                    + " on table " + tableSpaceName + "." + table.name + ": more than one record has " + value
-                    + " (one of them has primary key " + RecordSerializer.deserializePrimaryKey(duplicate[0].key, table) + ")");
+            // a value mapped to this same record is the committed version of an updated record
+            if (indexManager.valueAlreadyMapped(indexKey, record.key) || !values.add(indexKey)) {
+                return record;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Disposes of an index manager that was never registered in this tablespace: its in-memory
+     * structures and whatever it wrote to the data storage. Called on a failure path, so its own
+     * failure is only logged, not to hide the original one.
+     */
+    private void disposeUnregisteredIndexManager(AbstractIndexManager indexManager) {
+        try {
+            indexManager.close();
+        } catch (RuntimeException err) {
+            LOGGER.log(Level.SEVERE, "cannot release index " + indexManager.getIndexName() + " in tablespace " + tableSpaceName, err);
+        }
+        try {
+            indexManager.dropIndexData();
+        } catch (RuntimeException err) {
+            LOGGER.log(Level.SEVERE, "cannot drop the data of index " + indexManager.getIndexName() + " in tablespace " + tableSpaceName, err);
         }
     }
 
@@ -2342,6 +2412,43 @@ public class TableSpaceManager {
         return tableManager;
     }
 
+    private AbstractIndexManager newIndexManager(Index index, AbstractTableManager tableManager, long transaction) throws DataStorageManagerException {
+        final int writeLockTimeout = dbmanager.getServerConfiguration().getInt(
+                ServerConfiguration.PROPERTY_WRITELOCK_TIMEOUT,
+                ServerConfiguration.PROPERTY_WRITELOCK_TIMEOUT_DEFAULT
+        );
+        final int readLockTimeout = dbmanager.getServerConfiguration().getInt(
+                ServerConfiguration.PROPERTY_READLOCK_TIMEOUT,
+                ServerConfiguration.PROPERTY_READLOCK_TIMEOUT_DEFAULT
+        );
+        switch (index.type) {
+            case Index.TYPE_HASH:
+                return new MemoryHashIndexManager(index, tableManager, log, dataStorageManager, this, tableSpaceUUID, transaction,
+                        writeLockTimeout, readLockTimeout);
+            case Index.TYPE_BRIN:
+                return new BRINIndexManager(index, dbmanager.getMemoryManager(), tableManager, log, dataStorageManager, this, tableSpaceUUID, transaction,
+                        writeLockTimeout, readLockTimeout);
+            default:
+                throw new DataStorageManagerException("invalid NON-UNIQUE index type " + index.type);
+        }
+    }
+
+    private void registerIndexManager(AbstractIndexManager indexManager) {
+        Index index = indexManager.getIndex();
+        indexes.put(index.name, indexManager);
+
+        // mutable, see disposeIndexManager, and concurrent: it is read without the tablespace lock (by
+        // scans) or under the read lock, while a COMMIT, under the read lock too, can remove from it
+        Map<String, AbstractIndexManager> newMap = new ConcurrentHashMap<>();
+        newMap.put(index.name, indexManager);
+
+        indexesByTable.merge(index.table, newMap, (a, b) -> {
+            Map<String, AbstractIndexManager> map = new ConcurrentHashMap<>(a);
+            map.putAll(b);
+            return map;
+        });
+    }
+
     AbstractIndexManager bootIndex(Index index, AbstractTableManager tableManager, boolean created, long transaction, boolean rebuild, boolean restore) throws DataStorageManagerException {
         long _start = System.currentTimeMillis();
         if (!created) {
@@ -2365,39 +2472,8 @@ public class TableSpaceManager {
                 }
             }
         }
-        final int writeLockTimeout = dbmanager.getServerConfiguration().getInt(
-                ServerConfiguration.PROPERTY_WRITELOCK_TIMEOUT,
-                ServerConfiguration.PROPERTY_WRITELOCK_TIMEOUT_DEFAULT
-        );
-        final int readLockTimeout = dbmanager.getServerConfiguration().getInt(
-                ServerConfiguration.PROPERTY_READLOCK_TIMEOUT,
-                ServerConfiguration.PROPERTY_READLOCK_TIMEOUT_DEFAULT
-        );
-        AbstractIndexManager indexManager;
-        switch (index.type) {
-            case Index.TYPE_HASH:
-                indexManager = new MemoryHashIndexManager(index, tableManager, log, dataStorageManager, this, tableSpaceUUID, transaction,
-                        writeLockTimeout, readLockTimeout);
-                break;
-            case Index.TYPE_BRIN:
-                indexManager = new BRINIndexManager(index, dbmanager.getMemoryManager(), tableManager, log, dataStorageManager, this, tableSpaceUUID, transaction,
-                        writeLockTimeout, readLockTimeout);
-                break;
-            default:
-                throw new DataStorageManagerException("invalid NON-UNIQUE index type " + index.type);
-        }
-        indexes.put(index.name, indexManager);
-
-        // mutable, see disposeIndexManager, and concurrent: it is read without the tablespace lock (by
-        // scans) or under the read lock, while a COMMIT, under the read lock too, can remove from it
-        Map<String, AbstractIndexManager> newMap = new ConcurrentHashMap<>();
-        newMap.put(index.name, indexManager);
-
-        indexesByTable.merge(index.table, newMap, (a, b) -> {
-            Map<String, AbstractIndexManager> map = new ConcurrentHashMap<>(a);
-            map.putAll(b);
-            return map;
-        });
+        AbstractIndexManager indexManager = newIndexManager(index, tableManager, transaction);
+        registerIndexManager(indexManager);
         indexManager.start(tableManager.getBootSequenceNumber());
         if (!created) {
             long _stop = System.currentTimeMillis();

@@ -270,8 +270,8 @@ public class CreateUniqueIndexValidationTest {
     }
 
     /**
-     * The build of the index never checks uniqueness, so duplicates already in the table must be
-     * found before the CREATE INDEX entry is written to the log.
+     * Duplicates already in the table are found while the index is built, before the CREATE INDEX
+     * entry is written to the log.
      */
     @Test
     public void refusedOnDuplicateCommittedValues() throws Exception {
@@ -313,9 +313,9 @@ public class CreateUniqueIndexValidationTest {
     }
 
     /**
-     * The values are compared as the index stores them: a record whose first indexed column is NULL
-     * is not indexed and never clashes, a NULL in a following column truncates the value to the
-     * columns before it, as for the statements that check a UNIQUE index.
+     * The values are compared as the build of the index stores them: a record whose first indexed
+     * column is NULL is not indexed and never clashes, a NULL in a following column truncates the
+     * value to the columns before it.
      */
     @Test
     public void nullValuesAreComparedAsTheIndexStoresThem() throws Exception {
@@ -332,7 +332,8 @@ public class CreateUniqueIndexValidationTest {
             executeUpdate(manager, "INSERT INTO tblspace1.n (k,a,b) values(3,1,null)", Collections.emptyList());
             executeUpdate(manager, "INSERT INTO tblspace1.n (k,a,b) values(4,1,2)", Collections.emptyList());
             execute(manager, "CREATE UNIQUE INDEX iab ON tblspace1.n(a,b)", Collections.emptyList());
-            // as the statements do, (1,NULL) clashes with (1,NULL) but not with (1,2)
+            // (1,NULL) is stored as (1), so it does not clash with (1,2), and a statement writing (1,NULL)
+            // again finds it in the index
             try {
                 executeUpdate(manager, "INSERT INTO tblspace1.n (k,a,b) values(5,1,null)", Collections.emptyList());
                 fail("the UNIQUE index must refuse a second record with a=1, b=NULL");
