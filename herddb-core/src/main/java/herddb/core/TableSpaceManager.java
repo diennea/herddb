@@ -1416,6 +1416,12 @@ public class TableSpaceManager {
      * lock must never wait for a thread of that pool. If the log reports the write as failed the
      * transaction is rolled back in memory and the failure is rethrown, see
      * {@link #applyTransactionCompletion}.
+     * <p>
+     * An interrupt while waiting cannot cancel the write, which may still reach the log: its outcome
+     * is unknown, exactly as for a write reported as failed, and it is handled the same way, with the
+     * transaction rolled back in memory and, since the log itself has not failed, the tablespace
+     * marked as failed so that it is restarted from the log (see
+     * {@link #failIfLogStillWritable}). The interrupt status is restored afterwards, for the caller.
      */
     private void completeTransactionSync(long txId, LogEntry entry) throws LogNotAvailableException, DataStorageManagerException, DDLException {
         CommitLogResult pos = logTransactionCompletion(txId, entry);
@@ -1425,9 +1431,25 @@ public class TableSpaceManager {
         } catch (LogNotAvailableException err) {
             logError = err;
         }
-        applyTransactionCompletion(txId, pos, entry, logError);
+        try {
+            applyTransactionCompletion(txId, pos, entry, logError);
+        } finally {
+            // restored only now, so that the in-memory rollback is not disturbed by it
+            restoreInterruptStatus(logError);
+        }
         if (logError != null) {
             throw logError;
+        }
+    }
+
+    /**
+     * Sets again the interrupt status of the current thread if the given failure of a wait for the
+     * log comes from an interrupt: {@link CommitLogResult#getLogSequenceNumber()} reports it as a
+     * LogNotAvailableException, and the status was cleared when the InterruptedException was thrown.
+     */
+    private static void restoreInterruptStatus(LogNotAvailableException logError) {
+        if (logError != null && logError.getCause() instanceof InterruptedException) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -2824,7 +2846,14 @@ public class TableSpaceManager {
         long id = newTransactionId.incrementAndGet();
         LogEntry entry = LogEntryFactory.beginTransaction(id);
         CommitLogResult pos = log.log(entry, false);
-        pos.getLogSequenceNumber();
+        try {
+            pos.getLogSequenceNumber();
+        } catch (LogNotAvailableException err) {
+            // the transaction is not registered, as when the write fails; the BEGIN may still reach
+            // the log, where a transaction never completed is rolled back when a leader starts
+            restoreInterruptStatus(err);
+            throw err;
+        }
         apply(pos, entry, false);
         return id;
     }
