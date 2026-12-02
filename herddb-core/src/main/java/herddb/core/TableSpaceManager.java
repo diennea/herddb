@@ -892,7 +892,7 @@ public class TableSpaceManager {
                 throw new StatementExecutionException("table " + tableSpaceName + "." + tableName + " is being dropped by transaction "
                         + t.transactionId + ", it cannot be used in transaction " + transaction.transactionId);
             }
-            if (tableIndexes != null && t.droppedIndexes != null) {
+            if (tableIndexes != null && t.hasDroppedIndexes()) {
                 for (String index : tableIndexes.keySet()) {
                     if (t.isIndexDropped(index)) {
                         throw new StatementExecutionException("index " + index + " of table " + tableSpaceName + "." + tableName
@@ -2205,11 +2205,13 @@ public class TableSpaceManager {
         }
         indexes.put(index.name, indexManager);
 
-        Map<String, AbstractIndexManager> newMap = new HashMap<>(); // this must be mutable (see DROP INDEX)
+        // mutable, see disposeIndexManager, and concurrent: it is read without the tablespace lock (by
+        // scans) or under the read lock, while a COMMIT, under the read lock too, can remove from it
+        Map<String, AbstractIndexManager> newMap = new ConcurrentHashMap<>();
         newMap.put(index.name, indexManager);
 
         indexesByTable.merge(index.table, newMap, (a, b) -> {
-            Map<String, AbstractIndexManager> map = new HashMap<>(a);
+            Map<String, AbstractIndexManager> map = new ConcurrentHashMap<>(a);
             map.putAll(b);
             return map;
         });

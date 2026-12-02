@@ -473,11 +473,23 @@ public class Transaction {
         droppedIndexes.add(indexName);
     }
 
-    public boolean isTableDropped(String tableName) {
+    // The readers below are synchronized like the writers: the validations of the statements of other
+    // transactions call them, sometimes without the tablespace lock (scans), while this transaction
+    // registers its changes.
+
+    public synchronized boolean isTableDropped(String tableName) {
         return droppedTables != null && droppedTables.contains(tableName) && (newTables == null || !newTables.containsKey(tableName));
     }
 
-    public boolean isIndexDropped(String indexName) {
+    /**
+     * Tells whether this transaction has dropped at least one index (an index dropped and then created
+     * again by the transaction still counts).
+     */
+    public synchronized boolean hasDroppedIndexes() {
+        return droppedIndexes != null && !droppedIndexes.isEmpty();
+    }
+
+    public synchronized boolean isIndexDropped(String indexName) {
         return droppedIndexes != null && droppedIndexes.contains(indexName) && (newIndexes == null || !newIndexes.containsKey(indexName));
     }
 
@@ -670,7 +682,7 @@ public class Transaction {
         }
     }
 
-    public boolean isNewTable(String name) {
+    public synchronized boolean isNewTable(String name) {
         return newTables != null && newTables.containsKey(name);
     }
 
@@ -684,7 +696,7 @@ public class Transaction {
      * @param name the name of the table
      * @return true if the transaction is working on the table
      */
-    public boolean isOnTable(String name) {
+    public synchronized boolean isOnTable(String name) {
         return holdsLocks(name, false)
                 || newRecords.containsKey(name)
                 || changedRecords.containsKey(name)
@@ -701,7 +713,7 @@ public class Transaction {
      * @param indexName the name of the index
      * @return true if the transaction is working on the index
      */
-    public boolean isOnIndex(String indexName) {
+    public synchronized boolean isOnIndex(String indexName) {
         return holdsLocks(indexName, true)
                 || (newIndexes != null && newIndexes.containsKey(indexName))
                 || (droppedIndexes != null && droppedIndexes.contains(indexName));
