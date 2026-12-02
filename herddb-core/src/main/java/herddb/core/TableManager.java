@@ -1613,7 +1613,9 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                     updateCount.incrementAndGet();
                 }
             }, transaction, true, true);
-        } catch (HerdDBInternalException err) {
+        } catch (RuntimeException err) {
+            // any failure, not only the expected ones: the locks of the records collected so far must
+            // be released, nothing has been written to the log yet
             LOGGER.log(Level.SEVERE, "bad error during an update", err);
             releaseLocks(changes);
             return Futures.exception(err);
@@ -1691,7 +1693,9 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                     updateCount.incrementAndGet();
                 }
             }, transaction, true, true);
-        } catch (HerdDBInternalException err) {
+        } catch (RuntimeException err) {
+            // any failure, not only the expected ones: the locks of the records collected so far must
+            // be released, nothing has been written to the log yet
             LOGGER.log(Level.SEVERE, "bad error during a delete", err);
             releaseLocks(changes);
             return Futures.exception(err);

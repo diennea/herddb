@@ -40,13 +40,19 @@ import herddb.log.LogEntry;
 import herddb.log.LogEntryType;
 import herddb.log.LogNotAvailableException;
 import herddb.log.LogSequenceNumber;
+import herddb.model.DMLStatement;
 import herddb.model.DataScanner;
 import herddb.model.ForeignKeyViolationException;
+import herddb.model.Record;
+import herddb.model.RecordFunction;
 import herddb.model.StatementEvaluationContext;
 import herddb.model.StatementExecutionException;
+import herddb.model.TableContext;
 import herddb.model.TransactionContext;
 import herddb.model.UniqueIndexContraintViolationException;
 import herddb.model.commands.CreateTableSpaceStatement;
+import herddb.model.commands.DeleteStatement;
+import herddb.model.commands.UpdateStatement;
 import herddb.server.ServerConfiguration;
 import herddb.utils.Bytes;
 import herddb.utils.DataAccessor;
@@ -56,6 +62,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 import org.junit.Rule;
@@ -284,6 +291,61 @@ public class MultiRowDmlReplayTest {
             // the locks of the records validated before the failure have been released
             executeUpdate(manager, "UPDATE tblspace1.t set v=1 where k=1", Collections.emptyList());
             executeUpdate(manager, "UPDATE tblspace1.t set v=2 where k=2", Collections.emptyList());
+        }
+        try (DBManager manager = restart()) {
+            assertEquals(initial, rows(manager, "t"));
+        }
+    }
+
+    /**
+     * A predicate failing with an unexpected exception, not a StatementExecutionException, on the
+     * third record it evaluates, after the statement has already collected the first two.
+     */
+    private static herddb.model.Predicate failingOnTheThirdRecord() {
+        AtomicInteger evaluated = new AtomicInteger();
+        return new herddb.model.Predicate() {
+            @Override
+            public boolean evaluate(Record record, StatementEvaluationContext context) {
+                if (evaluated.incrementAndGet() == 3) {
+                    throw new NullPointerException("simulated unexpected failure");
+                }
+                return true;
+            }
+        };
+    }
+
+    @Test
+    public void unexpectedExceptionDuringTheScanReleasesTheLocks() throws Exception {
+        List<String> initial = Arrays.asList("{k=1, v=1}", "{k=2, v=2}", "{k=3, v=3}");
+        RecordFunction unchanged = new RecordFunction() {
+            @Override
+            public byte[] computeNewValue(Record previous, StatementEvaluationContext context, TableContext tableContext) {
+                return previous.value.to_array();
+            }
+        };
+        try (DBManager manager = startNewTableSpace()) {
+            execute(manager, "CREATE TABLE tblspace1.t (k int primary key, v int)", Collections.emptyList());
+            executeUpdate(manager, "INSERT INTO tblspace1.t (k,v) values(1,1)", Collections.emptyList());
+            executeUpdate(manager, "INSERT INTO tblspace1.t (k,v) values(2,2)", Collections.emptyList());
+            executeUpdate(manager, "INSERT INTO tblspace1.t (k,v) values(3,3)", Collections.emptyList());
+
+            DMLStatement[] statements = {
+                new UpdateStatement("tblspace1", "t", null, unchanged, failingOnTheThirdRecord()),
+                new DeleteStatement("tblspace1", "t", null, failingOnTheThirdRecord())
+            };
+            for (DMLStatement statement : statements) {
+                try {
+                    manager.executeUpdate(statement, StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), TransactionContext.NO_TRANSACTION);
+                    fail("the statement must fail: " + statement);
+                } catch (StatementExecutionException expected) {
+                    assertTrue(expected.toString(), expected.toString().contains("simulated unexpected failure"));
+                }
+                assertEquals(initial, rows(manager, "t"));
+                // the locks of the records collected before the failure have been released
+                executeUpdate(manager, "UPDATE tblspace1.t set v=1 where k=1", Collections.emptyList());
+                executeUpdate(manager, "UPDATE tblspace1.t set v=2 where k=2", Collections.emptyList());
+                executeUpdate(manager, "UPDATE tblspace1.t set v=3 where k=3", Collections.emptyList());
+            }
         }
         try (DBManager manager = restart()) {
             assertEquals(initial, rows(manager, "t"));
