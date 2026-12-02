@@ -1079,12 +1079,24 @@ public class TableSpaceManager {
         }
     }
 
+    /**
+     * Completes the restore of a table and builds its indexes. The table is visible since
+     * beginRestoreTable, so statements could change it while the indexes are built from its records:
+     * the build takes no row lock, so the tablespace write lock keeps every statement, COMMIT and
+     * ROLLBACK out until the indexes are complete. Nothing here waits for callbacksExecutor.
+     */
     public void restoreTableFinished(String table, List<Index> indexes) {
-        TableManager tableManager = (TableManager) tables.get(table);
-        tableManager.restoreFinished();
+        long lockStamp = acquireWriteLock("restoreTableFinished " + table);
+        try {
+            TableManager tableManager = (TableManager) tables.get(table);
+            tableManager.restoreFinished();
+            SystemInstrumentation.instrumentationPoint("restoreTableFinishedLocked", tableSpaceName, table);
 
-        for (Index index : indexes) {
-            bootIndex(index, tableManager, false, 0, true, true);
+            for (Index index : indexes) {
+                bootIndex(index, tableManager, false, 0, true, true);
+            }
+        } finally {
+            releaseWriteLock(lockStamp, "restoreTableFinished " + table);
         }
     }
 
