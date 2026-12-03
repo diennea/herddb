@@ -27,6 +27,7 @@ import static herddb.core.TestUtils.roolbackTransaction;
 import static herddb.core.TestUtils.scan;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import herddb.file.FileCommitLogManager;
@@ -34,6 +35,7 @@ import herddb.file.FileDataStorageManager;
 import herddb.file.FileMetadataStorageManager;
 import herddb.model.DataScanner;
 import herddb.model.StatementEvaluationContext;
+import herddb.model.Transaction;
 import herddb.model.TransactionContext;
 import herddb.model.commands.CreateTableSpaceStatement;
 import herddb.utils.SystemInstrumentation;
@@ -393,7 +395,9 @@ public class SchemaChangeCompletionLockTest {
     }
 
     /**
-     * The rollback of an abandoned transaction forced by the activator.
+     * The rollback of an abandoned transaction forced by the activator, which must not wait for a
+     * running statement without a bound (see AbandonedTransactionRollbackLockTest): it gives up while
+     * the statement runs, leaving the transaction as it was, and rolls it back on a later pass.
      */
     @Test
     public void forcedRollbackOfAbandonedTransaction() throws Exception {
@@ -401,14 +405,43 @@ public class SchemaChangeCompletionLockTest {
             long tx = beginTransaction(manager, "tblspace1");
             execute(manager, "CREATE BRIN INDEX iv ON tblspace1.t(v)", Collections.emptyList(), new TransactionContext(tx));
             TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
-            assertCompletionWaitsForRunningStatement(manager, tx, "INSERT INTO tblspace1.t (k,v) values(2,2)", Collections.emptyList(),
-                    () -> {
-                        // the activator may get there first: either thread claiming the completion must wait
-                        tableSpaceManager.getTransaction(tx).lastActivityTs = 0;
-                        manager.setAbandonedTransactionsTimeout(1);
-                        tableSpaceManager.processAbandonedTransactions();
-                        return null;
-                    });
+            AtomicReference<Thread> statementThread = new AtomicReference<>();
+            CountDownLatch statementPaused = new CountDownLatch(1);
+            CountDownLatch releaseStatement = new CountDownLatch(1);
+            SystemInstrumentation.addListener((id, args) -> {
+                if ("tableAwareStatementLocked".equals(id) && Thread.currentThread() == statementThread.get()) {
+                    statementPaused.countDown();
+                    releaseStatement.await();
+                }
+            });
+            Future<?> statement = statementExecutor.submit(() -> {
+                statementThread.set(Thread.currentThread());
+                return executeUpdate(manager, "INSERT INTO tblspace1.t (k,v) values(2,2)", Collections.emptyList());
+            });
+            try {
+                assertTrue(statementPaused.await(30, TimeUnit.SECONDS));
+                // a long abandon timeout, so that only this transaction is abandoned
+                manager.setAbandonedTransactionsTimeout(TimeUnit.HOURS.toMillis(1));
+                tableSpaceManager.getTransaction(tx).lastActivityTs = 0;
+                Future<?> pass = completionExecutor.submit(() -> {
+                    tableSpaceManager.processAbandonedTransactions();
+                    return null;
+                });
+                pass.get(10, TimeUnit.SECONDS);
+                assertNotNull("rolled back while a statement was running", tableSpaceManager.getTransaction(tx));
+                assertTrue(indexExists(manager, "t", "iv"));
+            } finally {
+                releaseStatement.countDown();
+            }
+            statement.get(30, TimeUnit.SECONDS);
+            SystemInstrumentation.clear();
+            Transaction transaction = tableSpaceManager.getTransaction(tx);
+            if (transaction != null) {
+                // otherwise the activator of the node has done it in the meantime
+                transaction.lastActivityTs = 0;
+                tableSpaceManager.processAbandonedTransactions();
+            }
+            assertNull(tableSpaceManager.getTransaction(tx));
             assertFalse(indexExists(manager, "t", "iv"));
             assertEquals(2, countRows(manager, "t"));
         }

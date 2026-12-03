@@ -159,6 +159,14 @@ public class TableSpaceManager {
     private static final boolean ENABLE_PENDING_TRANSACTION_CHECK = SystemProperties.getBooleanSystemProperty("herddb.tablespace.checkpendingtransactions", true);
 
     /**
+     * How long the activator waits for the tablespace lock to roll back an abandoned transaction,
+     * in milliseconds, before giving up until its next pass, see
+     * {@link #processAbandonedTransactions()}.
+     */
+    private static final long ABANDONED_TRANSACTION_ROLLBACK_LOCK_TIMEOUT_MS =
+            SystemProperties.getLongSystemProperty("herddb.tablespace.abandonedtransactions.locktimeout", 100);
+
+    /**
      * The position given to the apply of a ROLLBACK that was never written to the log, see
      * {@link #applyRollbackAfterLogFailure}: a deferred position, with no position in the log to wait
      * for or to record. Compared by identity.
@@ -1090,17 +1098,29 @@ public class TableSpaceManager {
                 String description = "forceRollback" + t.transactionId;
                 boolean exclusive = completionNeedsWriteLock(t, false);
                 long lockStamp;
-                if (exclusive) {
-                    lockStamp = acquireWriteLock(description);
-                } else {
-                    lockStamp = acquireReadLock(description);
-                    if (completionNeedsWriteLock(t, false)) {
+                try {
+                    lockStamp = tryAcquireLockForAbandonedTransactionRollback(exclusive, description);
+                    if (lockStamp != 0 && !exclusive && completionNeedsWriteLock(t, false)) {
                         // see completeClaimedTransactionSync: possible only without the check of the
                         // pending activities
                         releaseReadLock(lockStamp, description);
                         exclusive = true;
-                        lockStamp = acquireWriteLock(description);
+                        lockStamp = tryAcquireLockForAbandonedTransactionRollback(true, description);
                     }
+                } catch (InterruptedException err) {
+                    // the activator is being stopped; nothing has been written to the log
+                    t.releaseCompletionClaim();
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (lockStamp == 0) {
+                    // nothing has been written to the log: the claim is given back, so that the next
+                    // pass of the activator, or a COMMIT or ROLLBACK of the client, can complete it
+                    t.releaseCompletionClaim();
+                    LOGGER.log(Level.WARNING, "tablespace {0}: could not acquire the tablespace {1} lock within {2} ms to roll back"
+                            + " abandoned transaction {3}, will retry later", new Object[]{tableSpaceName, exclusive ? "write" : "read",
+                            ABANDONED_TRANSACTION_ROLLBACK_LOCK_TIMEOUT_MS, t.transactionId});
+                    continue;
                 }
                 try {
                     forceTransactionRollback(t.transactionId);
@@ -1113,6 +1133,25 @@ public class TableSpaceManager {
                 }
             }
         }
+    }
+
+    /**
+     * Tries to acquire the tablespace lock the rollback of an abandoned transaction needs, waiting at
+     * most {@link #ABANDONED_TRANSACTION_ROLLBACK_LOCK_TIMEOUT_MS}. The activator is a single thread
+     * for the whole node (checkpoints, leadership, failover of every tablespace), so it must never
+     * wait for the tablespace lock without a bound: a statement holding the read lock may be waiting
+     * for a row lock of the very transaction to roll back, and every reader queues behind a writer
+     * waiting for the lock.
+     *
+     * @return the stamp of the lock, or 0 if it could not be acquired in time
+     */
+    private long tryAcquireLockForAbandonedTransactionRollback(boolean exclusive, Object description) throws InterruptedException {
+        if (LOGGER.isLoggable(Level.FINEST)) {
+            LOGGER.log(Level.FINEST, "{0} try {1} {2}", new Object[]{tableSpaceName, exclusive ? "wlock" : "rlock", description});
+        }
+        return exclusive
+                ? generalLock.tryWriteLock(ABANDONED_TRANSACTION_ROLLBACK_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                : generalLock.tryReadLock(ABANDONED_TRANSACTION_ROLLBACK_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
     }
 
     void runLocalTableCheckPoints() {
