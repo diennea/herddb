@@ -317,6 +317,16 @@ public class BookkeeperCommitLog extends CommitLog {
         return lastLedgerId;
     }
 
+    /**
+     * Ledger ids are assigned by the BookKeeper ledger id generator in ZooKeeper, which only grows,
+     * and {@link #startWriting(int)} always creates a brand new ledger, so the ledger opened by a new
+     * leader is greater than any ledger written by a previous one.
+     */
+    @Override
+    public long getCurrentLedgerId() {
+        return currentLedgerId;
+    }
+
     public int getEnsemble() {
         return ensemble;
     }

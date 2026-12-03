@@ -28,6 +28,7 @@ import herddb.log.LogNotAvailableException;
 import herddb.log.LogSequenceNumber;
 import herddb.utils.ExtendedDataOutputStream;
 import java.io.IOException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 
@@ -39,6 +40,13 @@ import java.util.function.BiConsumer;
 public class MemoryCommitLogManager extends CommitLogManager {
 
     private final boolean testSerialize;
+
+    /**
+     * Number of leadership epochs started so far for each tablespace (by uuid). It lives in the
+     * manager, not in the CommitLog, so that a tablespace that is booted again with the same
+     * manager instance (a restart in a test) gets a greater epoch, as it would with a durable log.
+     */
+    private final ConcurrentHashMap<String, AtomicLong> epochs = new ConcurrentHashMap<>();
 
     public MemoryCommitLogManager() {
         this(true);
@@ -53,6 +61,8 @@ public class MemoryCommitLogManager extends CommitLogManager {
         return new CommitLog() {
 
             AtomicLong offset = new AtomicLong(-1);
+
+            private volatile long currentLedgerId;
 
             @Override
             public CommitLogResult log(LogEntry entry, boolean synch) throws LogNotAvailableException {
@@ -108,6 +118,13 @@ public class MemoryCommitLogManager extends CommitLogManager {
 
             @Override
             public void startWriting(int expectedReplicaCount) throws LogNotAvailableException {
+                // the first epoch of a tablespace is 0, then 1, 2...
+                currentLedgerId = epochs.computeIfAbsent(tableSpace, k -> new AtomicLong(-1)).incrementAndGet();
+            }
+
+            @Override
+            public long getCurrentLedgerId() {
+                return currentLedgerId;
             }
 
             @Override
