@@ -24,7 +24,9 @@ import static herddb.file.FileCommitLog.ENTRY_START;
 import static herddb.utils.TestUtils.NOOP;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import herddb.log.CommitLog;
 import herddb.log.CommitLogResult;
 import herddb.log.LogEntry;
@@ -32,6 +34,8 @@ import herddb.log.LogEntryFactory;
 import herddb.log.LogSequenceNumber;
 import herddb.server.ServerConfiguration;
 import herddb.utils.TestUtils;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -80,6 +84,79 @@ public class FileCommitLogTest {
             assertEquals(writeCount, readCount.get());
             System.out.println("Write time: " + (_endWrite - _startWrite) + " ms");
             System.out.println("Read time: " + (_endRead - _endWrite) + " ms");
+        }
+    }
+
+    /**
+     * A second call to startWriting must fail without opening another ledger under the spool
+     * thread, and the log must stay usable.
+     */
+    @Test
+    public void testStartWritingTwiceFailsWithoutSideEffects() throws Exception {
+        try (FileCommitLogManager manager = new FileCommitLogManager(folder.newFolder().toPath())) {
+            manager.start();
+            try (CommitLog log = manager.createCommitLog("tt", "aa", "nodeid")) {
+                log.startWriting(1);
+                long ledgerId = log.getCurrentLedgerId();
+                FileCommitLog.CommitFileWriter writer = ((FileCommitLog) log).getWriter();
+                try {
+                    log.startWriting(1);
+                    fail("second startWriting must fail");
+                } catch (IllegalStateException expected) {
+                }
+                assertEquals(ledgerId, log.getCurrentLedgerId());
+                assertSame(writer, ((FileCommitLog) log).getWriter());
+                LogSequenceNumber lsn = log.log(LogEntryFactory.beginTransaction(0), true).getLogSequenceNumber();
+                assertEquals(ledgerId, lsn.ledgerId);
+            }
+        }
+    }
+
+    /**
+     * When the last log files are lost and the data checkpoint is ahead of the end of the log,
+     * both recovery passes run at boot (the second one starting from the position reached by
+     * the first) must end at the checkpoint position, never at a position mixing the ledger of
+     * the checkpoint with the offset of the last surviving file, and the next ledger must be
+     * above the ledger of the checkpoint.
+     */
+    @Test
+    public void testRecoveryTwiceWithCheckpointAheadOfTheLog() throws Exception {
+        Path baseDir = folder.newFolder().toPath();
+        try (FileCommitLogManager manager = new FileCommitLogManager(baseDir)) {
+            manager.start();
+            // ledger 1, five entries at offsets 0 to 4
+            try (CommitLog log = manager.createCommitLog("tt", "aa", "nodeid")) {
+                log.startWriting(1);
+                for (int i = 0; i < 5; i++) {
+                    log.log(LogEntryFactory.beginTransaction(0), true).getLogSequenceNumber();
+                }
+                assertEquals(new LogSequenceNumber(1, 4), log.getLastSequenceNumber());
+            }
+            // ledger 2, one entry: the data checkpoint is taken there
+            LogSequenceNumber checkpoint;
+            try (CommitLog log = manager.createCommitLog("tt", "aa", "nodeid")) {
+                log.recovery(LogSequenceNumber.START_OF_TIME, (lsn, entry) -> {
+                }, false);
+                log.startWriting(1);
+                checkpoint = log.log(LogEntryFactory.beginTransaction(0), true).getLogSequenceNumber();
+                assertEquals(new LogSequenceNumber(2, 0), checkpoint);
+            }
+            // the file of ledger 2 is lost
+            Files.delete(baseDir.resolve("tt.txlog").resolve(String.format("%016x", 2L) + FileCommitLog.LOGFILEEXTENSION));
+
+            try (CommitLog log = manager.createCommitLog("tt", "aa", "nodeid")) {
+                AtomicInteger replayed = new AtomicInteger();
+                // first pass, from the checkpoint
+                log.recovery(checkpoint, (lsn, entry) -> replayed.incrementAndGet(), false);
+                assertEquals(checkpoint, log.getLastSequenceNumber());
+                // second pass, from the end of the first one, as recoverForLeadership does
+                log.recovery(log.getLastSequenceNumber(), (lsn, entry) -> replayed.incrementAndGet(), true);
+                assertEquals(checkpoint, log.getLastSequenceNumber());
+                assertEquals(0, replayed.get());
+                log.startWriting(1);
+                assertEquals(3, log.getCurrentLedgerId());
+                assertEquals(3, log.log(LogEntryFactory.beginTransaction(0), true).getLogSequenceNumber().ledgerId);
+            }
         }
     }
 

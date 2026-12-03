@@ -169,6 +169,13 @@ public class TableSpaceManager {
     private final ConcurrentHashMap<String, AbstractIndexManager> indexes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Map<String, AbstractIndexManager>> indexesByTable = new ConcurrentHashMap<>();
     private final StampedLock generalLock = new StampedLock();
+    /**
+     * Last transaction id issued or seen by this tablespace manager. It only grows and it never
+     * wraps around: it saturates at Long.MAX_VALUE, which is never issued and means that ids are
+     * exhausted. See {@link #observeTransactionId(long)} and
+     * {@link #seedTransactionIdsForNewEpoch()} for how ids are kept unique across restarts and
+     * leader changes.
+     */
     private final AtomicLong newTransactionId = new AtomicLong();
     private final DBManager dbmanager;
     private volatile FollowerThread followerThread;
@@ -300,6 +307,7 @@ public class TableSpaceManager {
         }
         dataStorageManager.loadTransactions(logSequenceNumber, tableSpaceUUID, t -> {
             transactions.put(t.transactionId, t);
+            observeTransactionId(t.transactionId);
             LOGGER.log(Level.FINER, "{0} {1} tx {2} at boot lsn {3}", new Object[]{nodeId, tableSpaceName, t.transactionId, t.lastSequenceNumber});
             try {
                 if (t.newTables != null) {
@@ -358,6 +366,14 @@ public class TableSpaceManager {
     }
 
     void apply(CommitLogResult position, LogEntry entry, boolean recovery) throws DataStorageManagerException, DDLException {
+        apply(position, entry, recovery, true);
+    }
+
+    /**
+     * @param observeTransactionIds false only for entries restored from a dump, whose transaction
+     * ids belong to the source cluster, see {@link #restoreRawDumpedTransactions(List)}
+     */
+    private void apply(CommitLogResult position, LogEntry entry, boolean recovery, boolean observeTransactionIds) throws DataStorageManagerException, DDLException {
         if (!position.deferred || position.sync) {
             // this will wait for the write to be acknowledged by the log
             // it can throw LogNotAvailableException
@@ -370,6 +386,9 @@ public class TableSpaceManager {
                 LOGGER.log(Level.FINEST, "apply {0} {1}", new Object[]{position, entry});
             }
         }
+        if (observeTransactionIds && entry.transactionId > 0) {
+            observeTransactionId(entry.transactionId);
+        }
         switch (entry.type) {
             case LogEntryType.NOOP: {
                 // NOOP
@@ -378,7 +397,23 @@ public class TableSpaceManager {
             case LogEntryType.BEGINTRANSACTION: {
                 long id = entry.transactionId;
                 Transaction transaction = new Transaction(id, tableSpaceName, position);
-                transactions.put(id, transaction);
+                Transaction previous = transactions.putIfAbsent(id, transaction);
+                if (previous != null) {
+                    // On the leader this cannot happen for a BEGIN it issued itself: ids are
+                    // never issued twice and beginTransactionAsync rejects an id that is already
+                    // pending before writing to the log. So this is reached only while applying a
+                    // log written elsewhere (recovery, follower, restore), for instance by
+                    // versions that reused ids: a follower that lost the pending transactions of
+                    // the leader (downloadTableSpaceData does not copy them) and was then
+                    // promoted issued their ids again. The pending transaction is replaced, as
+                    // those versions did, and whatever it holds is discarded: refusing the entry
+                    // would make the tablespace impossible to boot.
+                    LOGGER.log(Level.SEVERE, "tablespace {0}: transaction {1} begun again at {2} while still pending (begun at {3}). "
+                            + "The pending transaction is replaced and the changes it holds, if any, are discarded: {4}. "
+                            + "The log was probably written by a version that reused transaction ids",
+                            new Object[]{tableSpaceName, Long.toString(id), transaction.lastSequenceNumber, previous.lastSequenceNumber, previous});
+                    transactions.put(id, transaction);
+                }
             }
             break;
             case LogEntryType.ROLLBACKTRANSACTION: {
@@ -715,7 +750,8 @@ public class TableSpaceManager {
         // ensure we do not have any data on disk and in memory
 
         actualLogSequenceNumber = LogSequenceNumber.START_OF_TIME;
-        newTransactionId.set(0);
+        // newTransactionId is deliberately not reset: a follower never issues transaction ids,
+        // and ids already seen must never be issued again by this node
         LOGGER.log(Level.INFO, "tablespace " + tableSpaceName + " at downloadTableSpaceData " + tables + ", " + indexes + ", " + transactions);
         for (AbstractTableManager manager : tables.values()) {
             // this is like a truncate table, and it releases all pages
@@ -967,7 +1003,7 @@ public class TableSpaceManager {
         try {
             for (DumpedLogEntry ld : entries) {
                 apply(new CommitLogResult(ld.logSequenceNumber, false, false),
-                        LogEntry.deserialize(ld.entryData), true);
+                        LogEntry.deserialize(ld.entryData), true, false);
             }
         } finally {
             releaseWriteLock(lockStamp, "restoreRawDumpedEntryLogs");
@@ -999,6 +1035,10 @@ public class TableSpaceManager {
     public void restoreRawDumpedTransactions(List<Transaction> entries) {
         for (Transaction ld : entries) {
             LOGGER.log(Level.INFO, "restore transaction " + ld);
+            // The id is deliberately not observed: it was issued by the source cluster, in the
+            // range of one of its epochs, and every restored transaction is discarded by
+            // restoreFinished. Observing it could move the counter of this tablespace far into
+            // a range that a later epoch of this tablespace starts below, or close to overflow.
             transactions.put(ld.transactionId, ld);
         }
     }
@@ -1250,12 +1290,82 @@ public class TableSpaceManager {
             // every pending transaction MUST be rollback back
             List<Long> pending_transactions = new ArrayList<>(this.transactions.keySet());
             log.startWriting(expectedReplicaCount);
+            seedTransactionIdsForNewEpoch();
             LOGGER.log(Level.INFO, "startAsLeader {0} tablespace {1} log, there were {2} pending transactions to be rolledback", new Object[]{nodeId, tableSpaceName, pending_transactions.size()});
             for (long tx : pending_transactions) {
                 forceTransactionRollback(tx);
             }
         }
         leader = true;
+    }
+
+    /**
+     * Largest ledger id that can be turned into a transaction id floor by shifting it left by
+     * {@link #TRANSACTION_ID_EPOCH_SHIFT} bits without overflowing into the sign bit.
+     */
+    static final long MAX_EPOCH_FOR_TRANSACTION_ID_FLOOR = Long.MAX_VALUE >>> 32;
+    static final int TRANSACTION_ID_EPOCH_SHIFT = 32;
+
+    /**
+     * Lowest transaction id that the leader of the given epoch may issue.
+     * <p>
+     * Clients keep transaction ids across a server restart or a leader change (the client
+     * reconnects, or retries on the new leader after a LeaderChangedException), and the server
+     * does not know which client owns a transaction. If a new leader issued an id that was pending
+     * on a previous leader, a client still holding it would silently write into, and commit,
+     * the transaction of another client. Ids are therefore made unique across epochs.
+     * <p>
+     * Tracking the largest id found in the checkpoint and in the replayed log is not enough on its
+     * own, because ids of transactions that ended before the last checkpoint are no longer in the
+     * log. So the epoch, which is the id of the first ledger written by the new leader, is put in
+     * the high bits: every epoch gets a range of 2^32 ids, and ids of a later epoch are greater
+     * than ids of every earlier epoch as long as an epoch does not issue more than 2^32 (about 4.3
+     * billion) transactions.
+     * <p>
+     * File ledger ids are small sequential numbers. BookKeeper ledger ids, with the
+     * hierarchical ledger manager that HerdDB configures, are 31 bit ZooKeeper sequence numbers
+     * until 2^31 ledgers have been created in the cluster; after that BookKeeper switches to 63 bit
+     * ids, and other ledger managers may hand out 63 bit ids from the start. For an epoch above
+     * {@link #MAX_EPOCH_FOR_TRANSACTION_ID_FLOOR} the shift would overflow, so no floor is
+     * applied and uniqueness relies only on the ids seen in the checkpoint and in the log.
+     *
+     * @param epoch the id of the ledger the new leader is writing to
+     * @return the lowest transaction id for this epoch, 0 if no floor can be derived
+     */
+    static long transactionIdFloorForEpoch(long epoch) {
+        if (epoch < 0 || epoch > MAX_EPOCH_FOR_TRANSACTION_ID_FLOOR) {
+            return 0;
+        }
+        return epoch << TRANSACTION_ID_EPOCH_SHIFT;
+    }
+
+    /**
+     * Records that a transaction id is in use, so that it is never issued again by this manager.
+     * The counter is only ever raised, never lowered: a counter that reached Long.MAX_VALUE stays
+     * there.
+     */
+    private void observeTransactionId(long transactionId) {
+        newTransactionId.accumulateAndGet(transactionId, Math::max);
+    }
+
+    /**
+     * Sets the next transaction id issued by this leader to
+     * max(largest id seen in the checkpoint and in the log + 1, floor of the current epoch).
+     * Must be called after {@link CommitLog#startWriting(int)} and recovery.
+     */
+    private void seedTransactionIdsForNewEpoch() {
+        long epoch = log.getCurrentLedgerId();
+        long floor = transactionIdFloorForEpoch(epoch);
+        if (floor == 0 && epoch > MAX_EPOCH_FOR_TRANSACTION_ID_FLOOR) {
+            LOGGER.log(Level.WARNING, "tablespace {0}: ledger id {1} is too large to derive a transaction id range, "
+                    + "transaction ids will only be kept greater than the ids found during recovery",
+                    new Object[]{tableSpaceName, Long.toString(epoch)});
+        }
+        if (floor > 0) {
+            observeTransactionId(floor - 1);
+        }
+        LOGGER.log(Level.INFO, "tablespace {0}: leader epoch (ledger id) {1}, next transaction id {2}",
+                new Object[]{tableSpaceName, Long.toString(epoch), Long.toString(newTransactionId.get() + 1)});
     }
 
     private void forceTransactionRollback(long tx) throws LogNotAvailableException, DataStorageManagerException, DDLException {
@@ -2119,7 +2229,16 @@ public class TableSpaceManager {
 
     private CompletableFuture<StatementExecutionResult> beginTransactionAsync(StatementEvaluationContext context, boolean releaseLock) throws StatementExecutionException {
 
-        long id = newTransactionId.incrementAndGet();
+        // saturate instead of wrapping around: from a wrapped, negative counter
+        // observeTransactionId would move back to the id of any transaction still running, and
+        // the ids issued after it would then be issued again
+        long id = newTransactionId.updateAndGet(current -> current == Long.MAX_VALUE ? current : current + 1);
+        if (id == Long.MAX_VALUE) {
+            // only reachable if a corrupt log entry or checkpoint pushed the counter close to
+            // Long.MAX_VALUE; refuse before taking any lock or writing to the log
+            throw new StatementExecutionException("cannot begin a transaction on tablespace " + tableSpaceName
+                    + ", transaction ids are exhausted (the transaction id counter reached its maximum value)");
+        }
 
         LogEntry entry = LogEntryFactory.beginTransaction(id);
         CommitLogResult pos;
@@ -2128,6 +2247,16 @@ public class TableSpaceManager {
             long lockStamp = acquireReadLock("begin transaction");
             context.setTableSpaceLock(lockStamp);
             lockAcquired = true;
+        }
+        if (transactions.containsKey(id)) {
+            // never expected, ids are not issued twice; refuse before writing to the log
+            // rather than letting apply() fail after the BEGIN has been logged
+            if (lockAcquired) {
+                releaseReadLock(context.getTableSpaceLock(), "begin transaction");
+                context.setTableSpaceLock(0);
+            }
+            throw new StatementExecutionException("cannot begin transaction " + id + " on tablespace " + tableSpaceName
+                    + ", a transaction with the same id is already pending");
         }
 
         pos = log.log(entry, false);

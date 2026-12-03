@@ -84,6 +84,21 @@ public abstract class CommitLog implements AutoCloseable {
 
     public abstract void startWriting(int expectedReplicaCount) throws LogNotAvailableException;
 
+    /**
+     * Id of the ledger this log is currently writing to. It is meaningful only after
+     * {@link #startWriting(int)} has returned, and right after that call it identifies the first
+     * ledger of the current leadership epoch of the tablespace.
+     * <p>
+     * Implementations must guarantee that the ledger opened by a {@link #startWriting(int)} has an
+     * id strictly greater than every ledger id ever written for the same tablespace before, including
+     * by previous boots of this node and by previous leaders. The ledger id is therefore a
+     * monotonic, non-negative epoch number, which is used to make transaction ids unique across
+     * epochs.
+     *
+     * @return the id of the current ledger, never negative
+     */
+    public abstract long getCurrentLedgerId();
+
     public abstract void clear() throws LogNotAvailableException;
 
     @Override
