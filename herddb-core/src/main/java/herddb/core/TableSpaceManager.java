@@ -158,6 +158,13 @@ import org.apache.bookkeeper.stats.StatsLogger;
 public class TableSpaceManager {
     private static final boolean ENABLE_PENDING_TRANSACTION_CHECK = SystemProperties.getBooleanSystemProperty("herddb.tablespace.checkpendingtransactions", true);
 
+    /**
+     * The position given to the apply of a ROLLBACK that was never written to the log, see
+     * {@link #applyRollbackAfterLogFailure}: a deferred position, with no position in the log to wait
+     * for or to record. Compared by identity.
+     */
+    private static final CommitLogResult NOT_IN_THE_LOG = new CommitLogResult(LogSequenceNumber.START_OF_TIME, true, false);
+
     private static final Logger LOGGER = Logger.getLogger(TableSpaceManager.class.getName());
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -404,7 +411,7 @@ public class TableSpaceManager {
                     throw new DataStorageManagerException("invalid transaction id " + id + ", only " + transactions.keySet());
                 }
                 List<AbstractIndexManager> indexManagers = new ArrayList<>(indexes.values());
-                boolean indexesDisposed = false;
+                boolean disposed = false;
                 for (AbstractIndexManager indexManager : indexManagers) {
                     if (indexManager.getCreatedInTransaction() == 0 || indexManager.getCreatedInTransaction() == id) {
                         indexManager.onTransactionRollback(transaction);
@@ -418,11 +425,8 @@ public class TableSpaceManager {
                     if (indexManager.getCreatedInTransaction() == id || transaction.isNewIndex(indexManager.getIndex())) {
                         LOGGER.log(Level.INFO, "rollback CREATE INDEX " + tableSpaceName + "." + indexManager.getIndexName());
                         disposeIndexManager(indexManager);
-                        indexesDisposed = true;
+                        disposed = true;
                     }
-                }
-                if (indexesDisposed) {
-                    dbmanager.getPlanner().clearCache();
                 }
                 List<AbstractTableManager> managers = new ArrayList<>(tables.values());
                 for (AbstractTableManager manager : managers) {
@@ -438,10 +442,20 @@ public class TableSpaceManager {
                                     disposeIndexManager(indexManager);
                                 }
                             }
+                            disposed = true;
                         } else {
                             manager.onTransactionRollback(transaction);
                         }
                     }
+                }
+                if (disposed) {
+                    // as the COMMIT does for the objects it disposes of; a ROLLBACK that is not in the
+                    // log has no position to write the metadata at, and the tablespace is going to be
+                    // restarted from the log anyway, see applyRollbackAfterLogFailure
+                    if (position != NOT_IN_THE_LOG) {
+                        writeTablesOnDataStorageManager(position, false);
+                    }
+                    dbmanager.getPlanner().clearCache();
                 }
                 // locks granted by the lock managers of tables and indexes disposed in the meantime
                 transaction.releaseRemainingLocks();
@@ -1549,8 +1563,7 @@ public class TableSpaceManager {
      */
     private void applyRollbackAfterLogFailure(long txId) {
         LogEntry rollback = LogEntryFactory.rollbackTransaction(txId);
-        // a deferred position: there is no position in the log to wait for or to record
-        apply(new CommitLogResult(LogSequenceNumber.START_OF_TIME, true, false), rollback, false);
+        apply(NOT_IN_THE_LOG, rollback, false);
         failIfLogStillWritable(txId);
     }
 
