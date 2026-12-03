@@ -20,6 +20,7 @@
 package herddb.utils;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -58,18 +59,47 @@ public abstract class SystemInstrumentation {
 
         void accept(String id, Object... args) throws Exception;
     }
-    private static List<InstrumentationPointListener> listeners = null;
 
-    public static void addListener(InstrumentationPointListener l) {
-        if (listeners == null) {
-            listeners = new ArrayList<>();
-        }
-        listeners.add(l);
+    /**
+     * Registered listeners, in registration order, or null when there is none,
+     * which is the production case: an instrumentation point then costs a
+     * single volatile read. The list is never modified once published: it is
+     * replaced as a whole, so a thread reaching an instrumentation point always
+     * iterates a consistent snapshot while another thread adds listeners or
+     * clears them.
+     */
+    private static volatile List<InstrumentationPointListener> listeners = null;
+
+    public static synchronized void addListener(InstrumentationPointListener l) {
+        List<InstrumentationPointListener> current = listeners;
+        List<InstrumentationPointListener> copy = current == null ? new ArrayList<>(1) : new ArrayList<>(current);
+        copy.add(l);
+        listeners = Collections.unmodifiableList(copy);
+    }
+
+    /**
+     * Shared arguments of the no-argument instrumentation point. Being empty it
+     * cannot carry any state between calls, so it is safe to share.
+     */
+    private static final Object[] NO_ARGS = new Object[0];
+
+    /**
+     * Reaches an instrumentation point with no arguments. Unlike the varargs
+     * overload it does not allocate an empty array on every call, so it can
+     * stay on hot paths.
+     */
+    public static void instrumentationPoint(String crashpointid) {
+        notifyListeners(crashpointid, NO_ARGS);
     }
 
     public static void instrumentationPoint(String crashpointid, Object... args) {
-        if (listeners != null) {
-            for (InstrumentationPointListener listener : listeners) {
+        notifyListeners(crashpointid, args);
+    }
+
+    private static void notifyListeners(String crashpointid, Object[] args) {
+        List<InstrumentationPointListener> current = listeners;
+        if (current != null) {
+            for (InstrumentationPointListener listener : current) {
                 try {
                     listener.accept(crashpointid, args);
                 } catch (Throwable t) {
@@ -82,7 +112,7 @@ public abstract class SystemInstrumentation {
         }
     }
 
-    public static void clear() {
+    public static synchronized void clear() {
         // lose all hard references to local variables captured by
         // listeners declared inside methods
         listeners = null;

@@ -78,6 +78,14 @@ public class LogEntryFactory {
         return new LogEntry(System.currentTimeMillis(), LogEntryType.DELETE, transaction != null ? transaction.transactionId : 0, table.name, key, null);
     }
 
+    public static LogEntry update(Table table, Bytes key, Bytes value, long transactionId) {
+        return new LogEntry(System.currentTimeMillis(), LogEntryType.UPDATE, transactionId, table.name, key, value);
+    }
+
+    public static LogEntry delete(Table table, Bytes key, long transactionId) {
+        return new LogEntry(System.currentTimeMillis(), LogEntryType.DELETE, transactionId, table.name, key, null);
+    }
+
     public static LogEntry createIndex(Index index, Transaction transaction) {
         byte[] payload = index.serialize();
         return new LogEntry(System.currentTimeMillis(), LogEntryType.CREATE_INDEX, transaction != null ? transaction.transactionId : 0, index.table, null, Bytes.from_array(payload))

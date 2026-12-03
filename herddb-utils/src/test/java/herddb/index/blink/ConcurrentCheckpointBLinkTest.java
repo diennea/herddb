@@ -21,9 +21,15 @@
 package herddb.index.blink;
 
 import herddb.core.ClockProPolicy;
+import herddb.core.Page;
+import herddb.core.PageReplacementPolicy;
 import herddb.index.blink.BLink.SizeEvaluator;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
@@ -533,6 +539,222 @@ public class ConcurrentCheckpointBLinkTest {
             return checkpoints;
         }
 
+    }
+
+    /**
+     * A page replacement policy that lets a test simulate evictions whose unload has been decided but not yet
+     * performed: {@link #evictAll()} removes every known page from the policy, exactly as the policy does when it
+     * picks a victim, and keeps the victims' metadata instead of unloading them. The test then performs those
+     * unloads later, the same way a thread that received the victims would.
+     */
+    private static final class DeferredEvictionPolicy implements PageReplacementPolicy {
+
+        private final PageReplacementPolicy delegate;
+        private final Map<Long, Page<?>> pages = new LinkedHashMap<>();
+
+        DeferredEvictionPolicy(PageReplacementPolicy delegate) {
+            this.delegate = delegate;
+        }
+
+        /**
+         * Removes the given page from the policy, as when the policy picks it as a victim, without unloading it.
+         *
+         * @return the victim metadata, to unload it later
+         */
+        Page.Metadata evict(long pageId) {
+            Page<?> page = pages.get(pageId);
+            Assert.assertTrue("page " + pageId + " not known to the policy", delegate.remove(page));
+            return new Page.Metadata(page.owner, page.pageId);
+        }
+
+        List<Page.Metadata> evictAll() {
+            List<Page.Metadata> victims = new ArrayList<>();
+            for (Page<?> page : pages.values()) {
+                if (delegate.remove(page)) {
+                    victims.add(new Page.Metadata(page.owner, page.pageId));
+                }
+            }
+            return victims;
+        }
+
+        @Override
+        public void pageHit(Page<?> page) {
+            delegate.pageHit(page);
+        }
+
+        @Override
+        public Page.Metadata add(Page<?> page) {
+            pages.put(page.pageId, page);
+            return delegate.add(page);
+        }
+
+        @Override
+        public boolean remove(Page<?> page) {
+            return delegate.remove(page);
+        }
+
+        @Override
+        public <P extends Page<?>> void remove(Collection<P> toRemove) {
+            delegate.remove(toRemove);
+        }
+
+        @Override
+        public int size() {
+            return delegate.size();
+        }
+
+        @Override
+        public int capacity() {
+            return delegate.capacity();
+        }
+
+        @Override
+        public void clear() {
+            delegate.clear();
+        }
+    }
+
+    /**
+     * A node chosen as eviction victim can become empty, and then be dropped by a checkpoint, before the thread
+     * that received it as a victim gets to unload it: that late unload must not fail and the node memory must
+     * still be released.
+     */
+    @Test
+    public void unloadOfEvictedNodeDroppedByCheckpoint() throws Exception {
+
+        /* Once the tree is closed no memory must remain accounted, with or without the late unloads */
+        Assert.assertEquals(0, runDeleteAndCheckpoint(false));
+        Assert.assertEquals(0, runDeleteAndCheckpoint(true));
+    }
+
+    /**
+     * Fills a tree, deletes most of its keys so that leaves merge leaving empty nodes behind, checkpoints and
+     * closes it.
+     *
+     * @param pendingUnloads if {@code true} every node is turned into an eviction victim right after the
+     *                       inserts, and the victims are unloaded only after the checkpoint
+     * @return the memory still accounted as used once the tree is closed
+     */
+    private static long runDeleteAndCheckpoint(boolean pendingUnloads) throws Exception {
+
+        BLinkTest.DummyBLinkIndexDataStorage<Long, Long> storage = new BLinkTest.DummyBLinkIndexDataStorage<>();
+        DeferredEvictionPolicy policy = new DeferredEvictionPolicy(new ClockProPolicy(10_000));
+
+        BLink<Long, Long> blink = new BLink<>(2048L, LongSizeEvaluator.INSTANCE, policy, storage);
+        try {
+
+            long keys = 2000;
+            long kept = 100;
+            for (long key = 0; key < keys; ++key) {
+                blink.insert(key, key);
+            }
+
+            /* Every node becomes an eviction victim whose unload has not been performed yet */
+            List<Page.Metadata> victims = pendingUnloads ? policy.evictAll() : Collections.emptyList();
+            Assert.assertEquals(pendingUnloads, !victims.isEmpty());
+
+            for (long key = 0; key < keys - kept; ++key) {
+                Assert.assertEquals(Long.valueOf(key), blink.delete(key));
+            }
+
+            /* The checkpoint drops the empty nodes */
+            int nodesBeforeCheckpoint = blink.nodes();
+            blink.checkpoint();
+            Assert.assertTrue(blink.nodes() < nodesBeforeCheckpoint);
+
+            /* The threads that received the victims finally unload them */
+            for (Page.Metadata victim : victims) {
+                victim.owner.unload(victim.pageId);
+            }
+
+            for (long key = 0; key < keys; ++key) {
+                Long expected = key < keys - kept ? null : key;
+                Assert.assertEquals(expected, blink.search(key));
+            }
+
+        } finally {
+            blink.close();
+        }
+
+        return blink.getUsedMemory();
+    }
+
+    /**
+     * A node emptied by a merge must be unloaded by the merge itself, even if the policy has already chosen it as an
+     * eviction victim and the thread that received it has not unloaded it yet: otherwise it stays loaded and
+     * accounted as used memory until that late unload, which then flushes the empty node to a new page for nothing.
+     * <p>
+     * Every entry takes 58 bytes and a node 408 bytes more: with 1024 bytes pages the root leaf splits when it gets
+     * its eleventh entry, keeping six of them, and merges with its right sibling when it is left with just one.
+     * </p>
+     */
+    @Test
+    public void unloadOfEvictedNodeEmptiedByMerge() throws Exception {
+
+        /* Same run without any pending eviction, as a reference */
+        long[] reference = runMergeOfEvictedNode(false);
+        long[] pending = runMergeOfEvictedNode(true);
+
+        Assert.assertEquals("memory accounted after the merge", reference[0], pending[0]);
+        Assert.assertEquals("memory released by the late unload of the emptied node", 0, pending[1]);
+        Assert.assertEquals("pages written by the late unload of the emptied node", 0, pending[2]);
+        Assert.assertEquals("memory accounted once the tree is closed", 0, pending[3]);
+    }
+
+    /**
+     * Splits the root leaf, then deletes keys from the left leaf until it merges with its right sibling.
+     *
+     * @param pendingUnload if {@code true} the right sibling is turned into an eviction victim before the merge, and
+     *                      unloaded only after it
+     * @return the memory accounted after the merge, the memory released and the pages written by the late unload,
+     * and the memory still accounted once the tree is closed
+     */
+    private static long[] runMergeOfEvictedNode(boolean pendingUnload) throws Exception {
+
+        BLinkTest.DummyBLinkIndexDataStorage<Long, Long> storage = new BLinkTest.DummyBLinkIndexDataStorage<>();
+        DeferredEvictionPolicy policy = new DeferredEvictionPolicy(new ClockProPolicy(10_000));
+
+        long[] result = new long[4];
+        BLink<Long, Long> blink = new BLink<>(1024L, LongSizeEvaluator.INSTANCE, policy, storage);
+        try {
+
+            /* The root leaf is node 1, its split allocates node 2 as its right sibling: 1..6 and 7..11 */
+            for (long key = 1; key <= 11; ++key) {
+                blink.insert(key, key);
+            }
+            final long rightNodeId = 2L;
+
+            Page.Metadata victim = pendingUnload ? policy.evict(rightNodeId) : null;
+
+            /* The left leaf, left with 6 only, absorbs its right sibling */
+            for (long key = 1; key <= 5; ++key) {
+                Assert.assertEquals(Long.valueOf(key), blink.delete(key));
+            }
+
+            /* Measured before any checkpoint, which would unload the emptied node anyway while dropping it */
+            result[0] = blink.getUsedMemory();
+
+            /* The thread that received the victim finally unloads it */
+            if (victim != null) {
+                long pages = storage.newPageId.get();
+                victim.owner.unload(victim.pageId);
+                result[1] = result[0] - blink.getUsedMemory();
+                result[2] = storage.newPageId.get() - pages;
+            }
+
+            /* The merge did happen: a single leaf is left */
+            Assert.assertEquals(1, blink.checkpoint().nodes.stream().filter(n -> n.leaf).count());
+
+            for (long key = 1; key <= 11; ++key) {
+                Assert.assertEquals(key <= 5 ? null : Long.valueOf(key), blink.search(key));
+            }
+
+        } finally {
+            blink.close();
+        }
+
+        result[3] = blink.getUsedMemory();
+        return result;
     }
 
     /**
