@@ -410,10 +410,11 @@ public class TableSpaceManager {
                         indexManager.onTransactionRollback(transaction);
                     }
                     // An index created by the transaction disappears with it, also when its table
-                    // existed before. The check on the new indexes of the transaction covers an index
-                    // booted as committed from a checkpoint taken while the transaction was pending,
-                    // or received with the snapshot of a follower. It compares the uuid: another index
-                    // with the same name may have replaced the one created by the transaction.
+                    // existed before, and also when the transaction dropped it afterwards. The check
+                    // on the new indexes of the transaction covers an index booted as committed from
+                    // a checkpoint taken while the transaction was pending, or received with the
+                    // snapshot of a follower. It compares the uuid: another index with the same name
+                    // may have replaced the one created by the transaction.
                     if (indexManager.getCreatedInTransaction() == id || transaction.isNewIndex(indexManager.getIndex())) {
                         LOGGER.log(Level.INFO, "rollback CREATE INDEX " + tableSpaceName + "." + indexManager.getIndexName());
                         disposeIndexManager(indexManager);
@@ -427,7 +428,8 @@ public class TableSpaceManager {
                 for (AbstractTableManager manager : managers) {
                     if (manager.getCreatedInTransaction() == 0 || manager.getCreatedInTransaction() == id) {
                         Table table = manager.getTable();
-                        if (transaction.isNewTable(table)) {
+                        // as for the indexes above, including a table the transaction dropped
+                        if (manager.getCreatedInTransaction() == id || transaction.isNewTable(table)) {
                             LOGGER.log(Level.INFO, "rollback CREATE TABLE " + table.tablespace + "." + table.name);
                             disposeTable(manager);
                             Map<String, AbstractIndexManager> indexes = indexesByTable.remove(manager.getTable().name);
@@ -471,7 +473,7 @@ public class TableSpaceManager {
                 if ((transaction.droppedTables != null && !transaction.droppedTables.isEmpty()) || (transaction.droppedIndexes != null && !transaction.droppedIndexes.isEmpty())) {
 
                     // copies: disposing of a table or an index removes its name from the drops of
-                    // every pending transaction, see forgetDroppedTable and forgetDroppedIndex
+                    // every pending transaction, see forgetDisposedTable and forgetDisposedIndex
                     if (transaction.droppedTables != null) {
                         for (String dropped : new ArrayList<>(transaction.droppedTables)) {
                             for (AbstractTableManager manager : managers) {
@@ -661,7 +663,7 @@ public class TableSpaceManager {
         // created later with the same name. The statements of this release refuse such sequences
         // before logging them, but a log written by an older release may hold them.
         for (Transaction transaction : transactions.values()) {
-            transaction.forgetDroppedTable(manager.getTable().name);
+            transaction.forgetDisposedTable(manager.getTable());
         }
     }
 
@@ -676,7 +678,7 @@ public class TableSpaceManager {
         }
         // see disposeTable
         for (Transaction transaction : transactions.values()) {
-            transaction.forgetDroppedIndex(indexManager.getIndex().name);
+            transaction.forgetDisposedIndex(indexManager.getIndex());
         }
     }
 
@@ -2929,12 +2931,12 @@ public class TableSpaceManager {
      * Tells whether the COMMIT or ROLLBACK of a transaction must run under the tablespace write lock:
      * when the transaction has created or dropped tables or indexes. The apply of its ROLLBACK then
      * disposes of the tables and indexes it created (also those it created and then dropped, which
-     * only their createdInTransaction identifies), the apply of its COMMIT disposes of those it
-     * dropped, and both write the tablespace metadata. Every statement working on a table runs under
-     * the read lock and updates every index registered on it, without looking at who created the
-     * index, so a disposal under the read lock could close an index or a table under a running
-     * statement, after that statement had written its entry to the log; and every other writer of the
-     * tablespace metadata (DDL statements, checkpoints) holds the write lock.
+     * stay among its new ones), the apply of its COMMIT disposes of those it dropped, and both write
+     * the tablespace metadata. Every statement working on a table runs under the read lock and
+     * updates every index registered on it, without looking at who created the index, so a disposal
+     * under the read lock could close an index or a table under a running statement, after that
+     * statement had written its entry to the log; and every other writer of the tablespace metadata
+     * (DDL statements, checkpoints) holds the write lock.
      * <p>
      * The answer is stable once the caller owns the completion: no statement of the transaction can
      * start after the claim, and none is still running once the claim is granted.

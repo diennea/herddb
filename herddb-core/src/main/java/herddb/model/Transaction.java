@@ -67,6 +67,14 @@ public class Transaction {
     public final Map<String, Map<Bytes, Record>> changedRecords;
     public final Map<String, Map<Bytes, Record>> newRecords;
     public final Map<String, Set<Bytes>> deletedRecords;
+    /**
+     * The tables created by this transaction, with their full definition (uuid included), and the
+     * names of the tables it dropped. A table created and then dropped by the transaction stays among
+     * the new tables and is also among the dropped ones: its ROLLBACK must still find it, by uuid,
+     * to dispose of it, and its COMMIT disposes of it as a dropped table. The same holds for the
+     * indexes. The statements refuse to create an object whose name is still registered, so a name
+     * can be both new and dropped only in this way.
+     */
     public Map<String, Table> newTables;
     public Map<String, Index> newIndexes;
     public Set<String> droppedTables;
@@ -462,10 +470,7 @@ public class Transaction {
         if (updateLastSequenceNumber(writeResult)) {
             return;
         }
-        if (newTables == null) {
-            newTables = new HashMap<>();
-        }
-        newTables.remove(tableName);
+        // a table created by this transaction stays among the new tables, see newTables
         if (droppedTables == null) {
             droppedTables = new HashSet<>();
         }
@@ -476,10 +481,7 @@ public class Transaction {
         if (updateLastSequenceNumber(writeResult)) {
             return;
         }
-        if (newIndexes == null) {
-            newIndexes = new HashMap<>();
-        }
-        newIndexes.remove(indexName);
+        // an index created by this transaction stays among the new indexes, see newTables
         if (droppedIndexes == null) {
             droppedIndexes = new HashSet<>();
         }
@@ -490,8 +492,12 @@ public class Transaction {
     // transactions call them, sometimes without the tablespace lock (scans), while this transaction
     // registers its changes.
 
+    /**
+     * Tells whether this transaction has dropped the table with the given name, including a table it
+     * had created.
+     */
     public synchronized boolean isTableDropped(String tableName) {
-        return droppedTables != null && droppedTables.contains(tableName) && (newTables == null || !newTables.containsKey(tableName));
+        return droppedTables != null && droppedTables.contains(tableName);
     }
 
     /**
@@ -502,8 +508,12 @@ public class Transaction {
         return droppedIndexes != null && !droppedIndexes.isEmpty();
     }
 
+    /**
+     * Tells whether this transaction has dropped the index with the given name, including an index
+     * it had created.
+     */
     public synchronized boolean isIndexDropped(String indexName) {
-        return droppedIndexes != null && droppedIndexes.contains(indexName) && (newIndexes == null || !newIndexes.containsKey(indexName));
+        return droppedIndexes != null && droppedIndexes.contains(indexName);
     }
 
     public byte[] serialize() {
@@ -696,10 +706,10 @@ public class Transaction {
     }
 
     /**
-     * Tells whether this transaction has created the given table (and not dropped it afterwards). The
-     * table is compared by uuid, not only by name: a log written by an older release may hold, while
-     * the transaction is pending, a DROP TABLE of the table it created followed by another CREATE
-     * TABLE with the same name, which is a different table.
+     * Tells whether this transaction has created the given table, whether or not it dropped it
+     * afterwards. The table is compared by uuid, not only by name: a log written by an older release
+     * may hold, while the transaction is pending, a non-transactional DROP TABLE of the table it
+     * created followed by another CREATE TABLE with the same name, which is a different table.
      */
     public synchronized boolean isNewTable(Table table) {
         Table created = newTables != null ? newTables.get(table.name) : null;
@@ -707,10 +717,10 @@ public class Transaction {
     }
 
     /**
-     * Tells whether this transaction has created the given index (and not dropped it afterwards). The
-     * index is compared by uuid, not only by name: a log written by an older release may hold, while
-     * the transaction is pending, a DROP INDEX of the index it created followed by another CREATE
-     * INDEX with the same name, which is a different index.
+     * Tells whether this transaction has created the given index, whether or not it dropped it
+     * afterwards. The index is compared by uuid, not only by name: a log written by an older release
+     * may hold, while the transaction is pending, a non-transactional DROP INDEX of the index it
+     * created followed by another CREATE INDEX with the same name, which is a different index.
      */
     public synchronized boolean isNewIndex(Index index) {
         Index created = newIndexes != null ? newIndexes.get(index.name) : null;
@@ -729,23 +739,30 @@ public class Transaction {
     }
 
     /**
-     * Forgets the drop of a table by this transaction, because the table with that name has been
-     * disposed of by someone else. The drop names the table only, so once the table is gone a COMMIT
-     * would otherwise dispose of whatever table is later created with the same name.
+     * Forgets a table that has been disposed of. The drop of a table by this transaction names the
+     * table only, so once the table is gone a COMMIT would otherwise dispose of whatever table is
+     * later created with the same name. If this transaction created the table (same uuid) it forgets
+     * that too: a checkpoint would otherwise store the table among the new ones of this transaction,
+     * and the transaction restored from it would boot again a table that no longer exists.
      */
-    public synchronized void forgetDroppedTable(String tableName) {
+    public synchronized void forgetDisposedTable(Table table) {
         if (droppedTables != null) {
-            droppedTables.remove(tableName);
+            droppedTables.remove(table.name);
+        }
+        if (isNewTable(table)) {
+            newTables.remove(table.name);
         }
     }
 
     /**
-     * Forgets the drop of an index by this transaction, because the index with that name has been
-     * disposed of by someone else, see {@link #forgetDroppedTable(String)}.
+     * Forgets an index that has been disposed of, see {@link #forgetDisposedTable(Table)}.
      */
-    public synchronized void forgetDroppedIndex(String indexName) {
+    public synchronized void forgetDisposedIndex(Index index) {
         if (droppedIndexes != null) {
-            droppedIndexes.remove(indexName);
+            droppedIndexes.remove(index.name);
+        }
+        if (isNewIndex(index)) {
+            newIndexes.remove(index.name);
         }
     }
 

@@ -226,6 +226,31 @@ public class ReplacedSchemaObjectCompletionTest {
     }
 
     /**
+     * The same, with a checkpoint taken after the non-transactional DROP TABLE and before the CREATE
+     * TABLE. The transaction written by the checkpoint must not list the table it created, which no
+     * longer exists: restored from the checkpoint, it would boot that table again, and the replay of
+     * the CREATE TABLE would then find its name already taken.
+     */
+    @Test
+    public void tableCreatedByTheTransactionAndDisposedOfIsNotRestoredFromACheckpoint() throws Exception {
+        String uuid;
+        try (DBManager manager = startNewTableSpace()) {
+            long tx = beginTransaction(manager, "tblspace1");
+            execute(manager, "CREATE TABLE tblspace1.x (k int primary key, v int)", Collections.emptyList(), new TransactionContext(tx));
+            logAndApply(manager, LogEntryFactory.dropTable("x", null));
+            manager.checkpoint();
+            logAndApply(manager, LogEntryFactory.createTable(newTableX(), null));
+            uuid = tableUuid(manager, "x");
+            executeUpdate(manager, "INSERT INTO tblspace1.x (k,v) values(1,1)", Collections.emptyList());
+        }
+        try (DBManager manager = restart()) {
+            assertTrue(manager.getTableSpaceManager("tblspace1").getTransactions().isEmpty());
+            assertEquals(uuid, tableUuid(manager, "x"));
+            assertEquals(1, countRows(manager, "x"));
+        }
+    }
+
+    /**
      * COMMIT of a transaction that dropped an index, after a non-transactional DROP INDEX of that index
      * and a committed CREATE INDEX with the same name. The transaction lists the dropped index by name
      * only, so the drop is forgotten when the index it named is disposed of.
