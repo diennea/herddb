@@ -29,13 +29,16 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import herddb.file.FileCommitLogManager;
 import herddb.file.FileDataStorageManager;
 import herddb.file.FileMetadataStorageManager;
 import herddb.log.LogSequenceNumber;
 import herddb.model.DataScanner;
 import herddb.model.StatementEvaluationContext;
+import herddb.model.StatementExecutionException;
 import herddb.model.Transaction;
 import herddb.model.TransactionContext;
 import herddb.model.commands.CreateTableSpaceStatement;
@@ -46,7 +49,6 @@ import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -64,15 +66,12 @@ import org.junit.rules.TemporaryFolder;
  * <p>
  * The rollback of a transaction that created tables or indexes disposes of them, under the
  * tablespace write lock. A statement of another transaction waiting for a row lock of the abandoned
- * transaction holds the read lock until that row lock is released, which only the rollback does: the
- * activator used to wait behind it until the row-lock wait timed out. Now it gives up after a short
- * wait, gives the completion claim back without writing anything, and retries on its next pass.
- * <p>
- * The statement waiting for the row lock is still not released in that case, and fails when its
- * row-lock wait times out (server.tablemanager.writelocktimeout): it waits for a row lock while
- * holding the tablespace read lock, so the write lock cannot be granted until it gives up. A rollback
- * that disposes of nothing (the transaction created nothing) runs under the read lock and releases
- * it at once.
+ * transaction holds the read lock until that row lock is released: the activator used to wait behind
+ * it until the row-lock wait timed out. Now it gives up after a short wait, and decides the rollback
+ * all the same, releasing the locks of the abandoned transaction without writing anything: the
+ * waiting statement goes on, and the next pass rolls the transaction back. Meanwhile the transaction
+ * accepts only a ROLLBACK. A rollback that disposes of nothing (the transaction created nothing) runs
+ * under the read lock and releases the waiting statement at once.
  */
 public class AbandonedTransactionRollbackLockTest {
 
@@ -133,7 +132,7 @@ public class AbandonedTransactionRollbackLockTest {
      * Pauses the activator thread of the node and waits until it is paused, so that the test is the
      * only caller of processAbandonedTransactions.
      */
-    private static void pauseActivator(DBManager manager) throws Exception {
+    static void pauseActivator(DBManager manager) throws Exception {
         manager.setActivatorPauseStatus(true);
         manager.triggerActivator(ActivatorRunRequest.FULL);
         Thread activator = null;
@@ -208,6 +207,12 @@ public class AbandonedTransactionRollbackLockTest {
         return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
     }
 
+    /**
+     * T updates k=1 and creates a table, T2 waits for the row k=1 while holding the tablespace read
+     * lock: the activator cannot get the write lock, so it decides the rollback of T, releasing its
+     * row locks, and T2 goes on. T then refuses its statements and a COMMIT, without writing anything,
+     * and the next pass of the activator rolls it back, whether or not it still looks abandoned.
+     */
     @Test
     public void rollbackOfAnAbandonedTransactionThatCreatedATableDoesNotBlockTheActivator() throws Exception {
         try (DBManager manager = startNewTableSpace()) {
@@ -221,35 +226,100 @@ public class AbandonedTransactionRollbackLockTest {
 
             long elapsed = processAbandonedTransactions(manager, tx);
             assertTrue("the activator waited " + elapsed + " ms", elapsed < ROW_LOCK_TIMEOUT_SECONDS * 1000 / 2);
-            // given up cleanly: nothing written, nothing changed, the claim given back
+            // the rollback is decided, nothing written for T, the claim given back
             Transaction transaction = tableSpaceManager.getTransaction(tx);
             assertNotNull(transaction);
+            assertTrue(transaction.isRollbackDecided());
             assertFalse(transaction.isCompletionClaimed());
-            assertEquals(logPosition, tableSpaceManager.getLog().getLastSequenceNumber());
+            assertTrue(transaction.getLocksOnTable("t").isEmpty());
             assertNotNull(tableSpaceManager.getTableManager("x"));
 
-            // the UPDATE gives up when its row-lock wait times out, see the class comment
-            try {
-                update.get(ROW_LOCK_TIMEOUT_SECONDS * 3, TimeUnit.SECONDS);
-            } catch (ExecutionException failed) {
-                // expected, the row-lock wait timed out
-            }
+            // T2 got the row lock of T, it did not have to wait for its row-lock wait to time out
+            update.get(ROW_LOCK_TIMEOUT_SECONDS / 2, TimeUnit.SECONDS);
+            LogSequenceNumber afterUpdate = tableSpaceManager.getLog().getLastSequenceNumber();
+            assertTrue(afterUpdate.after(logPosition));
 
-            // a later pass rolls the transaction back
-            processAbandonedTransactions(manager, tx);
+            // T accepts neither statements nor a COMMIT, and nothing is written to the log
+            assertRefused(() -> executeUpdate(manager, "UPDATE tblspace1.t SET v=4 WHERE k=1", Collections.emptyList(),
+                    new TransactionContext(tx)));
+            assertRefused(() -> scan(manager, "SELECT * FROM tblspace1.t", Collections.emptyList(), new TransactionContext(tx)).close());
+            assertRefused(() -> TestUtils.commitTransaction(manager, "tblspace1", tx));
+            assertEquals(afterUpdate, tableSpaceManager.getLog().getLastSequenceNumber());
+            assertSame(transaction, tableSpaceManager.getTransaction(tx));
+            assertFalse(transaction.isCompletionClaimed());
+
+            // the next pass rolls T back, although the refused statements made it look active again
+            assertFalse(transaction.isAbandoned(System.currentTimeMillis() - TimeUnit.HOURS.toMillis(1)));
+            tableSpaceManager.processAbandonedTransactions();
             assertNull(tableSpaceManager.getTransaction(tx));
             assertNull(tableSpaceManager.getTableManager("x"));
-            assertEquals(1, valueOfK1(manager));
+            TestUtils.commitTransaction(manager, "tblspace1", tx2);
+            assertEquals(3, valueOfK1(manager));
         }
         try (DBManager manager = restart()) {
             assertNull(manager.getTableSpaceManager("tblspace1").getTableManager("x"));
+            assertTrue(manager.getTableSpaceManager("tblspace1").getTransactions().isEmpty());
+            assertEquals(3, valueOfK1(manager));
+        }
+    }
+
+    private interface Action {
+
+        void run() throws Exception;
+    }
+
+    private static void assertRefused(Action action) throws Exception {
+        try {
+            action.run();
+            fail("accepted by a transaction being rolled back");
+        } catch (StatementExecutionException expected) {
+            assertTrue(expected.getMessage(), expected.getMessage().contains("only a ROLLBACK is accepted"));
+        }
+    }
+
+    /**
+     * An interrupt while the activator waits for the tablespace lock ends the pass, with the
+     * interrupt status set again: nothing has been claimed nor written, and the transaction is left
+     * as it was, for the next pass.
+     */
+    @Test
+    public void interruptWhileWaitingForTheLockLeavesTheTransactionUntouched() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
+            long tx = beginTransaction(manager, "tblspace1");
+            executeUpdate(manager, "UPDATE tblspace1.t SET v=2 WHERE k=1", Collections.emptyList(), new TransactionContext(tx));
+            LogSequenceNumber logPosition = tableSpaceManager.getLog().getLastSequenceNumber();
+            // interrupted right before it tries the lock: a timed StampedLock acquisition then throws
+            // InterruptedException at once
+            AtomicReference<Thread> passThread = new AtomicReference<>();
+            SystemInstrumentation.addListener((id, args) -> {
+                if ("abandonedTransactionRollbackLockChosen".equals(id) && Thread.currentThread() == passThread.get()) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            Future<Boolean> pass = activatorExecutor.submit(() -> {
+                passThread.set(Thread.currentThread());
+                processAbandonedTransactions(manager, tx);
+                return Thread.interrupted();
+            });
+            assertTrue("the interrupt status was not set again", pass.get(10, TimeUnit.SECONDS));
+            Transaction transaction = tableSpaceManager.getTransaction(tx);
+            assertNotNull(transaction);
+            assertFalse(transaction.isCompletionClaimed());
+            assertFalse(transaction.isRollbackDecided());
+            assertEquals(1, transaction.getLocksOnTable("t").size());
+            assertEquals(logPosition, tableSpaceManager.getLog().getLastSequenceNumber());
+
+            SystemInstrumentation.clear();
+            processAbandonedTransactions(manager, tx);
+            assertNull(tableSpaceManager.getTransaction(tx));
             assertEquals(1, valueOfK1(manager));
         }
     }
 
     /**
-     * The activator gives the claim back when it cannot get the lock: a ROLLBACK of the client can
-     * then complete the transaction.
+     * The activator gives the claim back when it cannot get the lock, having decided the rollback: a
+     * ROLLBACK of the client can then complete the transaction.
      */
     @Test
     public void claimGivenBackByTheActivatorLetsTheClientRollBack() throws Exception {
@@ -281,6 +351,7 @@ public class AbandonedTransactionRollbackLockTest {
                 assertTrue("the activator waited " + elapsed + " ms", elapsed < 5000);
                 assertNotNull(tableSpaceManager.getTransaction(tx));
                 assertFalse(tableSpaceManager.getTransaction(tx).isCompletionClaimed());
+                assertTrue(tableSpaceManager.getTransaction(tx).isRollbackDecided());
                 assertEquals(logPosition, tableSpaceManager.getLog().getLastSequenceNumber());
                 assertNotNull(tableSpaceManager.getIndexesOnTable("t").get("iv"));
             } finally {

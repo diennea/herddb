@@ -466,7 +466,7 @@ public class TableSpaceManager {
                     dbmanager.getPlanner().clearCache();
                 }
                 // locks granted by the lock managers of tables and indexes disposed in the meantime
-                transaction.releaseRemainingLocks();
+                transaction.releaseAllLocks();
                 transactions.remove(transaction.transactionId);
             }
             break;
@@ -521,7 +521,7 @@ public class TableSpaceManager {
                     dbmanager.getPlanner().clearCache();
                 }
                 // locks granted by the lock managers of tables and indexes disposed in the meantime
-                transaction.releaseRemainingLocks();
+                transaction.releaseAllLocks();
                 transactions.remove(transaction.transactionId);
             }
             break;
@@ -753,10 +753,10 @@ public class TableSpaceManager {
             // takes locks while it is consumed holds its own refcount until it is closed.
             transaction.increaseRefcount();
             // checked after increasing the refcount, see Transaction.claimCompletion
-            if (transaction.isCompletionClaimed()) {
+            String refusal = refusalOfNewActivity(transaction);
+            if (refusal != null) {
                 transaction.decreaseRefCount();
-                throw new StatementExecutionException("transaction " + transaction.transactionId + " is being committed or rolled back"
-                        + " in tablespace " + tableSpaceName);
+                throw new StatementExecutionException(refusal);
             }
         }
         try {
@@ -1062,77 +1062,148 @@ public class TableSpaceManager {
 
     }
 
+    /**
+     * Rolls back, on the activator thread, the transactions abandoned by their clients and those
+     * whose rollback has been decided but not completed yet (see {@link Transaction#decideRollback()}).
+     * <p>
+     * The activator is a single thread for the whole node, so it never waits for anything without a
+     * bound. The tablespace lock the rollback needs is chosen first, without claiming the completion,
+     * then acquired with a bounded wait (see {@link #tryAcquireLockForAbandonedTransactionRollback});
+     * only while holding it the completion is claimed, without waiting for pending activities. The
+     * claim is therefore held only for the time of the rollback itself: a COMMIT or ROLLBACK of the
+     * client, or a statement of the transaction, is never refused because the activator is merely
+     * trying to get the lock. Once claimed the choice is checked again: it was taken before the
+     * claim, so a DDL statement of the transaction may have created a table or an index meanwhile; if
+     * the read lock is no longer enough everything is released, and the next pass tries again.
+     * <p>
+     * If the lock cannot be acquired in time the rollback is decided all the same: the completion is
+     * claimed for a moment, the transaction is marked as being rolled back and releases its locks,
+     * and the claim is given back, without writing anything. The usual reason is a statement of
+     * another transaction holding the read lock while waiting for a row lock of the abandoned
+     * transaction, which the write lock needed to dispose of what the transaction created could
+     * otherwise never be granted until that wait timed out: now the statement goes on, releases the
+     * read lock, and the next pass completes the rollback. Meanwhile the transaction cannot be used,
+     * nor committed, since its changes are no longer protected by its locks; a ROLLBACK of the client
+     * is accepted.
+     */
     void processAbandonedTransactions() {
         if (!leader) {
             return;
         }
         long now = System.currentTimeMillis();
         long timeout = dbmanager.getAbandonedTransactionsTimeout();
-        if (timeout <= 0) {
-            return;
-        }
         long abandonedTransactionTimeout = now - timeout;
         for (Transaction t : transactions.values()) {
-            if (t.isAbandoned(abandonedTransactionTimeout)) {
+            boolean rollbackDecided = t.isRollbackDecided();
+            if (!rollbackDecided && (timeout <= 0 || !t.isAbandoned(abandonedTransactionTimeout))) {
+                continue;
+            }
+            if (t.isCompletionClaimed()) {
+                // somebody else is completing it
+                LOGGER.log(Level.FINE, "tablespace {0}: transaction {1} to roll back is already being completed",
+                        new Object[]{tableSpaceName, t.transactionId});
+                continue;
+            }
+            if (rollbackDecided) {
+                // reported when the rollback was decided
+                LOGGER.log(Level.FINE, "tablespace {0}: trying again to roll back transaction {1}",
+                        new Object[]{tableSpaceName, t.transactionId});
+            } else {
                 LOGGER.log(Level.SEVERE, "forcing rollback of abandoned transaction {0},"
                                 + " created locally at {1},"
                                 + " last activity locally at {2}",
                         new Object[]{t.transactionId,
                                 new java.sql.Timestamp(t.localCreationTimestamp),
                                 new java.sql.Timestamp(t.lastActivityTs)});
-                try {
-                    if (!validateTransactionBeforeTxCommand(t.transactionId, PendingActivities.GIVE_UP)) {
-                        // Continue to check next transaction
-                        continue;
-                    }
-                } catch (StatementExecutionException e) {
-                    LOGGER.log(Level.SEVERE, "Failed to validate transaction {0}: {1}",
-                            new Object[] { t.transactionId, e.getMessage() });
-                    // Continue to check next transaction
-                    continue;
-                } catch (RuntimeException e) {
-                    LOGGER.log(Level.SEVERE, "Failed to validate transaction {0}", new Object[] { t.transactionId, e });
-                    // Continue to check next transaction
+            }
+            String description = "forceRollback" + t.transactionId;
+            boolean exclusive = completionNeedsWriteLock(t, false);
+            SystemInstrumentation.instrumentationPoint("abandonedTransactionRollbackLockChosen", t.transactionId, exclusive);
+            long lockStamp;
+            try {
+                lockStamp = tryAcquireLockForAbandonedTransactionRollback(exclusive, description);
+            } catch (InterruptedException err) {
+                // DBManager.close() stops the activator through its stopped flag and joins it, it does
+                // not interrupt it: whoever interrupted this thread gets the interrupt status back.
+                // Nothing has been claimed nor written yet; the next pass tries again
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (lockStamp == 0) {
+                decideRollbackOfAbandonedTransaction(t, exclusive);
+                continue;
+            }
+            try {
+                if (!claimAbandonedTransactionCompletion(t)) {
                     continue;
                 }
-                String description = "forceRollback" + t.transactionId;
-                boolean exclusive = completionNeedsWriteLock(t, false);
-                long lockStamp;
-                try {
-                    lockStamp = tryAcquireLockForAbandonedTransactionRollback(exclusive, description);
-                    if (lockStamp != 0 && !exclusive && completionNeedsWriteLock(t, false)) {
-                        // see completeClaimedTransactionSync: possible only without the check of the
-                        // pending activities
-                        releaseReadLock(lockStamp, description);
-                        exclusive = true;
-                        lockStamp = tryAcquireLockForAbandonedTransactionRollback(true, description);
-                    }
-                } catch (InterruptedException err) {
-                    // the activator is being stopped; nothing has been written to the log
+                if (!exclusive && completionNeedsWriteLock(t, false)) {
+                    // the transaction created a table or an index after the lock was chosen
                     t.releaseCompletionClaim();
-                    Thread.currentThread().interrupt();
-                    return;
-                }
-                if (lockStamp == 0) {
-                    // nothing has been written to the log: the claim is given back, so that the next
-                    // pass of the activator, or a COMMIT or ROLLBACK of the client, can complete it
-                    t.releaseCompletionClaim();
-                    LOGGER.log(Level.WARNING, "tablespace {0}: could not acquire the tablespace {1} lock within {2} ms to roll back"
-                            + " abandoned transaction {3}, will retry later", new Object[]{tableSpaceName, exclusive ? "write" : "read",
-                            ABANDONED_TRANSACTION_ROLLBACK_LOCK_TIMEOUT_MS, t.transactionId});
+                    LOGGER.log(Level.FINE, "tablespace {0}: the rollback of transaction {1} now needs the tablespace write lock,"
+                            + " will retry later", new Object[]{tableSpaceName, t.transactionId});
                     continue;
                 }
-                try {
-                    forceTransactionRollback(t.transactionId);
-                } finally {
-                    if (exclusive) {
-                        releaseWriteLock(lockStamp, description);
-                    } else {
-                        releaseReadLock(lockStamp, description);
-                    }
+                forceTransactionRollback(t.transactionId);
+            } finally {
+                if (exclusive) {
+                    releaseWriteLock(lockStamp, description);
+                } else {
+                    releaseReadLock(lockStamp, description);
                 }
             }
         }
+    }
+
+    /**
+     * Claims, for the activator, the completion of a transaction to roll back, without waiting for its
+     * pending activities.
+     *
+     * @return true if the activator now owns the completion, false if it must leave the transaction
+     * alone for now (pending activities, or completed by somebody else meanwhile)
+     */
+    private boolean claimAbandonedTransactionCompletion(Transaction t) {
+        try {
+            return validateTransactionBeforeTxCommand(t.transactionId, PendingActivities.GIVE_UP);
+        } catch (StatementExecutionException e) {
+            // completed, or being completed, by somebody else since it was looked at
+            LOGGER.log(Level.FINE, "tablespace {0}: cannot roll back transaction {1}: {2}",
+                    new Object[]{tableSpaceName, t.transactionId, e.getMessage()});
+            return false;
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.SEVERE, "Failed to validate transaction " + t.transactionId, e);
+            return false;
+        }
+    }
+
+    /**
+     * Decides the rollback of a transaction the activator could not lock the tablespace for, see
+     * {@link #processAbandonedTransactions()}: claims the completion for a moment, marks the
+     * transaction as being rolled back, which releases its locks, and gives the claim back. Nothing is
+     * written to the log; the next pass of the activator, or a ROLLBACK of the client, completes it.
+     * The claim keeps a COMMIT of the client from running meanwhile: a COMMIT already holding it makes
+     * this give up, and a COMMIT claiming afterwards finds the decision and is refused.
+     */
+    private void decideRollbackOfAbandonedTransaction(Transaction t, boolean exclusive) {
+        if (t.isRollbackDecided()) {
+            LOGGER.log(Level.FINE, "tablespace {0}: could not acquire the tablespace {1} lock within {2} ms to roll back"
+                    + " transaction {3}, will retry later", new Object[]{tableSpaceName, exclusive ? "write" : "read",
+                    ABANDONED_TRANSACTION_ROLLBACK_LOCK_TIMEOUT_MS, t.transactionId});
+            return;
+        }
+        if (!claimAbandonedTransactionCompletion(t)) {
+            return;
+        }
+        try {
+            t.decideRollback();
+        } finally {
+            t.releaseCompletionClaim();
+        }
+        // the rollback has just been reported at SEVERE level, this only tells why it is not complete
+        LOGGER.log(Level.INFO, "tablespace {0}: could not acquire the tablespace {1} lock within {2} ms to roll back"
+                + " abandoned transaction {3}: its locks have been released, it accepts only a ROLLBACK from now on,"
+                + " and its rollback will be retried later", new Object[]{tableSpaceName, exclusive ? "write" : "read",
+                ABANDONED_TRANSACTION_ROLLBACK_LOCK_TIMEOUT_MS, t.transactionId});
     }
 
     /**
@@ -1818,11 +1889,10 @@ public class TableSpaceManager {
             if (!isTransactionCommand) {
                 transaction.increaseRefcount();
                 // checked after increasing the refcount, see Transaction.claimCompletion
-                if (transaction.isCompletionClaimed()) {
+                String refusal = refusalOfNewActivity(transaction);
+                if (refusal != null) {
                     transaction.decreaseRefCount();
-                    return Futures.exception(
-                            new StatementExecutionException("transaction " + transaction.transactionId + " is being committed or rolled back"
-                                    + " in tablespace " + tableSpaceName));
+                    return Futures.exception(new StatementExecutionException(refusal));
                 }
             }
         }
@@ -3040,6 +3110,8 @@ public class TableSpaceManager {
      * completion the caller owns, see {@link #completeTransactionSync}. If the context holds no lock,
      * the write lock is taken when {@link #completionNeedsWriteLock} says so, the read lock otherwise,
      * and released before returning. If the context already holds the write lock it is used as it is.
+     * A ROLLBACK releases the locks of the transaction before waiting for the tablespace lock, a COMMIT
+     * of a transaction whose rollback has been decided is refused, see {@link #onCompletionClaimed}.
      * <p>
      * When this method takes the read lock it checks {@link #completionNeedsWriteLock} again: the
      * answer can change only without the check of the pending activities, when a DDL statement of the
@@ -3060,6 +3132,7 @@ public class TableSpaceManager {
             throws StatementExecutionException {
         Transaction transaction = transactions.get(txId);
         boolean commit = isCommit(entry);
+        onCompletionClaimed(transaction, commit);
         boolean exclusive = completionNeedsWriteLock(transaction, commit);
         long lockStamp = 0;
         if (context.getTableSpaceLock() == 0) {
@@ -3116,12 +3189,17 @@ public class TableSpaceManager {
      * but never blocks the tablespace. If the read lock taken here turns out not to be enough (see
      * {@link #completeClaimedTransactionSync} for when that can happen) it is released and the
      * completion goes the same synchronous way.
+     * <p>
+     * Once claimed, a ROLLBACK releases the locks of the transaction before waiting for any tablespace
+     * lock, and a COMMIT of a transaction whose rollback has been decided is refused, see
+     * {@link #onCompletionClaimed}.
      */
     private CompletableFuture<StatementExecutionResult> completeTransaction(long txId, LogEntry entry, TransactionResult.OutcomeType outcome,
             Statement statement, StatementEvaluationContext context) throws StatementExecutionException {
         validateTransactionBeforeTxCommand(txId);
         Transaction transaction = transactions.get(txId);
         boolean commit = isCommit(entry);
+        onCompletionClaimed(transaction, commit);
         if (completionNeedsWriteLock(transaction, commit)) {
             return completeClaimedTransactionSyncAsFuture(txId, entry, outcome, statement, context);
         }
@@ -3168,6 +3246,59 @@ public class TableSpaceManager {
 
     private void validateTransactionBeforeTxCommand(long txId) throws StatementExecutionException {
         validateTransactionBeforeTxCommand(txId, PendingActivities.WAIT);
+    }
+
+    /**
+     * Tells why a new statement or scan of the given transaction must be refused, or returns null if
+     * it can run. To be called after increasing the refcount of the transaction, see
+     * {@link Transaction#claimCompletion()}. The claim is read before the decision of the rollback:
+     * the decision is taken while holding the claim, so a statement that finds the claim given back
+     * also finds the decision.
+     */
+    private String refusalOfNewActivity(Transaction transaction) {
+        if (transaction.isCompletionClaimed()) {
+            return "transaction " + transaction.transactionId + " is being committed or rolled back in tablespace " + tableSpaceName;
+        }
+        if (transaction.isRollbackDecided()) {
+            return "transaction " + transaction.transactionId + " is being rolled back in tablespace " + tableSpaceName
+                    + " (abandoned, or its ROLLBACK could not be completed): only a ROLLBACK is accepted";
+        }
+        return null;
+    }
+
+    /**
+     * To be called once the completion of a transaction has been claimed, before taking any
+     * tablespace lock for it.
+     * <p>
+     * A ROLLBACK decides the rollback of the transaction and releases at once every lock it holds,
+     * see {@link Transaction#decideRollback()}. The ROLLBACK may have to wait for the tablespace lock,
+     * and a statement of another transaction may hold the read lock while waiting for one of those
+     * locks: with the locks still held the two would wait for each other until the row-lock wait
+     * timed out (server.tablemanager.writelocktimeout), with every new statement of the tablespace
+     * queued behind the ROLLBACK when it waits for the write lock, or behind a checkpoint waiting for
+     * it. A claimed ROLLBACK always ends with the transaction rolled back, in memory at least, even
+     * when the log fails (see {@link #applyRollbackAfterLogFailure}); when the log refuses it before
+     * writing anything the claim is given back, and the decision keeps the transaction from being
+     * used, or committed, without its locks.
+     * <p>
+     * A COMMIT keeps the locks until it is applied: its outcome is uncertain until it is in the log,
+     * and its changes reach the tables only when it is applied, so releasing them earlier would let
+     * other transactions change the same records in the meantime, changes the COMMIT would then
+     * overwrite. Hence a COMMIT that waits for the write lock (it disposes of dropped tables or
+     * indexes) still waits for a statement holding the read lock while waiting for one of its row
+     * locks, until that wait times out: the root cause, waiting for a row lock while holding the
+     * tablespace read lock, is not addressed here. A COMMIT of a transaction whose rollback has been
+     * decided is refused, the claim given back and nothing logged.
+     */
+    private void onCompletionClaimed(Transaction transaction, boolean commit) throws StatementExecutionException {
+        if (!commit) {
+            transaction.decideRollback();
+        } else if (transaction.isRollbackDecided()) {
+            transaction.releaseCompletionClaim();
+            throw new StatementExecutionException("transaction " + transaction.transactionId + " in tablespace " + tableSpaceName
+                    + " cannot be committed: it is being rolled back (abandoned, or its ROLLBACK could not be completed),"
+                    + " only a ROLLBACK is accepted");
+        }
     }
 
     /**

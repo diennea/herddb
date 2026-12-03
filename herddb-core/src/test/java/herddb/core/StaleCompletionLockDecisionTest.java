@@ -27,20 +27,26 @@ import static herddb.core.TestUtils.executeUpdate;
 import static herddb.core.TestUtils.roolbackTransaction;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import herddb.file.FileCommitLogManager;
 import herddb.file.FileDataStorageManager;
 import herddb.file.FileMetadataStorageManager;
+import herddb.log.LogEntry;
+import herddb.log.LogEntryFactory;
 import herddb.log.LogSequenceNumber;
 import herddb.model.Index;
 import herddb.model.StatementEvaluationContext;
 import herddb.model.Table;
+import herddb.model.Transaction;
 import herddb.model.TransactionContext;
 import herddb.model.commands.CreateTableSpaceStatement;
 import herddb.storage.DataStorageManagerException;
 import herddb.utils.SystemInstrumentation;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.Collections;
@@ -68,6 +74,9 @@ import org.junit.rules.TemporaryFolder;
  * The tablespace lock the completion needs is chosen when it is claimed, so it must be checked again
  * once the lock is held: the DDL statement may have added objects to dispose of while the completion
  * was waiting for the read lock, and the completion must then switch to the write lock.
+ * <p>
+ * The activator chooses the lock for the rollback of an abandoned transaction before claiming it,
+ * whatever the property, so it checks the choice again once it holds the lock and the claim.
  * <p>
  * The property is read once, when TableSpaceManager is loaded: every test class runs in its own JVM,
  * and the tests are skipped if the class was loaded before with the check enabled.
@@ -241,5 +250,91 @@ public class StaleCompletionLockDecisionTest {
             assertEquals("the ROLLBACK disposed of the index without the write lock", Boolean.TRUE,
                     dataStorageManager.writeLockedAtLastWrite.get());
         }
+    }
+
+    /**
+     * The synchronous completion checks the lock again once it holds the read lock: claimed while
+     * DROP TABLE runs in the transaction, a COMMIT completed this way disposes of the table under the
+     * write lock. Its callers never reach that check today (a COMMIT or ROLLBACK statement that needs
+     * the write lock chooses it before calling it, the other callers never hold schema changes), so
+     * the claim is taken and the method called directly.
+     */
+    @Test
+    public void synchronousCommitClaimedWhileDropTableRuns() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            execute(manager, "CREATE TABLE tblspace1.x (k int primary key)", Collections.emptyList());
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
+            long tx = beginTransaction(manager, "tblspace1");
+            executeUpdate(manager, "INSERT INTO tblspace1.t (k,v) values(2,2)", Collections.emptyList(), new TransactionContext(tx));
+            Method completeClaimedTransactionSync = TableSpaceManager.class.getDeclaredMethod("completeClaimedTransactionSync",
+                    long.class, LogEntry.class, StatementEvaluationContext.class, Object.class);
+            completeClaimedTransactionSync.setAccessible(true);
+            dataStorageManager.writeLockedAtLastWrite.set(null);
+            completeWhileDdlRunning("dropTableValidated",
+                    () -> execute(manager, "DROP TABLE tblspace1.x", Collections.emptyList(), new TransactionContext(tx)),
+                    () -> {
+                        assertTrue(tableSpaceManager.getTransaction(tx).claimCompletion());
+                        SystemInstrumentation.instrumentationPoint("transactionCompletionClaimed");
+                        try {
+                            completeClaimedTransactionSync.invoke(tableSpaceManager, tx, LogEntryFactory.commitTransaction(tx),
+                                    StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), "test commit");
+                        } catch (InvocationTargetException err) {
+                            throw (Exception) err.getCause();
+                        }
+                        return null;
+                    });
+            assertNull(tableSpaceManager.getTransaction(tx));
+            assertNull(tableSpaceManager.getTableManager("x"));
+            assertEquals("the COMMIT disposed of the table without the write lock", Boolean.TRUE,
+                    dataStorageManager.writeLockedAtLastWrite.get());
+        }
+    }
+
+    /**
+     * The activator chooses the lock for the rollback of an abandoned transaction before claiming it:
+     * if the transaction creates an index in between, the read lock it acquired is no longer enough.
+     * It then gives everything back, and the next pass rolls the transaction back under the write
+     * lock.
+     */
+    @Test
+    public void activatorRollbackOfTransactionThatCreatesAnIndexAfterTheLockWasChosen() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            AbandonedTransactionRollbackLockTest.pauseActivator(manager);
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
+            long tx = beginTransaction(manager, "tblspace1");
+            AtomicReference<Thread> passThread = new AtomicReference<>();
+            SystemInstrumentation.addListener((id, args) -> {
+                if ("abandonedTransactionRollbackLockChosen".equals(id) && Thread.currentThread() == passThread.get()
+                        && Boolean.FALSE.equals(args[1])) {
+                    // the read lock was chosen: now the transaction creates an index
+                    passThread.set(null);
+                    execute(manager, "CREATE BRIN INDEX iv ON tblspace1.t(v)", Collections.emptyList(), new TransactionContext(tx));
+                }
+            });
+            manager.setAbandonedTransactionsTimeout(TimeUnit.HOURS.toMillis(1));
+            Transaction transaction = tableSpaceManager.getTransaction(tx);
+            transaction.lastActivityTs = 0;
+            passThread.set(Thread.currentThread());
+            tableSpaceManager.processAbandonedTransactions();
+            assertNull("the listener did not run", passThread.get());
+            // given up: still pending, the claim given back, the index still there
+            assertNotNull(tableSpaceManager.getTransaction(tx));
+            assertFalse(transaction.isCompletionClaimed());
+            assertTrue(indexExists(tableSpaceManager, "t", "iv"));
+            SystemInstrumentation.clear();
+
+            dataStorageManager.writeLockedAtLastWrite.set(null);
+            transaction.lastActivityTs = 0;
+            tableSpaceManager.processAbandonedTransactions();
+            assertNull(tableSpaceManager.getTransaction(tx));
+            assertFalse(indexExists(tableSpaceManager, "t", "iv"));
+            assertEquals("the activator disposed of the index without the write lock", Boolean.TRUE,
+                    dataStorageManager.writeLockedAtLastWrite.get());
+        }
+    }
+
+    private static boolean indexExists(TableSpaceManager tableSpaceManager, String table, String index) {
+        Map<String, AbstractIndexManager> indexes = tableSpaceManager.getIndexesOnTable(table);
+        return indexes != null && indexes.containsKey(index);
     }
 }

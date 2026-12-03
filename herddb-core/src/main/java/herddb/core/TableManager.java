@@ -1082,9 +1082,11 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                         // transaction already locked the key for writes
                         return lock;
                     } else {
-                        // transaction already locked the key, but we need to upgrade the lock
-                        locksManager.releaseLock(lock);
-                        transaction.unregisterLock(locksManager, key, lock);
+                        // transaction already locked the key, but we need to upgrade the lock; released
+                        // only if still registered, see Transaction.releaseAllLocks
+                        if (transaction.unregisterLock(locksManager, key, lock)) {
+                            locksManager.releaseLock(lock);
+                        }
                         lock = locksManager.acquireWriteLockForKey(key);
                         transaction.registerLock(locksManager, lockOwner, indexLock, key, lock);
                         return lock;

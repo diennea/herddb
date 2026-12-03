@@ -86,6 +86,7 @@ public class Transaction {
 
     private final AtomicInteger refCount = new AtomicInteger();
     private final AtomicBoolean completionClaimed = new AtomicBoolean();
+    private volatile boolean rollbackDecided;
 
     public Transaction(long transactionId, String tableSpace, CommitLogResult lastSequenceNumber) {
         this.transactionId = transactionId;
@@ -159,6 +160,42 @@ public class Transaction {
         return completionClaimed.get();
     }
 
+    /**
+     * Decides, irrevocably, that this transaction is going to be rolled back, and releases at once
+     * every lock it holds, so that the transactions waiting for them can go on before the ROLLBACK
+     * has been written. The caller must own the completion claim (see {@link #claimCompletion()}).
+     * <p>
+     * Releasing the locks before the ROLLBACK is written is safe only because the outcome can no
+     * longer change: the changes of the transaction live only in its own buffers, never in the
+     * tables, until its COMMIT is applied, so other transactions working on the records it had
+     * locked see the committed data, which is exactly what they see once the ROLLBACK is applied.
+     * From now on:
+     * <ul>
+     * <li>no statement of the transaction is accepted anymore;</li>
+     * <li>a COMMIT is refused, since its changes are no longer protected by the locks (a COMMIT could
+     * overwrite the changes that other transactions made in the meantime);</li>
+     * <li>a ROLLBACK is accepted, also when the claim was given back without writing anything (for
+     * instance when the activator could not get the tablespace lock in time), and the activator keeps
+     * trying to roll the transaction back until it is gone.</li>
+     * </ul>
+     * Never applied to a COMMIT: the outcome of a COMMIT is uncertain until it is in the log (a
+     * failure rolls it back), and its changes are applied to the tables only afterwards, so they must
+     * stay protected by the locks until then.
+     */
+    public void decideRollback() {
+        // set before the locks are released and before the claim is given back, so that whoever sees
+        // the locks released or the claim given back also sees the decision
+        rollbackDecided = true;
+        releaseAllLocks();
+    }
+
+    /**
+     * Tells whether the rollback of this transaction has been decided, see {@link #decideRollback()}.
+     */
+    public boolean isRollbackDecided() {
+        return rollbackDecided;
+    }
+
     public void touch() {
         lastActivityTs = System.currentTimeMillis();
     }
@@ -200,14 +237,13 @@ public class Transaction {
     }
 
     /**
-     * Forgets a lock that the caller has already released, for instance a read lock upgraded to a
-     * write lock.
+     * Forgets a lock that the caller is about to release, for instance a read lock upgraded to a
+     * write lock. The caller must release the lock only if this method returns true: otherwise
+     * somebody else has already taken it out of this transaction to release it.
      */
-    public void unregisterLock(ILocalLockManager lockManager, Bytes key, LockHandle handle) {
+    public boolean unregisterLock(ILocalLockManager lockManager, Bytes key, LockHandle handle) {
         HeldLocks held = locks.get(lockManager);
-        if (held != null) {
-            held.handles.remove(key, handle);
-        }
+        return held != null && held.handles.remove(key, handle);
     }
 
     public synchronized void registerNewTable(Table table, CommitLogResult writeResult) {
@@ -286,29 +322,41 @@ public class Transaction {
     public void releaseLocks(ILocalLockManager lockManager) {
         HeldLocks held = locks.remove(lockManager);
         if (held != null) {
-            for (LockHandle l : held.handles.values()) {
-                lockManager.releaseLock(l);
+            for (Map.Entry<Bytes, LockHandle> lock : held.handles.entrySet()) {
+                // a lock is released only by whoever takes it out of the map, see releaseAllLocks
+                if (held.handles.remove(lock.getKey(), lock.getValue())) {
+                    lockManager.releaseLock(lock.getValue());
+                }
             }
         }
     }
 
     /**
-     * Releases the locks still held by this transaction once its COMMIT or ROLLBACK has been
-     * applied. Every table and index releases the locks of its own lock manager first, so what is
-     * left here belongs to the lock manager of a table or an index that has been disposed in the
-     * meantime (a scan can lock a record of a table whose DROP TABLE has been validated but not yet
-     * applied, see TableSpaceManager.scan). Nobody can use such a lock manager anymore except the
-     * statements still running on the disposed table, which are better woken up than left waiting.
-     * The completion is already in the log, so a failure here is only reported.
+     * Releases every lock still held by this transaction, whatever lock manager granted it. Called
+     * when the rollback of the transaction is decided (see {@link #decideRollback()}), and again once
+     * its COMMIT or ROLLBACK has been applied: every table and index releases the locks of its own
+     * lock manager first, so what is left then belongs to the lock manager of a table or an index
+     * that has been disposed in the meantime (a scan can lock a record of a table whose DROP TABLE
+     * has been validated but not yet applied, see TableSpaceManager.scan). Nobody can use such a lock
+     * manager anymore except the statements still running on the disposed table, which are better
+     * woken up than left waiting.
+     * <p>
+     * It can be called any number of times, also concurrently with the other methods releasing locks:
+     * each lock is released only by the caller that removes it from the map, so a lock is never
+     * released twice (LocalLockManager would throw IllegalMonitorStateException, and would decrement
+     * the count of the holders of the key twice). The rollback is decided, or the completion already
+     * in the log, so a failure here is only reported.
      */
-    public void releaseRemainingLocks() {
+    public void releaseAllLocks() {
         for (Map.Entry<ILocalLockManager, HeldLocks> entry : locks.entrySet()) {
             ILocalLockManager lockManager = entry.getKey();
             HeldLocks held = entry.getValue();
-            locks.remove(lockManager);
-            for (LockHandle l : held.handles.values()) {
+            for (Map.Entry<Bytes, LockHandle> lock : held.handles.entrySet()) {
+                if (!held.handles.remove(lock.getKey(), lock.getValue())) {
+                    continue;
+                }
                 try {
-                    lockManager.releaseLock(l);
+                    lockManager.releaseLock(lock.getValue());
                 } catch (RuntimeException err) {
                     LOG.log(Level.SEVERE, "transaction " + transactionId + " on tablespace " + tableSpace
                             + ": cannot release a lock of " + (held.index ? "index " : "table ") + held.name, err);
