@@ -44,7 +44,9 @@ import herddb.model.TransactionContext;
 import herddb.model.commands.CreateTableSpaceStatement;
 import herddb.server.ServerConfiguration;
 import herddb.utils.DataAccessor;
+import herddb.utils.ILocalLockManager;
 import herddb.utils.SystemInstrumentation;
+import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
@@ -54,6 +56,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.StampedLock;
 import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
@@ -82,6 +86,7 @@ public class AbandonedTransactionRollbackLockTest {
 
     private final ExecutorService statementExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService activatorExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService completionExecutor = Executors.newSingleThreadExecutor();
 
     private Path metadataPath;
     private Path dataPath;
@@ -93,6 +98,7 @@ public class AbandonedTransactionRollbackLockTest {
         SystemInstrumentation.clear();
         statementExecutor.shutdownNow();
         activatorExecutor.shutdownNow();
+        completionExecutor.shutdownNow();
     }
 
     private DBManager startManager() throws Exception {
@@ -167,29 +173,29 @@ public class AbandonedTransactionRollbackLockTest {
     }
 
     /**
-     * Starts, in transaction tx2, an UPDATE of the row k=1, locked by another transaction, and returns
-     * once the UPDATE holds the tablespace read lock and waits for the row lock.
+     * Starts, in transaction tx2, an UPDATE of the row k=1, locked by transaction tx, and returns
+     * once the UPDATE holds the tablespace read lock and waits for that row lock.
      */
-    private Future<?> startUpdateWaitingForTheRowLock(DBManager manager, long tx2) throws Exception {
+    private Future<?> startUpdateWaitingForTheRowLock(DBManager manager, long tx, long tx2) throws Exception {
+        StampedLock rowLock = RollbackReleasesRowLocksTest.rowLockOfK1(manager.getTableSpaceManager("tblspace1"), tx);
         AtomicReference<Thread> statementThread = new AtomicReference<>();
-        CountDownLatch locked = new CountDownLatch(1);
-        SystemInstrumentation.addListener((id, args) -> {
-            if ("tableAwareStatementLocked".equals(id) && Thread.currentThread() == statementThread.get()) {
-                locked.countDown();
-            }
-        });
         Future<?> update = statementExecutor.submit(() -> {
             statementThread.set(Thread.currentThread());
             return executeUpdate(manager, "UPDATE tblspace1.t SET v=3 WHERE k=1", Collections.emptyList(), new TransactionContext(tx2));
         });
-        assertTrue(locked.await(30, TimeUnit.SECONDS));
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-        while (statementThread.get().getState() != Thread.State.TIMED_WAITING) {
+        while (true) {
+            Thread thread = statementThread.get();
+            if (thread != null && LockSupport.getBlocker(thread) == rowLock) {
+                return update;
+            }
+            if (update.isDone()) {
+                update.get();
+                throw new AssertionError("the UPDATE completed instead of waiting for the row lock");
+            }
             assertTrue("the UPDATE does not wait for the row lock", System.nanoTime() < deadline);
-            Thread.sleep(10);
+            Thread.yield();
         }
-        SystemInstrumentation.clear();
-        return update;
     }
 
     /**
@@ -221,7 +227,7 @@ public class AbandonedTransactionRollbackLockTest {
             executeUpdate(manager, "UPDATE tblspace1.t SET v=2 WHERE k=1", Collections.emptyList(), new TransactionContext(tx));
             execute(manager, "CREATE TABLE tblspace1.x (k int primary key)", Collections.emptyList(), new TransactionContext(tx));
             long tx2 = beginTransaction(manager, "tblspace1");
-            Future<?> update = startUpdateWaitingForTheRowLock(manager, tx2);
+            Future<?> update = startUpdateWaitingForTheRowLock(manager, tx, tx2);
             LogSequenceNumber logPosition = tableSpaceManager.getLog().getLastSequenceNumber();
 
             long elapsed = processAbandonedTransactions(manager, tx);
@@ -384,7 +390,7 @@ public class AbandonedTransactionRollbackLockTest {
             executeUpdate(manager, "UPDATE tblspace1.t SET v=2 WHERE k=1", Collections.emptyList(), new TransactionContext(tx));
             execute(manager, "DROP TABLE tblspace1.x", Collections.emptyList(), new TransactionContext(tx));
             long tx2 = beginTransaction(manager, "tblspace1");
-            Future<?> update = startUpdateWaitingForTheRowLock(manager, tx2);
+            Future<?> update = startUpdateWaitingForTheRowLock(manager, tx, tx2);
 
             long elapsed = processAbandonedTransactions(manager, tx);
             assertTrue("the activator waited " + elapsed + " ms", elapsed < ROW_LOCK_TIMEOUT_SECONDS * 1000 / 2);
@@ -398,5 +404,197 @@ public class AbandonedTransactionRollbackLockTest {
             assertNotNull(manager.getTableSpaceManager("tblspace1").getTableManager("x"));
             assertEquals(3, valueOfK1(manager));
         }
+    }
+
+    /**
+     * An autocommit INSERT paused while it holds the tablespace read lock, until released.
+     */
+    private final class PausedStatement {
+
+        private final CountDownLatch release = new CountDownLatch(1);
+        private final Future<?> insert;
+
+        private PausedStatement(DBManager manager) throws Exception {
+            AtomicReference<Thread> statementThread = new AtomicReference<>();
+            CountDownLatch paused = new CountDownLatch(1);
+            SystemInstrumentation.addListener((id, args) -> {
+                if ("tableAwareStatementLocked".equals(id) && Thread.currentThread() == statementThread.get()) {
+                    paused.countDown();
+                    release.await();
+                }
+            });
+            insert = statementExecutor.submit(() -> {
+                statementThread.set(Thread.currentThread());
+                return executeUpdate(manager, "INSERT INTO tblspace1.t (k,v) values(2,2)", Collections.emptyList());
+            });
+            assertTrue(paused.await(30, TimeUnit.SECONDS));
+        }
+
+        private void releaseAndAwait() throws Exception {
+            release.countDown();
+            insert.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * Makes the client use transaction tx, with an UPDATE of k=1, right after the activator has
+     * chosen the tablespace lock to roll it back, that is before it waits for the lock, and after it
+     * found the transaction abandoned.
+     */
+    private static AtomicReference<Object> useTheTransactionWhenTheLockIsChosen(DBManager manager, long tx) {
+        AtomicReference<Object> outcome = new AtomicReference<>();
+        SystemInstrumentation.addListener((id, args) -> {
+            if ("abandonedTransactionRollbackLockChosen".equals(id) && outcome.get() == null) {
+                try {
+                    outcome.set(executeUpdate(manager, "UPDATE tblspace1.t SET v=5 WHERE k=1", Collections.emptyList(),
+                            new TransactionContext(tx)).getUpdateCount());
+                } catch (Exception err) {
+                    outcome.set(err);
+                }
+            }
+        });
+        return outcome;
+    }
+
+    /**
+     * T is abandoned and its rollback needs the write lock, which the activator cannot get in time;
+     * meanwhile the client comes back and runs a statement of T, which succeeds since T is not
+     * claimed. The activator must not decide the rollback of T: it is no longer abandoned.
+     */
+    @Test
+    public void clientUsingTheTransactionWhileTheActivatorWaitsKeepsItFromBeingDoomed() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
+            long tx = beginTransaction(manager, "tblspace1");
+            executeUpdate(manager, "UPDATE tblspace1.t SET v=2 WHERE k=1", Collections.emptyList(), new TransactionContext(tx));
+            execute(manager, "CREATE BRIN INDEX iv ON tblspace1.t(v)", Collections.emptyList(), new TransactionContext(tx));
+            PausedStatement statement = new PausedStatement(manager);
+            AtomicReference<Object> outcome;
+            try {
+                outcome = useTheTransactionWhenTheLockIsChosen(manager, tx);
+                // on another thread: an activator waiting for the lock would wait until the end of the test
+                long elapsed = activatorExecutor.submit(() -> processAbandonedTransactions(manager, tx)).get(10, TimeUnit.SECONDS);
+                assertTrue("the activator waited " + elapsed + " ms", elapsed < 5000);
+                assertEquals(1, outcome.get());
+                Transaction transaction = tableSpaceManager.getTransaction(tx);
+                assertNotNull(transaction);
+                assertFalse("the rollback of a transaction in use has been decided", transaction.isRollbackDecided());
+                assertFalse(transaction.isCompletionClaimed());
+                assertEquals(1, transaction.getLocksOnTable("t").size());
+            } finally {
+                statement.releaseAndAwait();
+            }
+            SystemInstrumentation.clear();
+            TestUtils.commitTransaction(manager, "tblspace1", tx);
+            assertNotNull(tableSpaceManager.getIndexesOnTable("t").get("iv"));
+            assertEquals(5, valueOfK1(manager));
+        }
+        try (DBManager manager = restart()) {
+            assertNotNull(manager.getTableSpaceManager("tblspace1").getIndexesOnTable("t").get("iv"));
+            assertEquals(5, valueOfK1(manager));
+        }
+    }
+
+    /**
+     * T is abandoned and the activator gets the lock its rollback needs at once; the client runs a
+     * statement of T after the activator found it abandoned and before it claimed it. The activator
+     * must give the claim back instead of rolling back a transaction in use.
+     */
+    @Test
+    public void clientUsingTheTransactionBeforeTheActivatorClaimsItKeepsItFromBeingRolledBack() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
+            long tx = beginTransaction(manager, "tblspace1");
+            executeUpdate(manager, "UPDATE tblspace1.t SET v=2 WHERE k=1", Collections.emptyList(), new TransactionContext(tx));
+            LogSequenceNumber logPosition = tableSpaceManager.getLog().getLastSequenceNumber();
+            AtomicReference<Object> outcome = useTheTransactionWhenTheLockIsChosen(manager, tx);
+            processAbandonedTransactions(manager, tx);
+            assertEquals(1, outcome.get());
+            Transaction transaction = tableSpaceManager.getTransaction(tx);
+            assertNotNull("a transaction in use has been rolled back", transaction);
+            assertFalse(transaction.isRollbackDecided());
+            assertFalse(transaction.isCompletionClaimed());
+            // only the UPDATE of the client has been written
+            LogSequenceNumber afterUpdate = tableSpaceManager.getLog().getLastSequenceNumber();
+            assertTrue(afterUpdate.after(logPosition));
+            SystemInstrumentation.clear();
+            TestUtils.commitTransaction(manager, "tblspace1", tx);
+            assertEquals(5, valueOfK1(manager));
+        }
+        try (DBManager manager = restart()) {
+            assertEquals(5, valueOfK1(manager));
+        }
+    }
+
+    /**
+     * The activator cannot get the lock in time, decides the rollback of T and releases its locks
+     * without holding the completion claim: a ROLLBACK of the client arriving meanwhile is accepted,
+     * instead of being refused as "already being committed or rolled back", and the locks the two
+     * release concurrently are released once each.
+     */
+    @Test
+    public void clientRollbackWhileTheActivatorReleasesTheLocksIsAccepted() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
+            long tx = beginTransaction(manager, "tblspace1");
+            executeUpdate(manager, "UPDATE tblspace1.t SET v=2 WHERE k=1", Collections.emptyList(), new TransactionContext(tx));
+            execute(manager, "CREATE BRIN INDEX iv ON tblspace1.t(v)", Collections.emptyList(), new TransactionContext(tx));
+            Transaction transaction = tableSpaceManager.getTransaction(tx);
+            PausedStatement statement = new PausedStatement(manager);
+            AtomicReference<Thread> passThread = new AtomicReference<>();
+            AtomicReference<Boolean> claimedWhileReleasing = new AtomicReference<>();
+            AtomicReference<Future<?>> rollback = new AtomicReference<>();
+            Future<?> pass;
+            try {
+                // the ROLLBACK of the client runs once the activator is about to release the locks of T,
+                // and the activator goes on only once the ROLLBACK has claimed T, or failed
+                SystemInstrumentation.addListener((id, args) -> {
+                    if ("transactionReleaseAllLocks".equals(id) && Thread.currentThread() == passThread.get()
+                            && rollback.get() == null) {
+                        claimedWhileReleasing.set(transaction.isCompletionClaimed());
+                        Future<?> clientRollback = completionExecutor.submit(() -> {
+                            roolbackTransaction(manager, "tblspace1", tx);
+                            return null;
+                        });
+                        rollback.set(clientRollback);
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                        while (!transaction.isCompletionClaimed() && !clientRollback.isDone()) {
+                            assertTrue("the ROLLBACK of the client neither claimed nor failed", System.nanoTime() < deadline);
+                            Thread.yield();
+                        }
+                    }
+                });
+                pass = activatorExecutor.submit(() -> {
+                    passThread.set(Thread.currentThread());
+                    return processAbandonedTransactions(manager, tx);
+                });
+                pass.get(30, TimeUnit.SECONDS);
+                assertEquals("the activator held the claim while releasing the locks", Boolean.FALSE, claimedWhileReleasing.get());
+                assertTrue(transaction.isRollbackDecided());
+            } finally {
+                statement.releaseAndAwait();
+            }
+            // the ROLLBACK of the client waited for the write lock, held off by the paused statement
+            rollback.get().get(30, TimeUnit.SECONDS);
+            SystemInstrumentation.clear();
+            assertNull(tableSpaceManager.getTransaction(tx));
+            assertTrue(tableSpaceManager.getIndexesOnTable("t") == null || !tableSpaceManager.getIndexesOnTable("t").containsKey("iv"));
+            // every row lock released exactly once: no key left in the lock manager of the table
+            assertEquals(0, numKeysLocked(tableSpaceManager, "t"));
+            assertEquals(1, executeUpdate(manager, "UPDATE tblspace1.t SET v=6 WHERE k=1", Collections.emptyList()).getUpdateCount());
+            assertEquals(6, valueOfK1(manager));
+        }
+        try (DBManager manager = restart()) {
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
+            assertTrue(tableSpaceManager.getIndexesOnTable("t") == null || !tableSpaceManager.getIndexesOnTable("t").containsKey("iv"));
+            assertTrue(tableSpaceManager.getTransactions().isEmpty());
+            assertEquals(6, valueOfK1(manager));
+        }
+    }
+
+    private static int numKeysLocked(TableSpaceManager tableSpaceManager, String table) throws Exception {
+        Field field = TableManager.class.getDeclaredField("locksManager");
+        field.setAccessible(true);
+        return ((ILocalLockManager) field.get(tableSpaceManager.getTableManager(table))).getNumKeys();
     }
 }

@@ -30,6 +30,7 @@ import herddb.utils.ExtendedDataOutputStream;
 import herddb.utils.ILocalLockManager;
 import herddb.utils.LockHandle;
 import herddb.utils.SimpleByteArrayInputStream;
+import herddb.utils.SystemInstrumentation;
 import herddb.utils.VisibleByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -183,10 +184,20 @@ public class Transaction {
      * stay protected by the locks until then.
      */
     public void decideRollback() {
-        // set before the locks are released and before the claim is given back, so that whoever sees
-        // the locks released or the claim given back also sees the decision
-        rollbackDecided = true;
+        markRollbackDecided();
         releaseAllLocks();
+    }
+
+    /**
+     * Records the decision of {@link #decideRollback()} without releasing the locks yet, for a caller
+     * that gives the completion claim back before releasing them with {@link #releaseAllLocks()}, so
+     * that the claim is not held while many locks are released. The caller must own the claim.
+     * <p>
+     * The decision must be recorded before the locks are released and before the claim is given
+     * back, so that whoever sees the locks released or the claim given back also sees the decision.
+     */
+    public void markRollbackDecided() {
+        rollbackDecided = true;
     }
 
     /**
@@ -348,6 +359,7 @@ public class Transaction {
      * in the log, so a failure here is only reported.
      */
     public void releaseAllLocks() {
+        SystemInstrumentation.instrumentationPoint("transactionReleaseAllLocks");
         for (Map.Entry<ILocalLockManager, HeldLocks> entry : locks.entrySet()) {
             ILocalLockManager lockManager = entry.getKey();
             HeldLocks held = entry.getValue();

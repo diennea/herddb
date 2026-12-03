@@ -28,6 +28,7 @@ import static herddb.core.TestUtils.roolbackTransaction;
 import static herddb.core.TestUtils.scan;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import herddb.file.FileCommitLogManager;
@@ -35,10 +36,13 @@ import herddb.file.FileDataStorageManager;
 import herddb.file.FileMetadataStorageManager;
 import herddb.model.DataScanner;
 import herddb.model.StatementEvaluationContext;
+import herddb.model.Transaction;
 import herddb.model.TransactionContext;
 import herddb.model.commands.CreateTableSpaceStatement;
 import herddb.server.ServerConfiguration;
+import herddb.utils.Bytes;
 import herddb.utils.DataAccessor;
+import herddb.utils.LockHandle;
 import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.Collections;
@@ -145,16 +149,14 @@ public class RollbackReleasesRowLocksTest {
     }
 
     /**
-     * Waits until the given thread is parked on the given lock, or on any StampedLock but the given
-     * one if {@code other} is true.
+     * Waits until the given thread is parked on the given lock.
      */
-    private static void awaitBlockedOn(AtomicReference<Thread> thread, StampedLock lock, boolean other, Future<?> done, String what)
+    private static void awaitBlockedOn(AtomicReference<Thread> thread, StampedLock lock, Future<?> done, String what)
             throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (true) {
             Thread t = thread.get();
-            Object blocker = t != null ? LockSupport.getBlocker(t) : null;
-            if (blocker instanceof StampedLock && (other ? blocker != lock : blocker == lock)) {
+            if (t != null && LockSupport.getBlocker(t) == lock) {
                 return;
             }
             if (done != null && done.isDone()) {
@@ -167,16 +169,36 @@ public class RollbackReleasesRowLocksTest {
     }
 
     /**
-     * Starts, in transaction tx2, an UPDATE of the row k=1, locked by another transaction, and returns
-     * once the UPDATE waits for the row lock (it holds the tablespace read lock meanwhile).
+     * Returns the StampedLock behind the row lock that the given transaction holds on the row k=1 of
+     * table t: a thread waiting for that row lock is parked on it, and on no other lock (the
+     * tablespace lock and the checkpoint lock of the table are StampedLocks too).
      */
-    private Future<?> startUpdateWaitingForTheRowLock(DBManager manager, long tx2) throws Exception {
+    static StampedLock rowLockOfK1(TableSpaceManager tableSpaceManager, long tx) throws Exception {
+        Transaction transaction = tableSpaceManager.getTransaction(tx);
+        assertNotNull("no transaction " + tx, transaction);
+        Map<Bytes, LockHandle> locks = transaction.getLocksOnTable("t");
+        assertNotNull("transaction " + tx + " holds no lock on table t", locks);
+        LockHandle handle = locks.get(Bytes.from_int(1));
+        assertNotNull("transaction " + tx + " holds no lock on the row k=1", handle);
+        assertTrue("transaction " + tx + " holds only a read lock on the row k=1", handle.write);
+        // the lock instance of LocalLockManager, private to it
+        Field field = handle.handle.getClass().getDeclaredField("lock");
+        field.setAccessible(true);
+        return (StampedLock) field.get(handle.handle);
+    }
+
+    /**
+     * Starts, in transaction tx2, an UPDATE of the row k=1, locked by transaction tx, and returns
+     * once the UPDATE waits for that row lock (it holds the tablespace read lock meanwhile).
+     */
+    private Future<?> startUpdateWaitingForTheRowLock(DBManager manager, long tx, long tx2) throws Exception {
+        StampedLock rowLock = rowLockOfK1(manager.getTableSpaceManager("tblspace1"), tx);
         AtomicReference<Thread> statementThread = new AtomicReference<>();
         Future<?> update = executor.submit(() -> {
             statementThread.set(Thread.currentThread());
             return executeUpdate(manager, "UPDATE tblspace1.t SET v=3 WHERE k=1", Collections.emptyList(), new TransactionContext(tx2));
         });
-        awaitBlockedOn(statementThread, tableSpaceLock(manager), true, update, "the UPDATE does not wait for the row lock");
+        awaitBlockedOn(statementThread, rowLock, update, "the UPDATE does not wait for the row lock");
         return update;
     }
 
@@ -192,7 +214,7 @@ public class RollbackReleasesRowLocksTest {
             executeUpdate(manager, "UPDATE tblspace1.t SET v=2 WHERE k=1", Collections.emptyList(), new TransactionContext(tx));
             execute(manager, ddl, Collections.emptyList(), new TransactionContext(tx));
             long tx2 = beginTransaction(manager, "tblspace1");
-            Future<?> update = startUpdateWaitingForTheRowLock(manager, tx2);
+            Future<?> update = startUpdateWaitingForTheRowLock(manager, tx, tx2);
 
             AtomicReference<Thread> rollbackThread = new AtomicReference<>();
             long start = System.nanoTime();
@@ -253,7 +275,7 @@ public class RollbackReleasesRowLocksTest {
             long tx = beginTransaction(manager, "tblspace1");
             executeUpdate(manager, "UPDATE tblspace1.t SET v=2 WHERE k=1", Collections.emptyList(), new TransactionContext(tx));
             long tx2 = beginTransaction(manager, "tblspace1");
-            Future<?> update = startUpdateWaitingForTheRowLock(manager, tx2);
+            Future<?> update = startUpdateWaitingForTheRowLock(manager, tx, tx2);
 
             AtomicReference<Thread> checkpointThread = new AtomicReference<>();
             Future<?> checkpoint = executor.submit(() -> {
@@ -261,7 +283,7 @@ public class RollbackReleasesRowLocksTest {
                 tableSpaceManager.checkpoint(false, false, false);
                 return null;
             });
-            awaitBlockedOn(checkpointThread, lock, false, checkpoint, "the checkpoint does not wait for the write lock");
+            awaitBlockedOn(checkpointThread, lock, checkpoint, "the checkpoint does not wait for the write lock");
 
             Future<?> rollback = executor.submit(() -> {
                 roolbackTransaction(manager, "tblspace1", tx);
