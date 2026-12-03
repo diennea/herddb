@@ -1087,10 +1087,21 @@ public class TableSpaceManager {
                     // Continue to check next transaction
                     continue;
                 }
-                // the completion is claimed: the schema changes of the transaction cannot change anymore
-                boolean exclusive = completionNeedsWriteLock(t);
                 String description = "forceRollback" + t.transactionId;
-                long lockStamp = exclusive ? acquireWriteLock(description) : acquireReadLock(description);
+                boolean exclusive = completionNeedsWriteLock(t, false);
+                long lockStamp;
+                if (exclusive) {
+                    lockStamp = acquireWriteLock(description);
+                } else {
+                    lockStamp = acquireReadLock(description);
+                    if (completionNeedsWriteLock(t, false)) {
+                        // see completeClaimedTransactionSync: possible only without the check of the
+                        // pending activities
+                        releaseReadLock(lockStamp, description);
+                        exclusive = true;
+                        lockStamp = acquireWriteLock(description);
+                    }
+                }
                 try {
                     forceTransactionRollback(t.transactionId);
                 } finally {
@@ -2942,20 +2953,47 @@ public class TableSpaceManager {
 
     /**
      * Tells whether the COMMIT or ROLLBACK of a transaction must run under the tablespace write lock:
-     * when the transaction has created or dropped tables or indexes. The apply of its ROLLBACK then
-     * disposes of the tables and indexes it created (also those it created and then dropped, which
-     * stay among its new ones), the apply of its COMMIT disposes of those it dropped, and both write
-     * the tablespace metadata. Every statement working on a table runs under the read lock and
+     * when its apply disposes of tables or indexes. That is the COMMIT of a transaction that dropped
+     * tables or indexes, which disposes of them, and the ROLLBACK of a transaction that created
+     * tables or indexes, which disposes of them (also of those it created and then dropped, which
+     * stay among its new ones). Every statement working on a table runs under the read lock and
      * updates every index registered on it, without looking at who created the index, so a disposal
      * under the read lock could close an index or a table under a running statement, after that
-     * statement had written its entry to the log; and every other writer of the tablespace metadata
-     * (DDL statements, checkpoints) holds the write lock.
+     * statement had written its entry to the log. Both completions also write the tablespace
+     * metadata and clear the plans cache when they dispose of something.
+     * <p>
+     * Every other completion keeps the read lock, as any COMMIT or ROLLBACK without schema changes:
+     * <ul>
+     * <li>the COMMIT of a transaction that only created tables or indexes disposes of nothing: it
+     * makes them visible to everybody (the statements of other transactions already update the
+     * indexes it created on existing tables) and writes the tablespace metadata, at its own position
+     * in the log, which no reader of the metadata depends on (a boot reads the metadata written by
+     * its checkpoint, and checkpoints run under the write lock);</li>
+     * <li>the ROLLBACK of a transaction that only dropped existing tables or indexes disposes of
+     * nothing: they stay registered as they were.</li>
+     * </ul>
+     * A COMMIT under the read lock that fails in the log is rolled back in memory (see
+     * {@link #applyRollbackAfterLogFailure}), which disposes of what the transaction created while
+     * only the read lock is held. That rollback happens only after a failure of the log, after which
+     * the tablespace is restarted from the log anyway: a statement updating an index created by that
+     * transaction on an existing table at that very moment may fail while applying an entry already
+     * written to the log, and the restart rebuilds its effect from the log.
      * <p>
      * The answer is stable once the caller owns the completion: no statement of the transaction can
-     * start after the claim, and none is still running once the claim is granted.
+     * start after the claim, and none is still running once the claim is granted. Without the check
+     * of the pending activities (herddb.tablespace.checkpendingtransactions=false) the claim does not
+     * wait for the running statements, so a DDL statement of the transaction may still be adding
+     * schema changes: the callers check again once they hold the read lock, see
+     * {@link #completeClaimedTransactionSync}.
+     *
+     * @param commit true for a COMMIT, false for a ROLLBACK
      */
-    private static boolean completionNeedsWriteLock(Transaction transaction) {
-        return transaction.hasSchemaChanges();
+    private static boolean completionNeedsWriteLock(Transaction transaction, boolean commit) {
+        return commit ? transaction.hasDroppedTablesOrIndexes() : transaction.hasNewTablesOrIndexes();
+    }
+
+    private static boolean isCommit(LogEntry entry) {
+        return entry.type == LogEntryType.COMMITTRANSACTION;
     }
 
     /**
@@ -2963,6 +3001,14 @@ public class TableSpaceManager {
      * completion the caller owns, see {@link #completeTransactionSync}. If the context holds no lock,
      * the write lock is taken when {@link #completionNeedsWriteLock} says so, the read lock otherwise,
      * and released before returning. If the context already holds the write lock it is used as it is.
+     * <p>
+     * When this method takes the read lock it checks {@link #completionNeedsWriteLock} again: the
+     * answer can change only without the check of the pending activities, when a DDL statement of the
+     * transaction still running when the completion was claimed has added schema changes while this
+     * thread was waiting for the lock. The read lock is then released and the write lock taken; the
+     * claim is kept meanwhile, and the thread holds no other tablespace lock, so this cannot deadlock.
+     * Under the write lock no statement can change the transaction anymore. A context that already
+     * held a lock before the claim excludes any DDL statement, so its answer cannot change.
      * <p>
      * A read lock held by the context cannot be upgraded (StampedLock offers that only to its single
      * holder, and waiting for the other readers while holding a read lock would deadlock with any
@@ -2974,14 +3020,25 @@ public class TableSpaceManager {
     private void completeClaimedTransactionSync(long txId, LogEntry entry, StatementEvaluationContext context, Object description)
             throws StatementExecutionException {
         Transaction transaction = transactions.get(txId);
-        boolean exclusive = completionNeedsWriteLock(transaction);
+        boolean commit = isCommit(entry);
+        boolean exclusive = completionNeedsWriteLock(transaction, commit);
         long lockStamp = 0;
         if (context.getTableSpaceLock() == 0) {
-            lockStamp = exclusive ? acquireWriteLock(description) : acquireReadLock(description);
+            if (exclusive) {
+                lockStamp = acquireWriteLock(description);
+            } else {
+                lockStamp = acquireReadLock(description);
+                if (completionNeedsWriteLock(transaction, commit)) {
+                    releaseReadLock(lockStamp, description);
+                    exclusive = true;
+                    lockStamp = acquireWriteLock(description);
+                }
+            }
         } else if (exclusive && !generalLock.isWriteLocked()) {
             transaction.releaseCompletionClaim();
             throw new StatementExecutionException("transaction " + txId + " in tablespace " + tableSpaceName + " created or dropped"
-                    + " tables or indexes: it must be committed or rolled back under the tablespace write lock, not under the read lock");
+                    + " tables or indexes: it must be " + (commit ? "committed" : "rolled back")
+                    + " under the tablespace write lock, not under the read lock");
         }
         try {
             completeTransactionSync(txId, entry);
@@ -3012,27 +3069,31 @@ public class TableSpaceManager {
      * completes), writes the entry and applies it on callbacksExecutor, see
      * {@link #completeTransactionAsync}.
      * <p>
-     * A transaction that created or dropped tables or indexes is instead completed under the write
-     * lock, on the calling thread, see {@link #completeClaimedTransactionSync}: the write lock must
-     * not be held while waiting for a thread of callbacksExecutor. Its pending activities are waited
-     * for, as for any transaction, before the lock is taken, so an open scanner of the transaction
-     * delays its COMMIT or ROLLBACK but never blocks the tablespace.
+     * A completion that disposes of tables or indexes (see {@link #completionNeedsWriteLock}) is
+     * instead run under the write lock, on the calling thread, see
+     * {@link #completeClaimedTransactionSync}: the write lock must not be held while waiting for a
+     * thread of callbacksExecutor. Its pending activities are waited for, as for any transaction,
+     * before the lock is taken, so an open scanner of the transaction delays its COMMIT or ROLLBACK
+     * but never blocks the tablespace. If the read lock taken here turns out not to be enough (see
+     * {@link #completeClaimedTransactionSync} for when that can happen) it is released and the
+     * completion goes the same synchronous way.
      */
     private CompletableFuture<StatementExecutionResult> completeTransaction(long txId, LogEntry entry, TransactionResult.OutcomeType outcome,
             Statement statement, StatementEvaluationContext context) throws StatementExecutionException {
         validateTransactionBeforeTxCommand(txId);
-        if (completionNeedsWriteLock(transactions.get(txId))) {
-            try {
-                completeClaimedTransactionSync(txId, entry, context, statement);
-            } catch (RuntimeException err) {
-                return Futures.exception(err);
-            }
-            return CompletableFuture.completedFuture(new TransactionResult(txId, outcome));
+        Transaction transaction = transactions.get(txId);
+        boolean commit = isCommit(entry);
+        if (completionNeedsWriteLock(transaction, commit)) {
+            return completeClaimedTransactionSyncAsFuture(txId, entry, outcome, statement, context);
         }
         long lockStamp = context.getTableSpaceLock();
         boolean lockAcquired = false;
         if (lockStamp == 0) {
             lockStamp = acquireReadLock(statement);
+            if (completionNeedsWriteLock(transaction, commit)) {
+                releaseReadLock(lockStamp, statement);
+                return completeClaimedTransactionSyncAsFuture(txId, entry, outcome, statement, context);
+            }
             context.setTableSpaceLock(lockStamp);
             lockAcquired = true;
         }
@@ -3054,6 +3115,16 @@ public class TableSpaceManager {
                     });
         }
         return res;
+    }
+
+    private CompletableFuture<StatementExecutionResult> completeClaimedTransactionSyncAsFuture(long txId, LogEntry entry,
+            TransactionResult.OutcomeType outcome, Statement statement, StatementEvaluationContext context) {
+        try {
+            completeClaimedTransactionSync(txId, entry, context, statement);
+        } catch (RuntimeException err) {
+            return Futures.exception(err);
+        }
+        return CompletableFuture.completedFuture(new TransactionResult(txId, outcome));
     }
 
     private void validateTransactionBeforeTxCommand(long txId) throws StatementExecutionException {

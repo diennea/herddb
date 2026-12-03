@@ -57,17 +57,19 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 /**
- * The COMMIT or ROLLBACK of a transaction that created or dropped tables or indexes disposes of
- * tables and indexes. Statements working on a table run under the tablespace read lock and update
- * every index registered on it, so the completion must wait for them, under the write lock: disposed
- * of under the read lock, an index could be closed under a running statement after the statement
- * had written its entry to the log (a BRIN index then fails with a NullPointerException, a HASH
- * index silently takes the write), and a table could lose its pages under a running UPDATE.
+ * The COMMIT of a transaction that dropped tables or indexes, and the ROLLBACK of a transaction that
+ * created tables or indexes, dispose of them. Statements working on a table run under the tablespace
+ * read lock and update every index registered on it, so such a completion must wait for them, under
+ * the write lock: disposed of under the read lock, an index could be closed under a running
+ * statement after the statement had written its entry to the log (a BRIN index then fails with a
+ * NullPointerException, a HASH index silently takes the write), and a table could lose its pages
+ * under a running UPDATE. The other completions dispose of nothing and keep the read lock: they do
+ * not wait for running statements.
  * <p>
  * Each test pauses a statement while it holds the tablespace read lock, then completes the
- * transaction from another thread; the completion must wait for the tablespace lock, and finish
- * once the statement has finished. The outcome is checked again after a restart, which replays the
- * log.
+ * transaction from another thread; the completion must either wait for the tablespace lock, and
+ * finish once the statement has finished, or complete while the statement is paused. The outcome is
+ * checked again after a restart, which replays the log.
  */
 public class SchemaChangeCompletionLockTest {
 
@@ -138,6 +140,20 @@ public class SchemaChangeCompletionLockTest {
      */
     private void assertCompletionWaitsForRunningStatement(DBManager manager, long tx, String sql, List<Object> parameters,
             Callable<?> completion) throws Exception {
+        assertCompletionWhileStatementRunning(manager, tx, sql, parameters, completion, "waiting for the tablespace lock");
+    }
+
+    /**
+     * As {@link #assertCompletionWaitsForRunningStatement}, but the completion must complete while
+     * the statement is paused: it runs under the read lock, as the statement.
+     */
+    private void assertCompletionDoesNotWaitForRunningStatement(DBManager manager, long tx, String sql, List<Object> parameters,
+            Callable<?> completion) throws Exception {
+        assertCompletionWhileStatementRunning(manager, tx, sql, parameters, completion, "completed");
+    }
+
+    private void assertCompletionWhileStatementRunning(DBManager manager, long tx, String sql, List<Object> parameters,
+            Callable<?> completion, String expectedState) throws Exception {
         TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
         AtomicReference<Thread> statementThread = new AtomicReference<>();
         AtomicReference<Thread> completionThread = new AtomicReference<>();
@@ -177,7 +193,7 @@ public class SchemaChangeCompletionLockTest {
         } finally {
             releaseStatement.countDown();
         }
-        assertEquals("waiting for the tablespace lock", stateWhileStatementRunning);
+        assertEquals(expectedState, stateWhileStatementRunning);
         statement.get(30, TimeUnit.SECONDS);
         completed.get(30, TimeUnit.SECONDS);
         SystemInstrumentation.clear();
@@ -212,14 +228,100 @@ public class SchemaChangeCompletionLockTest {
         }
     }
 
+    /**
+     * The COMMIT of a transaction that created an index disposes of nothing: it runs under the read
+     * lock. The statements of other transactions already update the new index.
+     */
     @Test
     public void commitOfCreateIndex() throws Exception {
         try (DBManager manager = startNewTableSpace()) {
             long tx = beginTransaction(manager, "tblspace1");
             execute(manager, "CREATE BRIN INDEX iv ON tblspace1.t(v)", Collections.emptyList(), new TransactionContext(tx));
+            assertCompletionDoesNotWaitForRunningStatement(manager, tx, "INSERT INTO tblspace1.t (k,v) values(2,2)", Collections.emptyList(),
+                    () -> {
+                        commitTransaction(manager, "tblspace1", tx);
+                        return null;
+                    });
+            assertTrue(indexExists(manager, "t", "iv"));
+            assertEquals(2, countRows(manager, "t"));
+            try (DataScanner scan = scan(manager, "SELECT k FROM tblspace1.t WHERE v=2", Collections.emptyList())) {
+                assertEquals(1, scan.consume().size());
+            }
+        }
+        try (DBManager manager = restart()) {
+            assertTrue(indexExists(manager, "t", "iv"));
+            assertEquals(2, countRows(manager, "t"));
+        }
+    }
+
+    /**
+     * The COMMIT of a transaction that created a table and loaded it disposes of nothing: it runs
+     * under the read lock, so a large load is not applied while every statement of the tablespace
+     * waits.
+     */
+    @Test
+    public void commitOfCreateTable() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            long tx = beginTransaction(manager, "tblspace1");
+            execute(manager, "CREATE TABLE tblspace1.x (k int primary key, v int)", Collections.emptyList(), new TransactionContext(tx));
+            execute(manager, "CREATE INDEX xv ON tblspace1.x(v)", Collections.emptyList(), new TransactionContext(tx));
+            for (int i = 0; i < 100; i++) {
+                executeUpdate(manager, "INSERT INTO tblspace1.x (k,v) values(?,?)", Arrays.asList(i, i), new TransactionContext(tx));
+            }
+            assertCompletionDoesNotWaitForRunningStatement(manager, tx, "INSERT INTO tblspace1.t (k,v) values(2,2)", Collections.emptyList(),
+                    () -> {
+                        commitTransaction(manager, "tblspace1", tx);
+                        return null;
+                    });
+            assertEquals(100, countRows(manager, "x"));
+            assertTrue(indexExists(manager, "x", "xv"));
+            assertEquals(2, countRows(manager, "t"));
+        }
+        try (DBManager manager = restart()) {
+            assertEquals(100, countRows(manager, "x"));
+            assertTrue(indexExists(manager, "x", "xv"));
+            assertEquals(2, countRows(manager, "t"));
+        }
+    }
+
+    /**
+     * A transaction that created a table and then dropped it: its COMMIT disposes of the table, so it
+     * runs under the write lock.
+     */
+    @Test
+    public void commitOfCreateAndDropTable() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            long tx = beginTransaction(manager, "tblspace1");
+            execute(manager, "CREATE TABLE tblspace1.x (k int primary key, v int)", Collections.emptyList(), new TransactionContext(tx));
+            executeUpdate(manager, "INSERT INTO tblspace1.x (k,v) values(1,1)", Collections.emptyList(), new TransactionContext(tx));
+            execute(manager, "DROP TABLE tblspace1.x", Collections.emptyList(), new TransactionContext(tx));
             assertCompletionWaitsForRunningStatement(manager, tx, "INSERT INTO tblspace1.t (k,v) values(2,2)", Collections.emptyList(),
                     () -> {
                         commitTransaction(manager, "tblspace1", tx);
+                        return null;
+                    });
+            assertNull(manager.getTableSpaceManager("tblspace1").getTableManager("x"));
+            assertEquals(2, countRows(manager, "t"));
+        }
+        try (DBManager manager = restart()) {
+            assertNull(manager.getTableSpaceManager("tblspace1").getTableManager("x"));
+            assertEquals(2, countRows(manager, "t"));
+        }
+    }
+
+    /**
+     * The ROLLBACK of a transaction that only dropped an existing index disposes of nothing: it runs
+     * under the read lock, and the index stays.
+     */
+    @Test
+    public void rollbackOfDropIndex() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            execute(manager, "CREATE BRIN INDEX iv ON tblspace1.t(v)", Collections.emptyList());
+            long tx = beginTransaction(manager, "tblspace1");
+            execute(manager, "DROP INDEX tblspace1.iv", Collections.emptyList(), new TransactionContext(tx));
+            assertCompletionDoesNotWaitForRunningStatement(manager, tx, "INSERT INTO tblspace1.t (k,v) values(2,2)", Collections.emptyList(),
+                    () -> {
+                        roolbackTransaction(manager, "tblspace1", tx);
                         return null;
                     });
             assertTrue(indexExists(manager, "t", "iv"));

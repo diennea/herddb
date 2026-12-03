@@ -55,6 +55,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.StampedLock;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 import org.junit.Rule;
@@ -260,9 +262,115 @@ public class RollbackLogFailureTest {
     }
 
     /**
-     * A transaction that created an index is committed under the tablespace write lock, on the calling
-     * thread: when the log fails the COMMIT, the transaction is rolled back in memory, which disposes
-     * of the index, and the write lock is released (the tablespace restarts, which needs it).
+     * Tells whether the tablespace write lock is held, as seen by the log when an entry is written.
+     */
+    private static boolean isTableSpaceWriteLocked(TableSpaceManager tableSpaceManager) {
+        try {
+            Field field = TableSpaceManager.class.getDeclaredField("generalLock");
+            field.setAccessible(true);
+            return ((StampedLock) field.get(tableSpaceManager)).isWriteLocked();
+        } catch (ReflectiveOperationException err) {
+            throw new IllegalStateException(err);
+        }
+    }
+
+    private static boolean hasIndex(TableSpaceManager tableSpaceManager, String table, String index) {
+        return tableSpaceManager.getIndexesOnTable(table) != null && tableSpaceManager.getIndexesOnTable(table).containsKey(index);
+    }
+
+    /**
+     * The ROLLBACK of a transaction that created an index disposes of it, so it is written and applied
+     * under the tablespace write lock, on the calling thread: when the log fails the ROLLBACK, the
+     * transaction is rolled back in memory under that same lock, which disposes of the index, and the
+     * write lock is released (the tablespace restarts, which needs it). Without the write lock, the
+     * disposal could close the index under a statement of another transaction updating it.
+     */
+    @Test
+    public void clientRollbackOfACreatedIndexFailingInTheLogDisposesOfTheIndexUnderTheWriteLock() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            TableSpaceManager failed = manager.getTableSpaceManager("tblspace1");
+            long tx = beginTransaction(manager, "tblspace1");
+            execute(manager, "CREATE BRIN INDEX iv ON tblspace1.t(v)", Collections.emptyList(), new TransactionContext(tx));
+
+            AtomicReference<Boolean> writeLocked = new AtomicReference<>();
+            commitLogManager.failAsyncOn = (entry) -> {
+                if (entry.type != LogEntryType.ROLLBACKTRANSACTION) {
+                    return false;
+                }
+                writeLocked.set(isTableSpaceWriteLocked(failed));
+                return true;
+            };
+            try {
+                roolbackTransaction(manager, "tblspace1", tx);
+                fail("the ROLLBACK must report the failure of the log");
+            } catch (StatementExecutionException expected) {
+                assertTrue(expected.toString(), expected.toString().contains("simulated asynchronous failure of the log"));
+            }
+            commitLogManager.failAsyncOn = (entry) -> false;
+
+            assertEquals("the ROLLBACK must be written under the tablespace write lock", Boolean.TRUE, writeLocked.get());
+            assertNull("the transaction must be gone", failed.getTransaction(tx));
+            assertFalse("the index must be gone", hasIndex(failed, "t", "iv"));
+            TableSpaceManager restarted = awaitRestartedFromTheLog(manager, failed);
+            assertFalse(hasIndex(restarted, "t", "iv"));
+            executeUpdate(manager, "UPDATE tblspace1.t set v=3 where k=1", Collections.emptyList());
+            assertEquals(Arrays.asList("1=3"), rows(manager));
+        }
+        try (DBManager manager = restart()) {
+            assertEquals(Arrays.asList("1=3"), rows(manager));
+            assertFalse(hasIndex(manager.getTableSpaceManager("tblspace1"), "t", "iv"));
+            assertTrue(manager.getTableSpaceManager("tblspace1").getTransactions().isEmpty());
+        }
+    }
+
+    /**
+     * The COMMIT of a transaction that dropped an index disposes of it, so it is written and applied
+     * under the tablespace write lock, on the calling thread: when the log fails the COMMIT, the
+     * transaction is rolled back in memory, which keeps the index, and the write lock is released.
+     */
+    @Test
+    public void clientCommitOfADroppedIndexFailingInTheLogKeepsTheIndexUnderTheWriteLock() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            execute(manager, "CREATE BRIN INDEX iv ON tblspace1.t(v)", Collections.emptyList());
+            TableSpaceManager failed = manager.getTableSpaceManager("tblspace1");
+            long tx = beginTransaction(manager, "tblspace1");
+            execute(manager, "DROP INDEX tblspace1.iv", Collections.emptyList(), new TransactionContext(tx));
+
+            AtomicReference<Boolean> writeLocked = new AtomicReference<>();
+            commitLogManager.failAsyncOn = (entry) -> {
+                if (entry.type != LogEntryType.COMMITTRANSACTION) {
+                    return false;
+                }
+                writeLocked.set(isTableSpaceWriteLocked(failed));
+                return true;
+            };
+            try {
+                commitTransaction(manager, "tblspace1", tx);
+                fail("the COMMIT must report the failure of the log");
+            } catch (StatementExecutionException expected) {
+                assertTrue(expected.toString(), expected.toString().contains("simulated asynchronous failure of the log"));
+            }
+            commitLogManager.failAsyncOn = (entry) -> false;
+
+            assertEquals("the COMMIT must be written under the tablespace write lock", Boolean.TRUE, writeLocked.get());
+            assertNull("the transaction must be gone", failed.getTransaction(tx));
+            assertTrue("the index must still be there", hasIndex(failed, "t", "iv"));
+            TableSpaceManager restarted = awaitRestartedFromTheLog(manager, failed);
+            assertTrue(hasIndex(restarted, "t", "iv"));
+            executeUpdate(manager, "UPDATE tblspace1.t set v=3 where k=1", Collections.emptyList());
+            assertEquals(Arrays.asList("1=3"), rows(manager));
+        }
+        try (DBManager manager = restart()) {
+            assertEquals(Arrays.asList("1=3"), rows(manager));
+            assertTrue(hasIndex(manager.getTableSpaceManager("tblspace1"), "t", "iv"));
+            assertTrue(manager.getTableSpaceManager("tblspace1").getTransactions().isEmpty());
+        }
+    }
+
+    /**
+     * The COMMIT of a transaction that only created an index disposes of nothing and runs under the
+     * read lock; when the log fails it, the transaction is rolled back in memory, which disposes of the
+     * index, and the tablespace restarts from the log.
      */
     @Test
     public void clientCommitOfACreatedIndexFailingInTheLogDisposesOfTheIndex() throws Exception {
@@ -281,9 +389,9 @@ public class RollbackLogFailureTest {
 
             TableSpaceManager failed = manager.getTableSpaceManager("tblspace1");
             assertNull("the transaction must be gone", failed.getTransaction(tx));
-            assertFalse("the index must be gone", failed.getIndexesOnTable("t") != null && failed.getIndexesOnTable("t").containsKey("iv"));
+            assertFalse("the index must be gone", hasIndex(failed, "t", "iv"));
             TableSpaceManager restarted = awaitRestartedFromTheLog(manager, failed);
-            assertFalse(restarted.getIndexesOnTable("t") != null && restarted.getIndexesOnTable("t").containsKey("iv"));
+            assertFalse(hasIndex(restarted, "t", "iv"));
             executeUpdate(manager, "UPDATE tblspace1.t set v=3 where k=1", Collections.emptyList());
             assertEquals(Arrays.asList("1=3"), rows(manager));
         }

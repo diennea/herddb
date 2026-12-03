@@ -739,6 +739,24 @@ public class Transaction {
     }
 
     /**
+     * Tells whether this transaction has created any table or index, including those it created and
+     * then dropped, which stay among its new ones. The apply of its ROLLBACK disposes of them.
+     */
+    public synchronized boolean hasNewTablesOrIndexes() {
+        return (newTables != null && !newTables.isEmpty())
+                || (newIndexes != null && !newIndexes.isEmpty());
+    }
+
+    /**
+     * Tells whether this transaction has dropped any table or index. The apply of its COMMIT
+     * disposes of them.
+     */
+    public synchronized boolean hasDroppedTablesOrIndexes() {
+        return (droppedTables != null && !droppedTables.isEmpty())
+                || (droppedIndexes != null && !droppedIndexes.isEmpty());
+    }
+
+    /**
      * Forgets a table that has been disposed of. The drop of a table by this transaction names the
      * table only, so once the table is gone a COMMIT would otherwise dispose of whatever table is
      * later created with the same name. If this transaction created the table (same uuid) it forgets
