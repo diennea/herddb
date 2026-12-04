@@ -301,11 +301,10 @@ public class JSQLParserPlanner extends AbstractSQLPlanner {
     }
 
     @Override
-    public TranslatedQuery translate(
+    protected TranslatedQuery translateQuery(
             String defaultTableSpace, String query, List<Object> parameters,
             boolean scan, boolean allowCache, boolean returnValues, int maxRows
     ) throws StatementExecutionException {
-        ensureDefaultTableSpaceBootedLocally(defaultTableSpace);
         if (parameters == null) {
             parameters = Collections.emptyList();
         }

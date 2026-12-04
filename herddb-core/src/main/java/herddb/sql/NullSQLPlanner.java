@@ -55,11 +55,10 @@ public class NullSQLPlanner extends AbstractSQLPlanner {
     }
 
     @Override
-    public TranslatedQuery translate(
+    protected TranslatedQuery translateQuery(
             String defaultTableSpace, String query, List<Object> parameters, boolean scan,
             boolean allowCache, boolean returnValues, int maxRows
     ) throws StatementExecutionException {
-        ensureDefaultTableSpaceBootedLocally(defaultTableSpace);
         throw new StatementExecutionException("SQL planner is disabled on this server (query was '" + query + "'");
     }
 
