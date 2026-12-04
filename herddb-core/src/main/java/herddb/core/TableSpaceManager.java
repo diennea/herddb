@@ -106,6 +106,7 @@ import herddb.sql.TranslatedQuery;
 import herddb.storage.DataStorageManager;
 import herddb.storage.DataStorageManagerException;
 import herddb.storage.FullTableScanConsumer;
+import herddb.storage.TableSpaceOwnershipLostException;
 import herddb.utils.Bytes;
 import herddb.utils.Futures;
 import herddb.utils.KeyValue;
@@ -281,7 +282,9 @@ public class TableSpaceManager {
             if (tableSpaceInfo.leaderId.equals(nodeId)) {
                 startAsLeader(tableSpaceInfo.expectedReplicaCount);
             } else {
-                // the leader changed while booting: this node is a follower now
+                // the leader changed while booting: this node is a follower now. In diskless-cluster
+                // mode initTablespace may have fenced the new leader if it booted first: it will fail
+                // on its next write to the shared storage and boot again, see failIfDataOwnershipLost
                 disklessFollower = isDisklessCluster();
                 startAsFollower();
                 if (disklessFollower) {
@@ -390,6 +393,15 @@ public class TableSpaceManager {
     }
 
     void apply(CommitLogResult position, LogEntry entry, boolean recovery) throws DataStorageManagerException, DDLException {
+        try {
+            applyEntry(position, entry, recovery);
+        } catch (RuntimeException err) {
+            failIfDataOwnershipLost(err);
+            throw err;
+        }
+    }
+
+    private void applyEntry(CommitLogResult position, LogEntry entry, boolean recovery) throws DataStorageManagerException, DDLException {
         if (!position.deferred || position.sync) {
             // this will wait for the write to be acknowledged by the log
             // it can throw LogNotAvailableException
@@ -989,6 +1001,7 @@ public class TableSpaceManager {
                     tableManager.checkpoint(false);
                 } catch (DataStorageManagerException ex) {
                     LOGGER.log(Level.SEVERE, "Bad error on table checkpoint", ex);
+                    failIfDataOwnershipLost(ex);
                 }
             }
         }
@@ -1299,6 +1312,28 @@ public class TableSpaceManager {
 
     void setFailed() {
         failed = true;
+    }
+
+    /**
+     * A write to the data storage failed. If the reason is that another node took the ownership of
+     * the data of the tablespace (only in diskless-cluster mode, where the data is shared) nothing can
+     * be persisted any more by this manager: whatever is not written yet, from the last checkpoint on,
+     * is only in the commit log. The tablespace is marked as failed so that the activator closes it
+     * and boots it again: if this node is still the leader the new boot takes the ownership back and
+     * recovers from the log, otherwise it starts as a follower.
+     */
+    private void failIfDataOwnershipLost(Throwable error) {
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            if (t instanceof TableSpaceOwnershipLostException) {
+                if (!failed) {
+                    LOGGER.log(Level.SEVERE, "Tablespace " + tableSpaceName + " on " + nodeId + " lost the ownership of its data,"
+                            + " it will be restarted: " + t.getMessage());
+                }
+                setFailed();
+                dbmanager.triggerActivator(ActivatorRunRequest.TABLESPACEMANAGEMENT);
+                return;
+            }
+        }
     }
 
     public boolean isFailed() {
@@ -2201,6 +2236,9 @@ public class TableSpaceManager {
                 }
             }
             return new TableSpaceCheckpoint(logSequenceNumber, checkpointsTableNameSequenceNumber);
+        } catch (RuntimeException err) {
+            failIfDataOwnershipLost(err);
+            throw err;
         } finally {
             long _stop = System.currentTimeMillis();
             LOGGER.log(Level.INFO, "{0} checkpoint finish {1} started ad {2}, finished at {3}, total time {4} ms",

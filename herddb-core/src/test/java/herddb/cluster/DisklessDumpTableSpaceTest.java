@@ -57,7 +57,8 @@ import org.junit.rules.TemporaryFolder;
 
 /**
  * A dump of a tablespace in diskless-cluster mode is served only by the leader, and a dump that
- * cannot start leaves the tablespace usable: a follower can still become the leader.
+ * cannot start leaves the tablespace usable: a follower can still become the leader, and a leader
+ * that lost the shared storage is still restarted.
  */
 public class DisklessDumpTableSpaceTest {
 
@@ -97,6 +98,17 @@ public class DisklessDumpTableSpaceTest {
             Thread.sleep(100);
         }
         throw new AssertionError("tablespace not booted on " + s.getNodeId() + " with leader=" + leader);
+    }
+
+    private static TableSpaceManager waitForRestartAsLeader(Server s, TableSpaceManager failed) throws Exception {
+        for (int i = 0; i < 600; i++) {
+            TableSpaceManager m = s.getManager().getTableSpaceManager(TableSpace.DEFAULT);
+            if (m != null && m != failed && m.isLeader() && !m.isFailed()) {
+                return m;
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("tablespace not restarted on " + s.getNodeId());
     }
 
     /**
@@ -167,6 +179,31 @@ public class DisklessDumpTableSpaceTest {
                     StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), TransactionContext.NO_TRANSACTION);
             waitForRole(server_2, true);
             assertEquals(1, dump(server_2).waitForRecords());
+        }
+    }
+
+    @Test
+    public void testFailedDumpDoesNotBlockTheRestartOfAFencedLeader() throws Exception {
+        try (Server server_1 = new Server(newServerConfiguration("server1"));
+             Server server_2 = new Server(newServerConfiguration("server2"))) {
+            server_1.start();
+            server_1.waitForStandaloneBoot();
+            TestUtils.execute(server_1.getManager(), "CREATE TABLE t1 (c int primary key)", Collections.emptyList());
+            TestUtils.executeUpdate(server_1.getManager(), "INSERT INTO t1 (c) values (1)", Collections.emptyList());
+            TableSpaceManager leader = server_1.getManager().getTableSpaceManager(TableSpace.DEFAULT);
+            server_2.start();
+            waitForRole(server_2, false);
+
+            // another node takes the shared storage, as a full boot of the tablespace does: the
+            // checkpoint at the beginning of the dump fails, and so does the dump
+            server_2.getManager().getDataStorageManager().initTablespace(leader.getTableSpaceUUID());
+            RecordingDumpReceiver failedDump = dump(server_1);
+            herddb.utils.TestUtils.expectThrows(ExecutionException.class, failedDump::waitForRecords);
+            assertTrue(leader.isFailed());
+
+            // the failed tablespace is restarted, and takes the storage back
+            waitForRestartAsLeader(server_1, leader);
+            assertEquals(1, dump(server_1).waitForRecords());
         }
     }
 }

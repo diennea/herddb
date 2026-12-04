@@ -39,6 +39,7 @@ import herddb.storage.DataStorageManager;
 import herddb.storage.DataStorageManagerException;
 import herddb.storage.FullTableScanConsumer;
 import herddb.storage.IndexStatus;
+import herddb.storage.TableSpaceOwnershipLostException;
 import herddb.storage.TableStatus;
 import herddb.utils.ByteArrayCursor;
 import herddb.utils.Bytes;
@@ -650,7 +651,9 @@ public class BookKeeperDataStorageManager extends DataStorageManager {
             Op opDelete = Op.delete(path, -1);
             List<OpResult> multi = zk.ensureZooKeeper().multi(Arrays.asList(opUpdateRoot, opDelete));
             updateRootZkNodeVersion(tableSpace, multi.get(0));
-        } catch (IOException | KeeperException err) {
+        } catch (KeeperException err) {
+            throw translateWriteError(tableSpace, err);
+        } catch (IOException err) {
             throw new DataStorageManagerException(err);
         } catch (InterruptedException err) {
             Thread.currentThread().interrupt();
@@ -675,7 +678,9 @@ public class BookKeeperDataStorageManager extends DataStorageManager {
             Op opUpdate = Op.setData(path, content, stat != null ? stat.getVersion() : -1);
             List<OpResult> multi = zk.ensureZooKeeper().multi(Arrays.asList(opUpdateRoot, opUpdate));
             updateRootZkNodeVersion(tableSpace, multi.get(0));
-        } catch (IOException | KeeperException err) {
+        } catch (KeeperException err) {
+            throw translateWriteError(tableSpace, err);
+        } catch (IOException err) {
             throw new DataStorageManagerException(err);
         } catch (InterruptedException err) {
             Thread.currentThread().interrupt();
@@ -694,12 +699,43 @@ public class BookKeeperDataStorageManager extends DataStorageManager {
             if (errorIfExists) {
                 throw new DataStorageManagerException(err);
             }
-        } catch (IOException | KeeperException err) {
+        } catch (KeeperException err) {
+            throw translateWriteError(tableSpace, err);
+        } catch (IOException err) {
             throw new DataStorageManagerException(err);
         } catch (InterruptedException err) {
             Thread.currentThread().interrupt();
             throw new DataStorageManagerException(err);
         }
+    }
+
+    /**
+     * Every write to the data of a tablespace is a ZooKeeper multi whose first operation updates the
+     * root znode of the tablespace, conditioned on the version of that znode seen by this node (see
+     * {@link #createUpdateTableSpaceRootOp}). If that operation fails with a bad version, another node
+     * has initialized the tablespace after this one and owns its data now.
+     */
+    private DataStorageManagerException translateWriteError(String tableSpace, KeeperException err) {
+        if (isTableSpaceRootVersionMismatch(err)) {
+            return new TableSpaceOwnershipLostException("Node " + nodeId + " is no longer the owner of the data of tablespace " + tableSpace
+                    + ": another node changed znode " + getTableSpaceZNode(tableSpace)
+                    + " after version " + tableSpaceZkNodeVersion.get(tableSpace), err);
+        }
+        return new DataStorageManagerException(err);
+    }
+
+    private static boolean isTableSpaceRootVersionMismatch(KeeperException err) {
+        if (!(err instanceof KeeperException.BadVersionException)) {
+            return false;
+        }
+        // the operation on the root znode is always the first one of the multi
+        List<OpResult> results = err.getResults();
+        if (results == null || results.isEmpty()) {
+            return false;
+        }
+        OpResult first = results.get(0);
+        return first instanceof OpResult.ErrorResult
+                && ((OpResult.ErrorResult) first).getErr() == KeeperException.Code.BADVERSION.intValue();
     }
 
     private Op createUpdateTableSpaceRootOp(String tableSpace) {
