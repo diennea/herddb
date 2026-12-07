@@ -233,8 +233,7 @@ public class CalcitePlanner extends AbstractSQLPlanner {
     }
 
     @Override
-    public TranslatedQuery translate(String defaultTableSpace, String query, List<Object> parameters, boolean scan, boolean allowCache, boolean returnValues, int maxRows) throws StatementExecutionException {
-        ensureDefaultTableSpaceBootedLocally(defaultTableSpace);
+    protected TranslatedQuery translateQuery(String defaultTableSpace, String query, List<Object> parameters, boolean scan, boolean allowCache, boolean returnValues, int maxRows) throws StatementExecutionException {
         /* Strips out leading comments */
         int idx = SQLUtils.findQueryStart(query);
         if (idx != -1) {

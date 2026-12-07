@@ -51,9 +51,37 @@ public abstract class AbstractSQLPlanner {
 
     public abstract long getCacheSize();
 
-    public abstract TranslatedQuery translate(String defaultTableSpace, String query, List<Object> parameters, boolean scan, boolean allowCache, boolean returnValues, int maxRows) throws StatementExecutionException;
+    public final TranslatedQuery translate(String defaultTableSpace, String query, List<Object> parameters, boolean scan, boolean allowCache, boolean returnValues, int maxRows) throws StatementExecutionException {
+        ensureDefaultTableSpaceBootedLocally(defaultTableSpace);
+        try {
+            return translateQuery(defaultTableSpace, query, parameters, scan, allowCache, returnValues, maxRows);
+        } catch (NotLeaderException err) {
+            throw err;
+        } catch (RuntimeException err) {
+            // A follower in diskless-cluster mode knows only the system tables of the tablespace, so
+            // planning a statement that refers to a user table fails on it: tell the client to go to
+            // the leader instead of reporting the table as missing. The statements that a follower
+            // can execute anyway (such as CREATE, ALTER and DROP TABLESPACE, see DBManager.executeStatementAsync)
+            // refer to no table and are planned as usual. Without leadership enforcement the error is
+            // reported as it is.
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager(defaultTableSpace);
+            if (manager.isErrorIfNotLeader() && tableSpaceManager != null && tableSpaceManager.isDisklessFollower()) {
+                NotLeaderException notLeader = new NotLeaderException("node " + manager.getNodeId() + " is not leader for tableSpace " + defaultTableSpace
+                        + ", it cannot plan the statement: " + err.getMessage());
+                notLeader.addSuppressed(err);
+                throw notLeader;
+            }
+            throw err;
+        }
+    }
 
-    protected final void ensureDefaultTableSpaceBootedLocally(String defaultTableSpace) {
+    /**
+     * Plans a statement, see {@link #translate}, which checks first that the default tablespace is
+     * booted on this node.
+     */
+    protected abstract TranslatedQuery translateQuery(String defaultTableSpace, String query, List<Object> parameters, boolean scan, boolean allowCache, boolean returnValues, int maxRows) throws StatementExecutionException;
+
+    private void ensureDefaultTableSpaceBootedLocally(String defaultTableSpace) {
         TableSpaceManager tableSpaceManager = getTableSpaceManager(defaultTableSpace);
         if (tableSpaceManager == null) {
             throw new NotLeaderException("tablespace " + defaultTableSpace + " not available here (at server " + manager.getNodeId() + ")");

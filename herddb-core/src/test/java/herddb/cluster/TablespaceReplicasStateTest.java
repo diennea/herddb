@@ -22,10 +22,12 @@ package herddb.cluster;
 
 import static herddb.core.TestUtils.newServerConfigurationWithAutoPort;
 import static herddb.core.TestUtils.scan;
-import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertThat;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import herddb.core.TableSpaceManager;
 import herddb.model.ColumnTypes;
 import herddb.model.DataScanner;
 import herddb.model.StatementEvaluationContext;
@@ -36,15 +38,12 @@ import herddb.model.commands.AlterTableSpaceStatement;
 import herddb.model.commands.CreateTableStatement;
 import herddb.server.Server;
 import herddb.server.ServerConfiguration;
-import herddb.storage.DataStorageManagerException;
 import herddb.utils.DataAccessor;
-import herddb.utils.TestUtils;
 import herddb.utils.ZKTestEnv;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
-import org.apache.zookeeper.KeeperException;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -253,14 +252,23 @@ public class TablespaceReplicasStateTest {
                     }
                 }
 
-                // the TableSpaceManager for a follower must not be able to perform a checkpoint
-                DataStorageManagerException err = TestUtils.expectThrows(DataStorageManagerException.class,
-                        () -> {
-                            server_1.getManager().getTableSpaceManager(TableSpace.DEFAULT).checkpoint(true, false, false);
-                        });
-                // ZooKeeper BadVersionException is expected because
-                // server1 is not holding the expected version of znode metdata
-                assertThat(err.getCause(), instanceOf(KeeperException.BadVersionException.class));
+                // wait for the follower TableSpaceManager of server1, not the leader one being stopped
+                TableSpaceManager follower = null;
+                for (int i = 0; i < 600; i++) {
+                    follower = server_1.getManager().getTableSpaceManager(TableSpace.DEFAULT);
+                    if (follower != null && !follower.isLeader()) {
+                        break;
+                    }
+                    Thread.sleep(100);
+                }
+                assertNotNull(follower);
+                assertFalse(follower.isLeader());
+
+                // in diskless-cluster mode a follower never writes the shared storage: its checkpoint
+                // is skipped, and whatever the order in which the two nodes booted the tablespace, the
+                // leader is still the owner of the storage and can checkpoint
+                assertNull(follower.checkpoint(true, false, false));
+                assertNotNull(server_2.getManager().getTableSpaceManager(TableSpace.DEFAULT).checkpoint(true, false, false));
 
             }
         }

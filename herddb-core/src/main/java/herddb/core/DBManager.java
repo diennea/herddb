@@ -636,6 +636,9 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
                 manager.start();
                 LOGGER.log(Level.INFO, "Boot success tablespace {0} on {1}, uuid {2}, time {3} ms leader:{4}", new Object[]{tableSpaceName, nodeId, tableSpace.uuid, (System.currentTimeMillis() - _start) + "", manager.isLeader()});
                 tablesSpaces.put(tableSpaceName, manager);
+                // the plans and the schema of the planner may refer to a previous manager of this
+                // tablespace, or know nothing of its tables
+                planner.clearCache();
                 if (serverConfiguration.getBoolean(ServerConfiguration.PROPERTY_JMX_ENABLE, ServerConfiguration.PROPERTY_JMX_ENABLE_DEFAULT)) {
                     JMXUtils.registerTableSpaceManagerStatsMXBean(tableSpaceName, manager.getStats());
                 }
@@ -747,7 +750,11 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
             if (transactionContext.transactionId > 0) {
                 return Futures.exception(new StatementExecutionException("TABLESPACECONSISTENCYCHECK cannot be issue inside a transaction"));
             }
-            return  CompletableFuture.completedFuture(createTableSpaceCheckSum((TableSpaceConsistencyCheckStatement) statement));
+            try {
+                return CompletableFuture.completedFuture(createTableSpaceCheckSum((TableSpaceConsistencyCheckStatement) statement));
+            } catch (StatementExecutionException err) {
+                return Futures.exception(err);
+            }
         }
         TableSpaceManager manager = tablesSpaces.get(tableSpace);
         if (manager == null) {
@@ -1038,6 +1045,13 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
             resp = PduCodec.ErrorResponse.write(message.messageId, "tableSpace " + tableSpace + " not booted here");
             channel.sendReplyMessage(message.messageId, resp);
             return;
+        } else if (errorIfNotLeader && manager.isDisklessFollower()) {
+            // a follower in diskless-cluster mode does not have the data of the tablespace, only the
+            // leader can dump it: the client receives a not-leader error and no dump is started. In
+            // the other modes a follower has its own copy of the data and serves the dump
+            resp = PduCodec.ErrorResponse.writeNotLeaderError(message.messageId, "node " + nodeId + " is not leader for tableSpace " + tableSpace);
+            channel.sendReplyMessage(message.messageId, resp);
+            return;
         } else {
             resp = PduCodec.AckResponse.write(message.messageId);
             channel.sendReplyMessage(message.messageId, resp);
@@ -1045,7 +1059,22 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
         try {
             manager.dumpTableSpace(dumpId, channel, fetchSize, includeLog);
         } catch (Exception error) {
-            LOGGER.log(Level.SEVERE, "error on dump", error);
+            LOGGER.log(Level.SEVERE, "error on dump " + dumpId + " of tablespace " + tableSpace, error);
+            // the client already received the ACK and waits for the dump: tell it that the dump failed
+            sendDumpError(tableSpace, dumpId, channel);
+        }
+    }
+
+    private static void sendDumpError(String tableSpace, String dumpId, Channel channel) {
+        long id = channel.generateRequestId();
+        try (Pdu response = channel.sendMessageWithPduReply(id, PduCodec.TablespaceDumpData.write(
+                id, tableSpace, dumpId, "error", null, 0, 0, 0, null, null), 10000)) {
+            // nothing to check, the client gives up the dump in any case
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            LOGGER.log(Level.SEVERE, "cannot notify the failure of dump " + dumpId + " to " + channel, error);
+        } catch (Exception error) {
+            LOGGER.log(Level.SEVERE, "cannot notify the failure of dump " + dumpId + " to " + channel, error);
         }
     }
 
@@ -1068,6 +1097,16 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
     public DataConsistencyStatementResult createTableSpaceCheckSum(TableSpaceConsistencyCheckStatement tableSpaceConsistencyCheckStatement) {
         TableSpaceManager manager = tablesSpaces.get(tableSpaceConsistencyCheckStatement.getTableSpace());
         String tableSpace = tableSpaceConsistencyCheckStatement.getTableSpace();
+        if (manager == null) {
+            throw new NotLeaderException("No such tableSpace " + tableSpace + " here (at " + nodeId + "), it cannot be checked");
+        }
+        if (errorIfNotLeader && manager.isDisklessFollower()) {
+            // a follower in diskless-cluster mode does not load the data of the tablespace, it knows only
+            // its system tables: checking it would check nothing and report success. The client is sent
+            // to the leader instead. In the other modes a follower checks its own copy of the data
+            throw new NotLeaderException("node " + nodeId + " is not leader for tableSpace " + tableSpace
+                    + ", it has no data to check");
+        }
         List<Table> tables = manager.getAllCommittedTables();
         long _start = System.currentTimeMillis();
         for (Table table : tables) {
@@ -1437,6 +1476,8 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
             LOGGER.log(Level.SEVERE, "node " + nodeId + " cannot close for reboot tablespace " + tableSpace, err);
         }
         tablesSpaces.remove(tableSpace);
+        // the plans and the schema of the planner refer to the tables of the closed manager
+        planner.clearCache();
         if (uuid != null) {
             metadataStorageManager.updateTableSpaceReplicaState(
                     TableSpaceReplicaState
