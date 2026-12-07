@@ -1,0 +1,84 @@
+/*
+ Licensed to Diennea S.r.l. under one
+ or more contributor license agreements. See the NOTICE file
+ distributed with this work for additional information
+ regarding copyright ownership. Diennea S.r.l. licenses this file
+ to you under the Apache License, Version 2.0 (the
+ "License"); you may not use this file except in compliance
+ with the License.  You may obtain a copy of the License at
+
+ http://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing,
+ software distributed under the License is distributed on an
+ "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ KIND, either express or implied.  See the License for the
+ specific language governing permissions and limitations
+ under the License.
+
+ */
+
+package herddb.core;
+
+import herddb.file.FileDataStorageManager;
+import herddb.index.KeyToPageIndex;
+import herddb.log.LogSequenceNumber;
+import herddb.model.Table;
+import herddb.storage.DataStorageManagerException;
+import java.nio.file.Path;
+import java.util.Collection;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * A file data storage manager whose operations can be made to fail on demand, to test how the
+ * engine reacts to storage failures.
+ */
+public class FailureInjectingDataStorageManager extends FileDataStorageManager {
+
+    /**
+     * While true, loading the tables of a tablespace throws an unchecked exception, so that its boot
+     * fails.
+     */
+    public volatile boolean failLoadTables;
+    public final AtomicInteger loadTablesFailures = new AtomicInteger();
+
+    /**
+     * While true, releasing the primary key index of a table throws, so that closing the table fails.
+     */
+    public volatile boolean failReleaseKeyToPageMap;
+
+    /**
+     * The uuid of the tablespace whose checkpoint sequence number cannot be written, or null.
+     */
+    public volatile String failCheckpointOf;
+
+    public FailureInjectingDataStorageManager(Path baseDirectory) {
+        super(baseDirectory);
+    }
+
+    @Override
+    public List<Table> loadTables(LogSequenceNumber sequenceNumber, String tableSpace) throws DataStorageManagerException {
+        if (failLoadTables) {
+            loadTablesFailures.incrementAndGet();
+            throw new IllegalStateException("simulated unchecked failure while loading the tables of " + tableSpace);
+        }
+        return super.loadTables(sequenceNumber, tableSpace);
+    }
+
+    @Override
+    public Collection<PostCheckpointAction> writeCheckpointSequenceNumber(String tableSpace, LogSequenceNumber sequenceNumber) throws DataStorageManagerException {
+        if (tableSpace.equals(failCheckpointOf)) {
+            throw new DataStorageManagerException("simulated failure writing the checkpoint of " + tableSpace);
+        }
+        return super.writeCheckpointSequenceNumber(tableSpace, sequenceNumber);
+    }
+
+    @Override
+    public void releaseKeyToPageMap(String tablespace, String name, KeyToPageIndex keyToPage) {
+        if (failReleaseKeyToPageMap) {
+            throw new IllegalStateException("simulated failure releasing the primary key index of " + name);
+        }
+        super.releaseKeyToPageMap(tablespace, name, keyToPage);
+    }
+}

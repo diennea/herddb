@@ -140,6 +140,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.StampedLock;
 import java.util.function.BiConsumer;
@@ -199,7 +200,7 @@ public class TableSpaceManager {
     private volatile boolean recoveryInProgress;
     private volatile boolean leader;
     private volatile boolean closed;
-    private volatile boolean failed;
+    private final AtomicBoolean failed = new AtomicBoolean();
     private LogSequenceNumber actualLogSequenceNumber;
 
     // only for tests
@@ -294,6 +295,20 @@ public class TableSpaceManager {
             throw new HerdDBInternalException("Cannot run recovery twice");
         }
         recoveryInProgress = true;
+        try {
+            recoverFromCheckpoint();
+        } finally {
+            // a failed recovery leaves this manager unusable, it is closed and never published (see
+            // DBManager.handleTableSpace): there is nothing left for the flag to protect
+            recoveryInProgress = false;
+        }
+        if (!LogSequenceNumber.START_OF_TIME.equals(actualLogSequenceNumber)) {
+            LOGGER.log(Level.INFO, "Recovery finished for {0} seqNum {1}", new Object[]{tableSpaceName, actualLogSequenceNumber});
+            checkpoint(false, false, false);
+        }
+    }
+
+    private void recoverFromCheckpoint() throws DataStorageManagerException, LogNotAvailableException, MetadataStorageManagerException {
         LogSequenceNumber logSequenceNumber = dataStorageManager.getLastcheckpointSequenceNumber(tableSpaceUUID);
         actualLogSequenceNumber = logSequenceNumber;
         LOGGER.log(Level.INFO, "{0} recover {1}, logSequenceNumber from DataStorage: {2}", new Object[]{nodeId, tableSpaceName, logSequenceNumber});
@@ -358,12 +373,6 @@ public class TableSpaceManager {
                 log.recovery(actualLogSequenceNumber, new ApplyEntryOnRecovery(), false);
             }
         }
-        recoveryInProgress = false;
-        if (!LogSequenceNumber.START_OF_TIME.equals(actualLogSequenceNumber)) {
-            LOGGER.log(Level.INFO, "Recovery finished for {0} seqNum {1}", new Object[]{tableSpaceName, actualLogSequenceNumber});
-            checkpoint(false, false, false);
-        }
-
     }
 
     void recoverForLeadership() throws DataStorageManagerException, LogNotAvailableException {
@@ -371,11 +380,15 @@ public class TableSpaceManager {
             throw new HerdDBInternalException("Cannot run recovery twice");
         }
         recoveryInProgress = true;
-        actualLogSequenceNumber = log.getLastSequenceNumber();
-        LOGGER.log(Level.INFO, "recovering tablespace {0} log from sequence number {1}, with fencing", new Object[]{tableSpaceName, actualLogSequenceNumber});
-        log.recovery(actualLogSequenceNumber, new ApplyEntryOnRecovery(), true);
-        LOGGER.log(Level.INFO, "Recovery (with fencing) finished for {0}", tableSpaceName);
-        recoveryInProgress = false;
+        try {
+            actualLogSequenceNumber = log.getLastSequenceNumber();
+            LOGGER.log(Level.INFO, "recovering tablespace {0} log from sequence number {1}, with fencing", new Object[]{tableSpaceName, actualLogSequenceNumber});
+            log.recovery(actualLogSequenceNumber, new ApplyEntryOnRecovery(), true);
+            LOGGER.log(Level.INFO, "Recovery (with fencing) finished for {0}", tableSpaceName);
+        } finally {
+            // see recover()
+            recoveryInProgress = false;
+        }
     }
 
     void apply(CommitLogResult position, LogEntry entry, boolean recovery) throws DataStorageManagerException, DDLException {
@@ -1304,6 +1317,11 @@ public class TableSpaceManager {
     }
 
     void runLocalTableCheckPoints() {
+        if (isFailed()) {
+            // FINE: this runs at every pass of the activator while the tablespace stays failed
+            LOGGER.log(Level.FINE, "Local table checkpoints of tablespace {0} skipped: the tablespace is failed", tableSpaceName);
+            return;
+        }
         Set<String> tablesToDo = new HashSet<>(tablesNeedingCheckPoint);
         tablesNeedingCheckPoint.clear();
         for (String table : tablesToDo) {
@@ -1313,7 +1331,14 @@ public class TableSpaceManager {
                 try {
                     tableManager.checkpoint(false);
                 } catch (DataStorageManagerException ex) {
-                    LOGGER.log(Level.SEVERE, "Bad error on table checkpoint", ex);
+                    if (isFailed()) {
+                        // failed by this checkpoint, or meanwhile: the failure has already been
+                        // reported, when the tablespace was marked as failed
+                        LOGGER.log(Level.WARNING, "checkpoint of table {0}.{1} failed, the tablespace is failed: {2}",
+                                new Object[]{tableSpaceName, table, ex.toString()});
+                    } else {
+                        LOGGER.log(Level.SEVERE, "Bad error on table checkpoint", ex);
+                    }
                 }
             }
         }
@@ -1418,10 +1443,20 @@ public class TableSpaceManager {
             log.attachCommitLogListener(logDumpReceiver);
         }
 
-        checkpoint = checkpoint(true /* compact records*/, true, true /* already locked */);
-        LOGGER.log(Level.INFO, "Created checkpoint at {}", checkpoint);
-        if (checkpoint == null) {
-            throw new DataStorageManagerException("failed to create a checkpoint, check logs for the reason");
+        try {
+            checkpoint = checkpoint(true /* compact records*/, true, true /* already locked */);
+            LOGGER.log(Level.INFO, "Created checkpoint at {}", checkpoint);
+            if (checkpoint == null) {
+                throw new DataStorageManagerException("failed to create a checkpoint, check logs for the reason");
+            }
+        } catch (RuntimeException err) {
+            // DataStorageManagerException and LogNotAvailableException included: nothing has been sent
+            // yet, give back what has been taken above
+            if (includeLog) {
+                log.removeCommitLogListener(logDumpReceiver);
+            }
+            releaseWriteLock(lockStamp, "senddump");
+            throw err;
         }
 
         /* Downgrade lock */
@@ -1587,6 +1622,10 @@ public class TableSpaceManager {
                             try {
                                 apply(new CommitLogResult(num, false, true), u, false);
                             } catch (Throwable t) {
+                                // marked as failed before the read lock is released: a checkpoint
+                                // waiting for the write lock must find this tablespace failed, it
+                                // would persist a state that lacks the entry
+                                setFailed("the follower cannot apply the entry at " + num, t);
                                 throw new RuntimeException(t);
                             }
                             return !isLeader() && !closed;
@@ -1596,8 +1635,7 @@ public class TableSpaceManager {
                     }
                 }
             } catch (Throwable t) {
-                LOGGER.log(Level.SEVERE, "follower error " + tableSpaceName, t);
-                setFailed();
+                setFailed("follower error", t);
             } finally {
                 running.countDown();
             }
@@ -1610,15 +1648,28 @@ public class TableSpaceManager {
         }
     }
 
-    void setFailed() {
-        failed = true;
+    /**
+     * Marks this tablespace as failed: its memory can no longer be trusted to match the log and the
+     * data storage. The activator is woken up to stop it and, if its log can be replayed, to start it
+     * again from the last checkpoint and the log. Once failed, a tablespace never writes a
+     * checkpoint. This is the single entry point for every failure; the reason is logged once, at
+     * the first failure.
+     *
+     * @param reason what failed, for the log
+     * @param cause the error, or null
+     */
+    public void setFailed(String reason, Throwable cause) {
+        if (failed.compareAndSet(false, true)) {
+            LOGGER.log(Level.SEVERE, "tablespace " + tableSpaceName + " on " + nodeId + " marked as failed: " + reason, cause);
+        }
+        dbmanager.triggerActivator(ActivatorRunRequest.FULL);
     }
 
     public boolean isFailed() {
         if (virtual) {
             return false;
         }
-        return failed || log.isFailed();
+        return failed.get() || log.isFailed();
     }
 
     private void startAsFollower() throws DataStorageManagerException, LogNotAvailableException {
@@ -1785,11 +1836,8 @@ public class TableSpaceManager {
         if (closed || log.isClosed() || log.isFailed()) {
             return;
         }
-        LOGGER.log(Level.SEVERE, "tablespace {0}: the completion of transaction {1} failed in the log but the log has not failed;"
-                + " the transaction has been rolled back in memory, marking the tablespace as failed so that it is restarted"
-                + " from the log", new Object[]{tableSpaceName, txId});
-        setFailed();
-        dbmanager.triggerActivator(ActivatorRunRequest.FULL);
+        setFailed("the completion of transaction " + txId + " failed in the log but the log has not failed;"
+                + " the transaction has been rolled back in memory, the tablespace must be restarted from the log", null);
     }
 
     /**
@@ -2865,26 +2913,65 @@ public class TableSpaceManager {
                 LOGGER.log(Level.SEVERE, "Cannot wait for FollowerThread to stop", err);
             }
         }
+        // every step is independent: one table or index failing to close must neither leave the
+        // others open nor skip the close of the log
+        Throwable error = null;
         if (!virtual) {
             long lockStamp = acquireWriteLock("closeTablespace");
             try {
                 for (Map.Entry<String, AbstractTableManager> table : tables.entrySet()) {
-                    if (useJmx) {
-                        JMXUtils.unregisterTableManagerStatsMXBean(tableSpaceName, table.getKey());
+                    try {
+                        if (useJmx) {
+                            JMXUtils.unregisterTableManagerStatsMXBean(tableSpaceName, table.getKey());
+                        }
+                        table.getValue().close();
+                    } catch (Throwable t) {
+                        LOGGER.log(Level.SEVERE, "tablespace " + tableSpaceName + ": cannot close table " + table.getKey(), t);
+                        error = addCloseError(error, t);
                     }
-                    table.getValue().close();
                 }
                 for (AbstractIndexManager index : indexes.values()) {
-                    index.close();
+                    try {
+                        index.close();
+                    } catch (Throwable t) {
+                        LOGGER.log(Level.SEVERE, "tablespace " + tableSpaceName + ": cannot close index " + index.getIndexName(), t);
+                        error = addCloseError(error, t);
+                    }
                 }
-                log.close();
+                try {
+                    log.close();
+                } catch (Throwable t) {
+                    LOGGER.log(Level.SEVERE, "tablespace " + tableSpaceName + ": cannot close the log", t);
+                    error = addCloseError(error, t);
+                }
             } finally {
                 releaseWriteLock(lockStamp, "closeTablespace");
             }
         }
         if (useJmx) {
-            JMXUtils.unregisterTableSpaceManagerStatsMXBean(tableSpaceName);
+            try {
+                JMXUtils.unregisterTableSpaceManagerStatsMXBean(tableSpaceName);
+            } catch (Throwable t) {
+                LOGGER.log(Level.SEVERE, "tablespace " + tableSpaceName + ": cannot unregister its JMX bean", t);
+                error = addCloseError(error, t);
+            }
         }
+        if (error instanceof RuntimeException) {
+            // LogNotAvailableException included
+            throw (RuntimeException) error;
+        } else if (error instanceof Error) {
+            throw (Error) error;
+        } else if (error != null) {
+            throw new LogNotAvailableException(error);
+        }
+    }
+
+    private static Throwable addCloseError(Throwable first, Throwable next) {
+        if (first == null) {
+            return next;
+        }
+        first.addSuppressed(next);
+        return first;
     }
 
     public boolean isClosed() {
@@ -2955,6 +3042,9 @@ public class TableSpaceManager {
             LOGGER.log(Level.INFO, "Checkpoint for tablespace {0} skipped. Recovery is still in progress", tableSpaceName);
             return null;
         }
+        // a failed tablespace must never write a checkpoint: its memory may lack entries that are in
+        // the log, and the checkpoint would let the log be trimmed
+        refuseCheckpointIfFailed();
 
         long _start = System.currentTimeMillis();
         LogSequenceNumber logSequenceNumber = null;
@@ -2969,6 +3059,9 @@ public class TableSpaceManager {
                 lockStamp = acquireWriteLock("checkpoint");
             }
             try {
+                // checked again under the lock: a statement holding the read lock may have failed the
+                // tablespace while this checkpoint was waiting
+                refuseCheckpointIfFailed();
                 logSequenceNumber = log.getLastSequenceNumber();
 
                 if (logSequenceNumber.isStartOfTime()) {
@@ -3009,6 +3102,9 @@ public class TableSpaceManager {
                     }
                 }
 
+                // a page flushed by another thread may have failed meanwhile
+                refuseCheckpointIfFailed();
+
                 // we are sure that all data as been flushed. upon recovery we will replay the log starting from this position
                 actions.addAll(dataStorageManager.writeCheckpointSequenceNumber(tableSpaceUUID, logSequenceNumber));
 
@@ -3037,6 +3133,12 @@ public class TableSpaceManager {
             LOGGER.log(Level.INFO, "{0} checkpoint finish {1} started ad {2}, finished at {3}, total time {4} ms",
                     new Object[]{nodeId, tableSpaceName, logSequenceNumber, _logSequenceNumber, Long.toString(_stop - _start)});
             checkpointTimeStats.registerSuccessfulEvent(_stop, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void refuseCheckpointIfFailed() throws DataStorageManagerException {
+        if (isFailed()) {
+            throw new DataStorageManagerException("tablespace " + tableSpaceName + " is failed, checkpoint refused");
         }
     }
 

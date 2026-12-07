@@ -631,7 +631,19 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
             LOGGER.log(Level.INFO, "Booting tablespace {0} on {1}, uuid {2}", new Object[]{tableSpaceName, nodeId, tableSpace.uuid});
             long _start = System.currentTimeMillis();
             CommitLog commitLog = commitLogManager.createCommitLog(tableSpace.uuid, tableSpace.name, nodeId);
-            TableSpaceManager manager = new TableSpaceManager(nodeId, tableSpaceName, tableSpace.uuid, tableSpace.expectedReplicaCount, metadataStorageManager, dataStorageManager, commitLog, this, false);
+            TableSpaceManager manager;
+            try {
+                manager = new TableSpaceManager(nodeId, tableSpaceName, tableSpace.uuid, tableSpace.expectedReplicaCount, metadataStorageManager, dataStorageManager, commitLog, this, false);
+            } catch (Throwable t) {
+                LOGGER.log(Level.SEVERE, "Error creating the manager of tablespace " + tableSpaceName + " on " + nodeId, t);
+                try {
+                    commitLog.close();
+                } catch (Throwable t2) {
+                    LOGGER.log(Level.SEVERE, "Cannot close the commit log of tablespace " + tableSpaceName, t2);
+                    t.addSuppressed(t2);
+                }
+                throw t;
+            }
             try {
                 manager.start();
                 LOGGER.log(Level.INFO, "Boot success tablespace {0} on {1}, uuid {2}, time {3} ms leader:{4}", new Object[]{tableSpaceName, nodeId, tableSpace.uuid, (System.currentTimeMillis() - _start) + "", manager.isLeader()});
@@ -639,7 +651,9 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
                 if (serverConfiguration.getBoolean(ServerConfiguration.PROPERTY_JMX_ENABLE, ServerConfiguration.PROPERTY_JMX_ENABLE_DEFAULT)) {
                     JMXUtils.registerTableSpaceManagerStatsMXBean(tableSpaceName, manager.getStats());
                 }
-            } catch (DataStorageManagerException | LogNotAvailableException | MetadataStorageManagerException | DDLException t) {
+            } catch (Throwable t) {
+                // any failure, unchecked ones included: the boot is attempted again at every pass of the
+                // activator, so a manager left open here would leak its commit log and its tables each time
                 LOGGER.log(Level.SEVERE, "Error Booting tablespace {0} on {1}", new Object[]{tableSpaceName, nodeId});
                 LOGGER.log(Level.SEVERE, "Error", t);
                 tablesSpaces.remove(tableSpaceName);
@@ -959,9 +973,53 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
         }
     }
 
+    /**
+     * Checkpoints every tablespace running on this node, except the failed ones, which must never
+     * write a checkpoint. A tablespace failing to checkpoint does not stop the others: the first
+     * error is rethrown at the end, with the following ones suppressed.
+     */
     public void checkpoint() throws DataStorageManagerException, LogNotAvailableException {
+        Throwable error = null;
         for (TableSpaceManager man : tablesSpaces.values()) {
-            man.checkpoint(false, false, false);
+            if (man.isFailed()) {
+                LOGGER.log(Level.WARNING, "checkpoint of tablespace {0} skipped: the tablespace is failed", man.getTableSpaceName());
+                continue;
+            }
+            try {
+                man.checkpoint(false, false, false);
+            } catch (ThreadDeath err) {
+                // the thread is being stopped: nothing more is done on it
+                if (error != null) {
+                    err.addSuppressed(error);
+                }
+                throw err;
+            } catch (Throwable err) {
+                // DataStorageManagerException and LogNotAvailableException included, and an Error,
+                // which belongs to that tablespace as much as an exception does
+                if (man.isFailed()) {
+                    // refused because the tablespace failed meanwhile, or failed by this checkpoint:
+                    // either way the failure has already been reported, when it was marked as failed
+                    LOGGER.log(Level.WARNING, "checkpoint of tablespace {0} failed, the tablespace is failed: {1}",
+                            new Object[]{man.getTableSpaceName(), err.toString()});
+                } else {
+                    LOGGER.log(Level.SEVERE, "checkpoint of tablespace " + man.getTableSpaceName() + " failed", err);
+                }
+                if (error == null) {
+                    error = err;
+                } else {
+                    error.addSuppressed(err);
+                }
+            }
+        }
+        if (error instanceof RuntimeException) {
+            throw (RuntimeException) error;
+        }
+        if (error instanceof Error) {
+            throw (Error) error;
+        }
+        if (error != null) {
+            // checked exceptions cannot be thrown by TableSpaceManager.checkpoint, unless sneaked
+            throw new DataStorageManagerException(error);
         }
     }
 
@@ -1275,8 +1333,13 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
                     try {
                         checkpoint();
                         checkpointDone = true;
-                    } catch (DataStorageManagerException | LogNotAvailableException error) {
-                        LOGGER.log(Level.SEVERE, "checkpoint failed:" + error, error);
+                    } catch (ThreadDeath error) {
+                        throw error;
+                    } catch (RuntimeException | Error error) {
+                        // whatever the error, the local table checkpoints and the abandoned
+                        // transactions below must still be handled; checkpoint() has already
+                        // reported every failure
+                        LOGGER.log(Level.FINE, "checkpoint failed", error);
                     }
                 }
             }
@@ -1431,22 +1494,28 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
 
     private void stopTableSpace(String tableSpace, String uuid) throws MetadataStorageManagerException {
         LOGGER.log(Level.INFO, "stopTableSpace " + tableSpace + " uuid " + uuid + ", on " + nodeId);
+        TableSpaceManager manager = tablesSpaces.get(tableSpace);
         try {
-            tablesSpaces.get(tableSpace).close();
-        } catch (LogNotAvailableException err) {
+            if (manager != null) {
+                manager.close();
+            }
+        } catch (RuntimeException err) {
+            // whatever step of the close failed, the tablespace must be removed: left registered it
+            // would never be started again
             LOGGER.log(Level.SEVERE, "node " + nodeId + " cannot close for reboot tablespace " + tableSpace, err);
-        }
-        tablesSpaces.remove(tableSpace);
-        if (uuid != null) {
-            metadataStorageManager.updateTableSpaceReplicaState(
-                    TableSpaceReplicaState
-                            .builder()
-                            .mode(TableSpaceReplicaState.MODE_STOPPED)
-                            .nodeId(nodeId)
-                            .uuid(uuid)
-                            .timestamp(System.currentTimeMillis())
-                            .build()
-            );
+        } finally {
+            tablesSpaces.remove(tableSpace);
+            if (uuid != null) {
+                metadataStorageManager.updateTableSpaceReplicaState(
+                        TableSpaceReplicaState
+                                .builder()
+                                .mode(TableSpaceReplicaState.MODE_STOPPED)
+                                .nodeId(nodeId)
+                                .uuid(uuid)
+                                .timestamp(System.currentTimeMillis())
+                                .build()
+                );
+            }
         }
     }
 

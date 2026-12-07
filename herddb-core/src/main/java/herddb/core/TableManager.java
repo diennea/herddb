@@ -3145,9 +3145,16 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             throw new DataStorageManagerException("interrupted while waiting for checkpoint lock", err);
         }
         if (!lockAcquired) {
-            throw new DataStorageManagerException("timed out while waiting for checkpoint lock, write lock " + checkpointLock.writeLock());
+            // only report the state of the lock: taking it here would wait for it, and never release it
+            throw new DataStorageManagerException("timed out after " + CHECKPOINT_LOCK_WRITE_TIMEOUT + " seconds while waiting for the checkpoint lock of table "
+                    + table.tablespace + "." + table.name + ", " + checkpointLock);
         }
         try {
+            // a failed tablespace must never write a checkpoint, see TableSpaceManager.checkpoint
+            if (tableSpaceManager.isFailed()) {
+                throw new DataStorageManagerException("tablespace " + table.tablespace + " is failed, checkpoint of table "
+                        + table.name + " refused");
+            }
 
             LogSequenceNumber sequenceNumber = log.getLastSequenceNumber();
 
@@ -3386,8 +3393,6 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                 allocateLivePage(lastKnownPageId);
             }
 
-            checkPointRunning = false;
-
             result = new TableCheckpoint(table.name, sequenceNumber, actions);
 
             end = System.currentTimeMillis();
@@ -3404,6 +3409,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             }
 
         } finally {
+            checkPointRunning = false;
             checkpointLock.asWriteLock().unlock();
         }
 
