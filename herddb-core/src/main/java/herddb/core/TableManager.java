@@ -272,6 +272,33 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
 
     private volatile boolean closed;
 
+    /**
+     * Set when the data of the table has been dropped, see {@link #dropTableData}.
+     */
+    private volatile boolean dataDropped;
+
+    /**
+     * Set when the table is closed or its data dropped, see {@link #stopPageWrites}: from then on no
+     * page of this table is written any more, a page being unloaded is discarded.
+     */
+    private volatile boolean pageWritesStopped;
+
+    /**
+     * Set while a TRUNCATE is being applied, see {@link #suspendPageWritesForTruncate}: a page being
+     * unloaded meanwhile is neither written nor dropped from memory, the TRUNCATE drops it once applied.
+     * Guarded by {@link #pagesKeptForTruncate}.
+     */
+    private boolean truncating;
+
+    /**
+     * Ids of the pages kept in memory by an unload while a TRUNCATE is being applied (see
+     * {@link #truncating}): the page replacement policy has already forgotten them, and
+     * {@link #resumePageWritesAfterTruncate} gives them back to it if the TRUNCATE has not been
+     * applied. Guarded by itself, as {@link #truncating} is: an unload checks the flag and records
+     * its page atomically with respect to the TRUNCATE clearing the flag and collecting the pages.
+     */
+    private final Set<Long> pagesKeptForTruncate = new HashSet<>();
+
     private final ConcurrentHashMap<String, String> childForeignKeyQueries = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> parentForeignKeyQueries = new ConcurrentHashMap<>();
 
@@ -586,6 +613,10 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
 
     @Override
     public CompletableFuture<StatementExecutionResult> executeStatementAsync(Statement statement, Transaction transaction, StatementEvaluationContext context) {
+        if (statement instanceof TruncateTableStatement) {
+            // takes the checkpoint write lock, see executeTruncate
+            return executeTruncateAsync((TruncateTableStatement) statement, transaction, context);
+        }
         CompletableFuture<StatementExecutionResult> res;
         long lockStamp = checkpointLock.readLock();
         // any exception must end up in the returned future: the checkpoint lock is released when the
@@ -604,14 +635,6 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             } else if (statement instanceof DeleteStatement) {
                 DeleteStatement delete = (DeleteStatement) statement;
                 res = executeDeleteAsync(delete, transaction, context);
-            } else if (statement instanceof TruncateTableStatement) {
-                try {
-                    TruncateTableStatement truncate = (TruncateTableStatement) statement;
-                    res = CompletableFuture.completedFuture(executeTruncate(truncate, transaction, context));
-                } catch (StatementExecutionException err) {
-                    LOGGER.log(Level.SEVERE, "Truncate table failed", err);
-                    res = Futures.exception(err);
-                }
             } else if (statement instanceof TableConsistencyCheckStatement) {
                 DBManager manager = this.tableSpaceManager.getDbmanager();
                 res = CompletableFuture.completedFuture(manager.createTableCheckSum((TableConsistencyCheckStatement) statement, context));
@@ -625,18 +648,29 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
         res = res.whenComplete((r, error) -> {
             checkpointLock.unlockRead(lockStamp);
         });
-        if (statement instanceof TruncateTableStatement) {
-            res = res.whenComplete((r, error) -> {
-                if (error == null) {
-                    try {
-                        flush();
-                    } catch (DataStorageManagerException err) {
-                        throw new HerdDBInternalException(new StatementExecutionException("internal data error: " + err, err));
-                    }
-                }
-            });
-        }
         return res;
+    }
+
+    private CompletableFuture<StatementExecutionResult> executeTruncateAsync(TruncateTableStatement truncate, Transaction transaction, StatementEvaluationContext context) {
+        CompletableFuture<StatementExecutionResult> res;
+        try {
+            res = CompletableFuture.completedFuture(executeTruncate(truncate, transaction, context));
+        } catch (StatementExecutionException err) {
+            LOGGER.log(Level.SEVERE, "Truncate table failed", err);
+            res = Futures.exception(err);
+        } catch (RuntimeException err) {
+            LOGGER.log(Level.SEVERE, "Unexpected error executing " + truncate, err);
+            res = Futures.exception(err);
+        }
+        return res.whenComplete((r, error) -> {
+            if (error == null) {
+                try {
+                    flush();
+                } catch (DataStorageManagerException err) {
+                    throw new HerdDBInternalException(new StatementExecutionException("internal data error: " + err, err));
+                }
+            }
+        });
     }
 
     private Long allocateLivePage(Long lastKnownPageId) {
@@ -773,7 +807,42 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
 
                     boolean dataFlushed = false;
                     if (!remove.immutable) {
-                        dataFlushed = flushNewPageForUnload(remove);
+                        final FlushNewPageResult flush;
+                        try {
+                            flush = flushNewPageForUnload(remove);
+                        } catch (Throwable err) {
+                            /*
+                             * Reached through the shared page replacement policy from any thread, even one
+                             * working on another tablespace: the failure, an Error too (for instance an
+                             * OutOfMemoryError allocating a direct buffer for the write), belongs to this
+                             * table and the caller must not see it. The tablespace has been marked as
+                             * failed by the flush, and the page, not written, stays in memory. Only
+                             * ThreadDeath is let through. A write failed only because this thread has
+                             * been interrupted does not get here, see writePage.
+                             *
+                             * The page replacement policy has already forgotten the page: from now on its
+                             * memory is no longer accounted, and it will never be chosen for unloading
+                             * again. This lasts until the failed tablespace is restarted, and forever for a
+                             * tablespace that cannot be restarted (see TableSpaceManager.isFailedForGood).
+                             */
+                            failTableSpace("cannot flush page " + pageId + " while unloading it", err);
+                            if (err instanceof ThreadDeath) {
+                                throw (ThreadDeath) err;
+                            }
+                            return remove;
+                        }
+                        if (flush == FlushNewPageResult.KEPT_FOR_TRUNCATE) {
+                            /*
+                             * Neither written nor dropped: the TRUNCATE suspending page writes drops the
+                             * page only once it has been applied (see truncateLocked); should it fail,
+                             * the page still holds records of the table, which must stay readable. The
+                             * page replacement policy has already forgotten the page: the flush recorded
+                             * it, and a TRUNCATE not applied gives it back to the policy, see
+                             * resumePageWritesAfterTruncate.
+                             */
+                            return remove;
+                        }
+                        dataFlushed = flush == FlushNewPageResult.FLUSHED;
                     }
 
                     if (LOGGER.isLoggable(Level.FINER)) {
@@ -794,7 +863,17 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
     private enum FlushNewPageResult {
         FLUSHED,
         ALREADY_FLUSHED,
-        EMPTY_FLUSH
+        EMPTY_FLUSH,
+        /**
+         * Not written, and to be dropped: the table has been closed or dropped, see
+         * {@link #stopPageWrites}
+         */
+        DISCARDED,
+        /**
+         * Not written, and to be kept in memory: the table is being truncated, see
+         * {@link #suspendPageWritesForTruncate}; the TRUNCATE drops the page once applied
+         */
+        KEPT_FOR_TRUNCATE
     }
 
     /**
@@ -840,6 +919,12 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                 pages.remove(page.pageId);
                 return;
 
+            case DISCARDED:
+            case KEPT_FOR_TRUNCATE:
+                // a checkpoint holds the checkpoint write lock, which stopPageWrites and
+                // suspendPageWritesForTruncate need
+                throw new IllegalStateException("page " + page.pageId + " discarded during a checkpoint of table " + table.name);
+
             default:
                 throw new IllegalArgumentException("Unknown new page flush result: " + flush);
         }
@@ -847,13 +932,119 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
 
     /**
      * Remove the page from {@link #newPages}, set it as "unloaded" and write it to disk
+     * <p>
+     * Unlike the flush of a checkpoint, the page lock is not held while the page is written, so that a
+     * statement changing a record of the page is not blocked for the duration of the write. That needs
+     * the checkpoint lock, see {@link #flushNewPageForUnloadWithoutPageLock}; when it cannot be had at
+     * once a checkpoint of this table is running, possibly on this very thread, statements are excluded
+     * anyway, and the page is flushed as a checkpoint does, holding the page lock.
+     * </p>
+     *
+     * <p>
+     * Once the table has been closed or dropped the page is discarded, not written, see
+     * {@link #stopPageWrites}; while a TRUNCATE is applied it is not written either, and must be kept
+     * in memory, see {@link #suspendPageWritesForTruncate}.
+     * </p>
      *
      * @param page new page to flush
-     * @return {@code true} if the page has been flushed, {@code false} if not flushed by any other means
-     * (concurrent flush or empty page flush)
+     * @return {@link FlushNewPageResult#FLUSHED} if the page has been written,
+     * {@link FlushNewPageResult#KEPT_FOR_TRUNCATE} if it must stay in memory, any other value if the
+     * page can be dropped from memory (concurrent flush, empty page, table closed or dropped)
      */
-    private boolean flushNewPageForUnload(DataPage page) {
-        return FlushNewPageResult.FLUSHED == flushNewPage(page, null);
+    private FlushNewPageResult flushNewPageForUnload(DataPage page) {
+        // never blocks: a checkpoint waiting for the write lock does not make it fail
+        final long checkpointStamp = checkpointLock.tryReadLock();
+        if (checkpointStamp == 0) {
+            return flushNewPage(page, null);
+        }
+        try {
+            SystemInstrumentation.instrumentationPoint("unloadPageCheckpointLocked", table.tablespace, table.name);
+            if (pageWritesStopped) {
+                LOGGER.log(Level.FINE, "page {0} of table {1} discarded: the table has been closed or dropped",
+                        new Object[]{page.pageId, table.name});
+                return FlushNewPageResult.DISCARDED;
+            }
+            // truncating is set only holding the checkpoint write lock, never while this read lock is held
+            return flushNewPageForUnloadWithoutPageLock(page) ? FlushNewPageResult.FLUSHED : FlushNewPageResult.ALREADY_FLUSHED;
+        } finally {
+            checkpointLock.unlockRead(checkpointStamp);
+        }
+    }
+
+    /**
+     * Flushes a new page for an unload without holding the page lock during the write, to be called
+     * holding the checkpoint read lock.
+     * <p>
+     * Under the page write lock the page is set as not writable, registered as an active page in the
+     * {@link #pageSet} and removed from {@link #newPages}; the lock is then released and the page
+     * written. This keeps the following invariants:
+     * <ul>
+     * <li>A statement finding the page not writable (it checks under the page read lock) always finds
+     * it in the page set, so it can set it as dirty: {@link PageSet#setPageDirty} refuses an unknown
+     * page. A statement never changes a page that is not writable, so the records written are those
+     * the page held when it was set as not writable.</li>
+     * <li>A page referenced by a checkpoint is on disk. The page is an active page before being
+     * written, but every checkpoint of this table holds the checkpoint write lock, so none runs until
+     * the write has ended. If the write fails the tablespace is marked as failed before the checkpoint
+     * lock is released, and a checkpoint then refuses to run (it checks once it holds the lock): the
+     * page, active but not on disk, can never be referenced by a table status. A checkpoint never finds
+     * the page half flushed, nor takes the "already flushed" path for it.</li>
+     * <li>The page stays in {@link #pages} until the write has ended (the unload removes it only
+     * afterwards), so nobody tries to load it from disk meanwhile.</li>
+     * </ul>
+     * When the write fails the page is not made writable again, unlike in {@link #flushNewPage}:
+     * statements may already have set it as dirty and moved some of its records to other pages, so it
+     * stays an active, not writable page, kept in memory by the unload; the tablespace, failed, never
+     * checkpoints it and is restarted from the last checkpoint and the log.
+     * </p>
+     *
+     * @param page new page to flush
+     * @return {@code true} if the page has been written, {@code false} if there was nothing to write
+     * (already flushed by another thread, or empty)
+     */
+    private boolean flushNewPageForUnloadWithoutPageLock(DataPage page) {
+        if (page.immutable) {
+            LOGGER.log(Level.SEVERE, "Attempt to flush an immutable page {0} as it was mutable", page.pageId);
+            throw new IllegalStateException("page " + page.pageId + " is not a new page!");
+        }
+
+        final Lock lock = page.pageLock.writeLock();
+        lock.lock();
+        try {
+            if (!page.writable) {
+                LOGGER.log(Level.INFO, "Mutable page {0} already flushed in a concurrent thread", page.pageId);
+                return false;
+            }
+            if (page.isEmpty()) {
+                removeNewPage(page);
+                page.writable = false;
+                LOGGER.log(Level.INFO, "Deleted empty mutable page {0} instead of flushing it", page.pageId);
+                return false;
+            }
+            /* From now on no other thread changes the page */
+            page.writable = false;
+            try {
+                pageSet.pageCreated(page.pageId, page);
+                removeNewPage(page);
+            } catch (Throwable err) {
+                // an inconsistency: the page may be half registered, it must never be checkpointed
+                failTableSpace("cannot register new page " + page.pageId, err);
+                throw err;
+            }
+        } finally {
+            lock.unlock();
+        }
+
+        LOGGER.log(Level.FINER, "flushNewPage table {0}, pageId={1} with {2} records, {3} logical page size",
+                new Object[]{table.name, page.pageId, page.size(), page.getUsedMemory()});
+        try {
+            writePage(page);
+        } catch (Throwable err) {
+            // still under the checkpoint read lock: no checkpoint can run before the tablespace is failed
+            failTableSpace("cannot write new page " + page.pageId, err);
+            throw err;
+        }
+        return true;
     }
 
     /**
@@ -888,8 +1079,12 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
         }
 
         /*
-         * We need to keep the page lock just to write the unloaded flag... after that write any other
-         * thread that check the page will avoid writes (thus using page data is safe).
+         * The page lock is kept until the page has been written and published as an active page: a
+         * concurrent flush of the same page (a checkpoint and an unload) waits for it and then finds the
+         * page already flushed, a checkpoint never misses the page (it is either still a new page or
+         * already an active one) and a statement finding the page not writable can set it as dirty.
+         * Used by checkpoints, which exclude statements anyway, and by an unload that cannot take the
+         * checkpoint lock; an unload otherwise uses flushNewPageForUnloadWithoutPageLock.
          */
         final Lock lock = page.pageLock.writeLock();
         lock.lock();
@@ -899,6 +1094,22 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                 return FlushNewPageResult.ALREADY_FLUSHED;
             }
 
+            // only an unload can get here, stopPageWrites and suspendPageWritesForTruncate wait for
+            // the page lock, holding the checkpoint write lock that every checkpoint needs
+            if (pageWritesStopped) {
+                LOGGER.log(Level.FINE, "page {0} of table {1} discarded: the table has been closed or dropped",
+                        new Object[]{page.pageId, table.name});
+                return FlushNewPageResult.DISCARDED;
+            }
+            synchronized (pagesKeptForTruncate) {
+                if (truncating) {
+                    LOGGER.log(Level.FINE, "page {0} of table {1} not written: the table is being truncated",
+                            new Object[]{page.pageId, table.name});
+                    pagesKeptForTruncate.add(page.pageId);
+                    return FlushNewPageResult.KEPT_FOR_TRUNCATE;
+                }
+            }
+
             /*
              * If there isn't any data to flush we'll avoid flush at all and just remove the page. We avoid to
              * copy data from spareDataPage to an empty page because it would just be an additional roundtrip
@@ -906,78 +1117,135 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
              * an half full spareDataPage: why copy all data to the first and update PK records when you can
              * just save spareDataPage directly?)
              */
-            boolean drop = page.isEmpty();
-
-            /*
-             * NewPages removal technically could be done before current write lock but
-             * doing it in lock permit to check safely if a page has been removed. Without
-             * lock we can't know if no page has been removed because already removed by a
-             * concurrent thread or because it wasn't present in the first place.
-             */
-            /* Set the new page as a fully active page */
-            if (!drop) {
-                pageSet.pageCreated(page.pageId, page);
-            }
-
-            /* Remove it from "new" pages */
-            DataPage remove = newPages.remove(page.pageId);
-            if (remove == null) {
-                LOGGER.log(Level.SEVERE, "Detected concurrent flush of page {0}, writable: {1}",
-                        new Object[]{page.pageId, page.writable});
-                throw new IllegalStateException("page " + page.pageId + " is not a new page!");
-            }
-
-            page.writable = false;
-
-            if (drop) {
+            if (page.isEmpty()) {
+                removeNewPage(page);
+                page.writable = false;
                 LOGGER.log(Level.INFO, "Deleted empty mutable page {0} instead of flushing it", page.pageId);
                 return FlushNewPageResult.EMPTY_FLUSH;
             }
 
+            /* From now on no other thread changes the page */
+            page.writable = false;
+
+            try {
+                // Try to steal records from another temporary page
+                if (spareDataPage != null) {
+                    /* Save current memory size */
+                    final long usedMemory = page.getUsedMemory();
+                    final long buildingPageMemory = spareDataPage.getUsedMemory();
+
+                    /* Flag to enable spare data addition to currently flushed page */
+                    boolean add = true;
+                    final Iterator<Record> records = spareDataPage.getRecordsForFlush().iterator();
+                    while (add && records.hasNext()) {
+                        Record record = records.next().nonShared();
+                        add = page.put(record);
+                        if (add) {
+                            boolean moved = keyToPage.put(record.key, page.pageId, spareDataPage.pageId);
+                            if (!moved) {
+                                LOGGER.log(Level.SEVERE,
+                                        "Detected a dirty page as spare data page while flushing new page. Flushing new page {0}. Spare data page {1}",
+                                        new Object[]{page, spareDataPage});
+                                throw new IllegalStateException(
+                                        "Expected a clean page for stealing records, got a dirty record " + record.key
+                                                + ". Flushing new page " + page.pageId + ". Spare data page "
+                                                + spareDataPage.pageId);
+                            }
+
+                            /* We remove "cleaned" record from the stealingDataPage */
+                            records.remove();
+                        }
+                    }
+
+                    long spareUsedMemory = page.getUsedMemory() - usedMemory;
+
+                    /* Fix spare page data removing used memory */
+                    spareDataPage.setUsedMemory(buildingPageMemory - spareUsedMemory);
+                }
+
+                LOGGER.log(Level.FINER, "flushNewPage table {0}, pageId={1} with {2} records, {3} logical page size",
+                        new Object[]{table.name, page.pageId, page.size(), page.getUsedMemory()});
+                writePage(page);
+            } catch (Throwable err) {
+                /*
+                 * The page is not on disk: it stays a new page, writable, with every record (those stolen
+                 * from the spare page included, the primary key pointing to it), so that its records can
+                 * still be read; it must never be referenced by a checkpoint, the tablespace is failed and
+                 * will be restarted from the log. An Error too: left not writable, the page would be
+                 * skipped by the next checkpoint as "already flushed", and its records lost.
+                 *
+                 * The spare page, a page rebuilt by this checkpoint, is neither a new page nor an active
+                 * one: its remaining records can be read, but a statement changing one of them in a
+                 * table without secondary indexes fails, after it has been logged, as the page set
+                 * refuses to set an unknown page as dirty. Writes to a failed tablespace are not
+                 * refused before being logged: such a statement fails until the tablespace has been
+                 * restarted.
+                 */
+                page.writable = true;
+                failTableSpace("cannot write new page " + page.pageId, err);
+                throw err;
+            }
+
+            /* Only a page actually written becomes a fully active page */
+            pageSet.pageCreated(page.pageId, page);
+            removeNewPage(page);
+
+            return FlushNewPageResult.FLUSHED;
         } finally {
             lock.unlock();
         }
+    }
 
-        // Try to steal records from another temporary page
-        if (spareDataPage != null) {
-            /* Save current memory size */
-            final long usedMemory = page.getUsedMemory();
-            final long buildingPageMemory = spareDataPage.getUsedMemory();
-
-            /* Flag to enable spare data addition to currently flushed page */
-            boolean add = true;
-            final Iterator<Record> records = spareDataPage.getRecordsForFlush().iterator();
-            while (add && records.hasNext()) {
-                Record record = records.next().nonShared();
-                add = page.put(record);
-                if (add) {
-                    boolean moved = keyToPage.put(record.key, page.pageId, spareDataPage.pageId);
-                    if (!moved) {
-                        LOGGER.log(Level.SEVERE,
-                                "Detected a dirty page as spare data page while flushing new page. Flushing new page {0}. Spare data page {1}",
-                                new Object[]{page, spareDataPage});
-                        throw new IllegalStateException(
-                                "Expected a clean page for stealing records, got a dirty record " + record.key
-                                        + ". Flushing new page " + page.pageId + ". Spare data page "
-                                        + spareDataPage.pageId);
-                    }
-
-                    /* We remove "cleaned" record from the stealingDataPage */
-                    records.remove();
-                }
+    /**
+     * Writes a page whose records no other thread changes any more.
+     * <p>
+     * A write failing on a thread that has been interrupted (for a file, the interrupt closes the
+     * channel: a {@link java.nio.channels.ClosedByInterruptException}) is attempted once more with the
+     * interrupt status cleared, which is then restored. The interrupt is meant for the work of that
+     * thread, which may be a statement on another tablespace whose page load has chosen this page for
+     * unloading, and must not cost the failure of this tablespace. Undoing the flush instead is not
+     * possible: once the page has been set as not writable statements may have set it as dirty and
+     * moved some of its records to other pages, see {@link #flushNewPageForUnloadWithoutPageLock}. The
+     * second write writes the whole page again, replacing whatever the first one left.
+     * </p>
+     */
+    private void writePage(DataPage page) {
+        try {
+            dataStorageManager.writePage(tableSpaceUUID, table.uuid, page.pageId, page.getRecordsForFlush());
+        } catch (RuntimeException err) {
+            if (!Thread.interrupted()) {
+                throw err;
             }
-
-            long spareUsedMemory = page.getUsedMemory() - usedMemory;
-
-            /* Fix spare page data removing used memory */
-            spareDataPage.setUsedMemory(buildingPageMemory - spareUsedMemory);
+            LOGGER.log(Level.INFO, "write of page {0} of table {1} interrupted, writing it again: {2}",
+                    new Object[]{page.pageId, table.name, err.toString()});
+            try {
+                dataStorageManager.writePage(tableSpaceUUID, table.uuid, page.pageId, page.getRecordsForFlush());
+            } catch (RuntimeException | Error retryErr) {
+                retryErr.addSuppressed(err);
+                throw retryErr;
+            } finally {
+                Thread.currentThread().interrupt();
+            }
         }
+    }
 
-        LOGGER.log(Level.FINER, "flushNewPage table {0}, pageId={1} with {2} records, {3} logical page size",
-                new Object[]{table.name, page.pageId, page.size(), page.getUsedMemory()});
-        dataStorageManager.writePage(tableSpaceUUID, table.uuid, page.pageId, page.getRecordsForFlush());
+    /**
+     * Removes a page from {@link #newPages}, to be called holding the page write lock.
+     */
+    private void removeNewPage(DataPage page) {
+        DataPage remove = newPages.remove(page.pageId);
+        if (remove == null) {
+            LOGGER.log(Level.SEVERE, "Detected concurrent flush of page {0}, writable: {1}",
+                    new Object[]{page.pageId, page.writable});
+            throw new IllegalStateException("page " + page.pageId + " is not a new page!");
+        }
+    }
 
-        return FlushNewPageResult.FLUSHED;
+    /**
+     * Marks the tablespace owning this table as failed, see {@link TableSpaceManager#setFailed}.
+     */
+    private void failTableSpace(String reason, Throwable cause) {
+        tableSpaceManager.setFailed("table " + table.name + ": " + reason, cause);
     }
 
     /**
@@ -1018,6 +1286,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
          */
         final Lock lock = page.pageLock.writeLock();
         lock.lock();
+        boolean locked = true;
 
         try {
 
@@ -1030,10 +1299,30 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                 /* Fast unlock if we must keep the page in memory */
                 if (keepPageInMemory) {
                     lock.unlock();
+                    locked = false;
                 }
             }
 
-            dataStorageManager.writePage(tableSpaceUUID, table.uuid, page.pageId, page.getRecordsForFlush());
+            try {
+                writePage(page);
+            } catch (Throwable err) {
+                /*
+                 * The page is not on disk but the primary key already points to it for the records moved
+                 * here: it stays in memory, writable, so that those records can still be read. It is
+                 * neither a new page nor an active one: a statement changing one of its records in a
+                 * table without secondary indexes fails, after it has been logged, as the page set
+                 * refuses to set an unknown page as dirty. Writes to a failed tablespace are not
+                 * refused before being logged: such a statement fails until the tablespace, failed
+                 * here, has been restarted from the log.
+                 */
+                if (!locked) {
+                    lock.lock();
+                    locked = true;
+                }
+                page.writable = true;
+                failTableSpace("cannot write rebuilt page " + page.pageId, err);
+                throw err;
+            }
 
             /* Set the page as a fully active page */
             pageSet.pageCreated(page.pageId, page);
@@ -1051,17 +1340,15 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                 if (unload != null) {
                     unload.owner.unload(unload.pageId);
                 }
-            }
-
-
-        } finally {
-
-            /* If we must unload the page we have to keep the page "live" and locked until page write (or a concurrent
-             * load could not find the page!!!!) */
-            if (!keepPageInMemory) {
+            } else {
+                /* If we must unload the page we have to keep the page "live" and locked until page write (or a concurrent
+                 * load could not find the page!!!!) */
                 /* Wipe out the page from memory (was just a temp page) */
                 pages.remove(page.pageId);
+            }
 
+        } finally {
+            if (locked) {
                 lock.unlock();
             }
         }
@@ -1939,27 +2226,148 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             }
         }
         SystemInstrumentation.instrumentationPoint("truncateTableValidated", table.tablespace, table.name);
+        // held from the write to the log to the apply, as the read lock is for the other statements:
+        // a checkpoint of the table in between would record a log position past the TRUNCATE with
+        // the records still there
+        final long checkpointStamp = suspendPageWritesForTruncate();
+        boolean applied = false;
         try {
             long estimatedSize = keyToPage.size();
             LOGGER.log(Level.INFO, "TRUNCATING TABLE {0} with approx {1} records", new Object[]{table.name, estimatedSize});
             LogEntry entry = LogEntryFactory.truncate(table, null);
             CommitLogResult pos = log.log(entry, entry.transactionId <= 0);
-            apply(pos, entry, false);
+            apply(pos, entry, false, true);
+            applied = true;
             return new DMLStatementExecutionResult(0, estimatedSize > Integer.MAX_VALUE
                     ? Integer.MAX_VALUE : (int) estimatedSize, null, null);
         } catch (LogNotAvailableException | DataStorageManagerException error) {
             LOGGER.log(Level.SEVERE, "Error during TRUNCATE table " + table.tablespace + "." + table.name, error);
             throw new StatementExecutionException(error);
+        } finally {
+            resumePageWritesAfterTruncate(checkpointStamp, applied);
         }
     }
 
-    private void applyTruncate() throws DataStorageManagerException {
+    /**
+     * Excludes every page write of this table, and waits for those in progress, before a TRUNCATE is
+     * applied: an unload, run by the shared page replacement policy on any thread, even one working
+     * on another tablespace, writing a page while the TRUNCATE clears the page set and the new pages
+     * would register a stale active page, or find its page no longer a new page, which fails the
+     * tablespace. Unlike {@link #stopPageWrites} page writes are stopped only until
+     * {@link #resumePageWritesAfterTruncate}: the table stays live.
+     * <p>
+     * The waits are the same as in stopPageWrites: the checkpoint write lock waits for a running
+     * checkpoint of the table and for the unloads writing a page holding the checkpoint read lock;
+     * taking the write lock of every new page still in memory once waits for the unloads writing
+     * holding the page lock, because they could not take the checkpoint read lock. The flag is set
+     * once the write lock is held, so that no checkpoint ever finds it, and before waiting for the
+     * page locks; every unload checks it before writing, holding one of those locks: an unload that
+     * has not checked it yet does not write its page and keeps it in memory, and none writes a page
+     * after the TRUNCATE. The page is not dropped by the unload: should the TRUNCATE fail, for instance
+     * at the write to the log, its records must stay readable; a TRUNCATE applied drops it with every
+     * other page of the table, see {@link #truncateLocked}. The page replacement policy has already
+     * forgotten such a page, so the unload records it in {@link #pagesKeptForTruncate}, and a TRUNCATE
+     * not applied gives it back to the policy, see {@link #resumePageWritesAfterTruncate}. The flag
+     * stays set until the write lock is released: the new page created by the TRUNCATE is not known
+     * to the page replacement policy, so no page of the truncated table can be unloaded meanwhile.
+     * </p>
+     * <p>
+     * On the leader the caller holds the tablespace write lock and no statement of the tablespace is
+     * running, so none holds the checkpoint read lock (TRUNCATE itself does not take it, see
+     * {@link #executeStatementAsync}); a COMMIT, which takes the read lock too, needs the tablespace
+     * lock. A follower and the recovery apply the TRUNCATE on the thread applying the log, which
+     * holds no lock of this table. The holders waited for need no lock held by the caller: a
+     * checkpoint of the table run by the activator does not take the tablespace lock, and an unload
+     * writing a page holds only the checkpoint read lock or the page lock, never blocks on the
+     * checkpoint lock, and does not wait for the tablespace lock.
+     * </p>
+     *
+     * @return the stamp of the checkpoint write lock, to be given to resumePageWritesAfterTruncate
+     */
+    private long suspendPageWritesForTruncate() {
+        final long stamp = checkpointLock.writeLock();
+        // set holding the write lock: a checkpoint flushing a new page must never find it set
+        synchronized (pagesKeptForTruncate) {
+            truncating = true;
+        }
+        for (DataPage page : pages.values()) {
+            if (!page.immutable) {
+                final Lock lock = page.pageLock.writeLock();
+                lock.lock();
+                lock.unlock();
+            }
+        }
+        return stamp;
+    }
+
+    /**
+     * Ends what {@link #suspendPageWritesForTruncate} started.
+     * <p>
+     * The pages kept in memory by an unload meanwhile are given back to the page replacement policy
+     * when the TRUNCATE has not been applied: the policy forgot each of them before asking for its
+     * unload, and otherwise it would stay in memory, never unloaded again and with its memory no
+     * longer accounted. A TRUNCATE applied has dropped them already. They are added holding the
+     * checkpoint write lock, so that no checkpoint can replace a page with its immutable copy
+     * meanwhile: the object added is the one in {@link #pages}, and a later checkpoint replacing it
+     * keeps the policy entry, as for any other page (see {@link #flushNewPageForCheckpoint}). The
+     * pages the policy chooses for unloading in exchange are unloaded once the lock has been released,
+     * as {@link #loadPageToMemory} does.
+     * </p>
+     *
+     * @param stamp   the stamp returned by suspendPageWritesForTruncate
+     * @param applied whether the TRUNCATE has been applied
+     */
+    private void resumePageWritesAfterTruncate(long stamp, boolean applied) {
+        final List<Page.Metadata> unloads = new ArrayList<>();
+        try {
+            final List<Long> kept;
+            synchronized (pagesKeptForTruncate) {
+                truncating = false;
+                kept = new ArrayList<>(pagesKeptForTruncate);
+                pagesKeptForTruncate.clear();
+            }
+            if (!applied) {
+                // never known to the policy, see allocateLivePage
+                final long currentDirtyPageId = currentDirtyRecordsPage.get();
+                for (long pageId : kept) {
+                    final DataPage page = pages.get(pageId);
+                    if (page != null && pageId != currentDirtyPageId) {
+                        final Page.Metadata unload = pageReplacementPolicy.add(page);
+                        if (unload != null) {
+                            unloads.add(unload);
+                        }
+                    }
+                }
+            }
+        } finally {
+            checkpointLock.unlockWrite(stamp);
+        }
+        /* Dereferenced page unload. Out of locking */
+        for (Page.Metadata unload : unloads) {
+            unload.owner.unload(unload.pageId);
+        }
+    }
+
+    private void applyTruncate(boolean pageWritesSuspended) throws DataStorageManagerException {
         // A TRUNCATE found in the log has already been accepted: the leader validates it before writing
         // it (see executeTruncate), so here it is applied unconditionally, on the leader as well as on
         // replay and on followers. Validating it again here would let the outcome depend on state that
         // is not rebuilt in the same way on replay (for instance the locks held by transactions).
-        // A checkpoint cannot run concurrently: on the leader the statement holds the checkpoint read
-        // lock, and a follower applies entries under the tablespace lock that a checkpoint needs.
+        // Neither a checkpoint nor a page write of an unload can run concurrently: the leader has
+        // already suspended them, a follower and the recovery do it here.
+        final long checkpointStamp = pageWritesSuspended ? 0 : suspendPageWritesForTruncate();
+        boolean applied = false;
+        try {
+            truncateLocked();
+            applied = true;
+        } finally {
+            if (!pageWritesSuspended) {
+                resumePageWritesAfterTruncate(checkpointStamp, applied);
+            }
+        }
+    }
+
+    private void truncateLocked() throws DataStorageManagerException {
         Map<String, AbstractIndexManager> indexes = tableSpaceManager.getIndexesOnTable(table.name);
 
         unloadAllPagesForTruncate();
@@ -2070,6 +2478,15 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
     @Override
     public void apply(CommitLogResult writeResult, LogEntry entry, boolean recovery) throws DataStorageManagerException,
             LogNotAvailableException {
+        apply(writeResult, entry, recovery, false);
+    }
+
+    /**
+     * @param pageWritesSuspended true when called by a TRUNCATE that has already suspended the page
+     *                            writes of this table, see {@link #suspendPageWritesForTruncate}
+     */
+    private void apply(CommitLogResult writeResult, LogEntry entry, boolean recovery, boolean pageWritesSuspended) throws DataStorageManagerException,
+            LogNotAvailableException {
         if (recovery) {
             if (writeResult.deferred) {
                 throw new DataStorageManagerException("impossibile to have a deferred CommitLogResult during recovery");
@@ -2173,7 +2590,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                 break;
             }
             case LogEntryType.TRUNCATE_TABLE: {
-                applyTruncate();
+                applyTruncate(pageWritesSuspended);
             }
             break;
             default:
@@ -2406,6 +2823,9 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
 
     @Override
     public void dropTableData() throws DataStorageManagerException {
+        dataDropped = true;
+        // no page write may follow the removal of the files of the table
+        stopPageWrites();
         dataStorageManager.dropTable(tableSpaceUUID, table.uuid);
         keyToPage.dropData();
         final Map<String, AbstractIndexManager> indexes = tableSpaceManager.getIndexesOnTable(table.name);
@@ -2580,10 +3000,56 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
         }
     }
 
+    /**
+     * Stops every page write of this table, and waits for those in progress, before the table is
+     * closed or its data dropped. A page is written outside of the statements that change the table:
+     * by a checkpoint, and by an unload, which the shared page replacement policy runs on any thread,
+     * even one working on another tablespace. Such a write completing after the files of the table
+     * have been removed would fail the tablespace, and one completing after the tablespace has been
+     * restarted would overwrite a page of the new table manager, which allocates page ids again from
+     * its last checkpoint.
+     * <p>
+     * The flag is set holding the checkpoint write lock, which waits for a running checkpoint and for
+     * the unloads writing a page without its page lock, as they hold the checkpoint read lock (see
+     * {@link #flushNewPageForUnloadWithoutPageLock}). An unload that could not take the checkpoint read
+     * lock writes the page holding the page write lock instead (see {@link #flushNewPage}): waiting
+     * for the write lock of every new page still in memory waits for those writes too, since the page
+     * stays in {@link #pages} until its unload has ended. Every unload checks the flag holding one of
+     * these locks, before writing, and then discards the page.
+     * </p>
+     * <p>
+     * The caller holds the tablespace write lock, or no statement is running (boot, restore): no
+     * statement holds the checkpoint read lock meanwhile; the checkpoint of a single table, run by the
+     * activator without the tablespace lock, does not need any lock held by the caller. Neither lock is
+     * held while waiting for the other. An unload never blocks on the checkpoint lock, and while writing
+     * it holds only the checkpoint read lock or the page lock, and the entry of the page in
+     * {@link #pages} (iterating over the map does not wait for it): none of them is held by the caller.
+     * </p>
+     */
+    private void stopPageWrites() {
+        final long stamp = checkpointLock.writeLock();
+        try {
+            pageWritesStopped = true;
+        } finally {
+            checkpointLock.unlockWrite(stamp);
+        }
+        for (DataPage page : pages.values()) {
+            if (!page.immutable) {
+                final Lock lock = page.pageLock.writeLock();
+                lock.lock();
+                lock.unlock();
+            }
+        }
+    }
+
     @Override
     public void close() {
 
         closed = true;
+
+        // no page of a closed table may be written: once the tablespace has been restarted, the new
+        // table manager may reuse its page ids
+        stopPageWrites();
 
         // unload all pages
         final List<DataPage> unload = pages.values().stream()
@@ -3149,9 +3615,26 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             throw new DataStorageManagerException("timed out after " + CHECKPOINT_LOCK_WRITE_TIMEOUT + " seconds while waiting for the checkpoint lock of table "
                     + table.tablespace + "." + table.name + ", " + checkpointLock);
         }
+        boolean refused = false;
         try {
+            if (dataDropped) {
+                // dropped meanwhile: the checkpoint of a single table is run without the tablespace
+                // lock, see TableSpaceManager.runLocalTableCheckPoints. There is nothing left to save.
+                LOGGER.log(Level.FINE, "checkpoint of table {0} skipped: the table has been dropped", table.name);
+                return null;
+            }
+            if (pageWritesStopped) {
+                // closed: its pages can no longer be written. This is not "nothing to do": a caller
+                // that went on with the checkpoint of the tablespace would record a log position
+                // beyond the last checkpoint of this table, and the entries in between would never
+                // be replayed.
+                refused = true;
+                throw new DataStorageManagerException("table " + table.tablespace + "." + table.name
+                        + " is closed, checkpoint refused");
+            }
             // a failed tablespace must never write a checkpoint, see TableSpaceManager.checkpoint
             if (tableSpaceManager.isFailed()) {
+                refused = true;
                 throw new DataStorageManagerException("tablespace " + table.tablespace + " is failed, checkpoint of table "
                         + table.name + " refused");
             }
@@ -3377,6 +3860,12 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
 
             pageSet.checkpointDone(flushedPages);
 
+            // a page of this table flushed by another thread (an unload) may have failed meanwhile
+            if (tableSpaceManager.isFailed()) {
+                throw new DataStorageManagerException("tablespace " + table.tablespace + " failed during the checkpoint of table "
+                        + table.name);
+            }
+
             TableStatus tableStatus = new TableStatus(table.name, sequenceNumber,
                     Bytes.longToByteArray(nextPrimaryKeyValue.get()), nextPageId,
                     pageSet.getActivePages());
@@ -3408,6 +3897,13 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                         new Object[]{table.name, sequenceNumber, pageSet.toString()});
             }
 
+        } catch (RuntimeException | Error err) {
+            if (!refused) {
+                // pages may have been moved, written or dropped: the memory can no longer be trusted to
+                // match what is on disk
+                failTableSpace("checkpoint failed", err);
+            }
+            throw err;
         } finally {
             checkPointRunning = false;
             checkpointLock.asWriteLock().unlock();

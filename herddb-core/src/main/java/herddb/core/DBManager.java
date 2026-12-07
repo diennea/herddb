@@ -612,7 +612,9 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
 
         TableSpaceManager actual_manager = tablesSpaces.get(tableSpaceName);
         if (actual_manager != null && actual_manager.isFailed()) {
-            LOGGER.log(Level.INFO, "Tablespace {0} is in 'Failed' status", new Object[]{tableSpaceName, nodeId});
+            if (!actual_manager.isFailedForGood()) {
+                LOGGER.log(Level.INFO, "Tablespace {0} is in 'Failed' status", new Object[]{tableSpaceName, nodeId});
+            }
             return;
         }
         if (actual_manager != null && actual_manager.isLeader() && !tableSpace.leaderId.equals(nodeId)) {
@@ -1350,7 +1352,11 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
             }
             if (!checkpointDone && type.enableAbandonedTransactionsMaintenaince()) {
                 for (TableSpaceManager man : tablesSpaces.values()) {
-                    man.processAbandonedTransactions();
+                    // a failed tablespace is restarted, and its transactions go away with it; one that
+                    // cannot be restarted keeps its transactions, which still have to be rolled back
+                    if (!man.isFailed() || man.isFailedForGood()) {
+                        man.processAbandonedTransactions();
+                    }
                 }
             }
         } catch (RuntimeException err) {
@@ -1399,12 +1405,16 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
         for (Map.Entry<String, TableSpaceManager> entry : tablesSpaces.entrySet()) {
             try {
                 String tableSpaceUuid = entry.getValue().getTableSpaceUUID();
-                if (entry.getValue().isFailed()) {
+                if (entry.getValue().isFailed() && !entry.getValue().isFailedForGood()) {
                     LOGGER.log(Level.SEVERE, "tablespace " + tableSpaceUuid + " failed");
                     failedTableSpaces.add(entry.getKey());
                 } else if (!entry.getKey().equals(virtualTableSpaceId) && !actualTablesSpaces.contains(entry.getKey().toLowerCase())) {
                     LOGGER.log(Level.SEVERE, "tablespace " + tableSpaceUuid + " should not run here");
                     failedTableSpaces.add(entry.getKey());
+                } else if (entry.getValue().isFailedForGood()) {
+                    // its log cannot be replayed: a restart would silently lose every change since the
+                    // last checkpoint, it stays failed (readable, refusing writes)
+                    LOGGER.log(Level.FINE, "tablespace {0} failed, it cannot be restarted", tableSpaceUuid);
                 } else if (entry.getValue().isLeader()) {
                     metadataStorageManager.updateTableSpaceReplicaState(
                             TableSpaceReplicaState

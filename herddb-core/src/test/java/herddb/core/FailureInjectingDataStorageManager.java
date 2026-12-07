@@ -23,6 +23,7 @@ package herddb.core;
 import herddb.file.FileDataStorageManager;
 import herddb.index.KeyToPageIndex;
 import herddb.log.LogSequenceNumber;
+import herddb.model.Record;
 import herddb.model.Table;
 import herddb.storage.DataStorageManagerException;
 import java.nio.file.Path;
@@ -53,6 +54,28 @@ public class FailureInjectingDataStorageManager extends FileDataStorageManager {
      */
     public volatile String failCheckpointOf;
 
+    /**
+     * The number of page writes still to fail, whatever the tablespace.
+     */
+    public final AtomicInteger failWritePages = new AtomicInteger();
+
+    /**
+     * The uuid of the tablespace whose page writes fail, or null.
+     */
+    public volatile String failWritePagesOf;
+    public final AtomicInteger writePageFailures = new AtomicInteger();
+
+    /**
+     * Called before every page write, by the writing thread: it can block the write, or make it fail
+     * with any Throwable.
+     */
+    public interface WritePageHook {
+
+        void beforeWritePage(String tableSpace, long pageId, Collection<Record> records);
+    }
+
+    public volatile WritePageHook writePageHook;
+
     public FailureInjectingDataStorageManager(Path baseDirectory) {
         super(baseDirectory);
     }
@@ -64,6 +87,19 @@ public class FailureInjectingDataStorageManager extends FileDataStorageManager {
             throw new IllegalStateException("simulated unchecked failure while loading the tables of " + tableSpace);
         }
         return super.loadTables(sequenceNumber, tableSpace);
+    }
+
+    @Override
+    public void writePage(String tableSpace, String tableName, long pageId, Collection<Record> newPage) throws DataStorageManagerException {
+        WritePageHook hook = writePageHook;
+        if (hook != null) {
+            hook.beforeWritePage(tableSpace, pageId, newPage);
+        }
+        if (tableSpace.equals(failWritePagesOf) || failWritePages.getAndUpdate(n -> n > 0 ? n - 1 : 0) > 0) {
+            writePageFailures.incrementAndGet();
+            throw new DataStorageManagerException("simulated failure writing page " + pageId + " of " + tableName);
+        }
+        super.writePage(tableSpace, tableName, pageId, newPage);
     }
 
     @Override

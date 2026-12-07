@@ -97,6 +97,7 @@ import herddb.model.commands.CreateIndexStatement;
 import herddb.model.commands.CreateTableStatement;
 import herddb.model.commands.DropIndexStatement;
 import herddb.model.commands.DropTableStatement;
+import herddb.model.commands.GetStatement;
 import herddb.model.commands.RollbackTransactionStatement;
 import herddb.model.commands.SQLPlannedOperationStatement;
 import herddb.model.commands.ScanStatement;
@@ -1331,7 +1332,11 @@ public class TableSpaceManager {
                 try {
                     tableManager.checkpoint(false);
                 } catch (DataStorageManagerException ex) {
-                    if (isFailed()) {
+                    if (closed) {
+                        // stopped meanwhile: its tables, closed, refuse to checkpoint
+                        LOGGER.log(Level.FINE, "checkpoint of table {0}.{1} refused, the tablespace has been closed",
+                                new Object[]{tableSpaceName, table});
+                    } else if (isFailed()) {
                         // failed by this checkpoint, or meanwhile: the failure has already been
                         // reported, when the tablespace was marked as failed
                         LOGGER.log(Level.WARNING, "checkpoint of table {0}.{1} failed, the tablespace is failed: {2}",
@@ -1672,6 +1677,37 @@ public class TableSpaceManager {
         return failed.get() || log.isFailed();
     }
 
+    /**
+     * Tells whether this tablespace has failed and cannot be restarted, because its log cannot be
+     * replayed (see {@link CommitLog#isReplayable()}): it stays failed, it can still be read but it
+     * refuses every write, except the ROLLBACK of the transactions still open, see
+     * {@link #isAcceptedWhenFailedForGood}.
+     */
+    public boolean isFailedForGood() {
+        return isFailed() && !log.isReplayable();
+    }
+
+    /**
+     * Tells whether a statement is accepted by a tablespace that has failed for good (see
+     * {@link #isFailedForGood()}): the reads, and the ROLLBACK of a transaction, which only discards
+     * changes kept by the transaction itself and releases its locks; refusing it would keep the
+     * transaction, and its locks, forever.
+     */
+    private static boolean isAcceptedWhenFailedForGood(Statement statement, TransactionContext transactionContext) {
+        if (statement instanceof RollbackTransactionStatement) {
+            return true;
+        }
+        if (transactionContext.transactionId == TransactionContext.AUTOTRANSACTION_ID
+                && statement.supportsTransactionAutoCreate()) {
+            // it would start a transaction
+            return false;
+        }
+        // a planned operation that changes data runs its changes as statements of their own
+        return statement instanceof ScanStatement
+                || statement instanceof GetStatement
+                || statement instanceof SQLPlannedOperationStatement;
+    }
+
     private void startAsFollower() throws DataStorageManagerException, LogNotAvailableException {
         if (dbmanager.getMode().equals(ServerConfiguration.PROPERTY_MODE_DISKLESSCLUSTER)) {
             // in diskless cluster mode there is no need to really 'follow' the leader
@@ -1819,10 +1855,9 @@ public class TableSpaceManager {
 
     /**
      * Enforces the invariant described in {@link #applyRollbackAfterLogFailure(long)} when the log
-     * does not: the BookKeeper log fails itself on every failed append, and the file log on failures
-     * of the writer thread and of fsync, but the file log reports an I/O error on the write of a
-     * single entry without failing (the entries after it are still written), and other logs may do
-     * the same.
+     * does not: the BookKeeper log fails itself on every failed append and the file log on every
+     * failed write or fsync, but other logs may report a failed write without failing, and a write
+     * can also be reported as failed without the log failing when the wait for it is interrupted.
      * <p>
      * The log offers no way to be failed from outside, so the tablespace is marked as failed and the
      * activator is woken up: it stops the tablespace and starts it again, recovering from the last
@@ -1883,6 +1918,12 @@ public class TableSpaceManager {
             Statement statement, StatementEvaluationContext context,
             TransactionContext transactionContext
     ) throws StatementExecutionException {
+
+        if (isFailedForGood() && !isAcceptedWhenFailedForGood(statement, transactionContext)) {
+            // not a retriable error: this tablespace will never accept a write again
+            return Futures.exception(new StatementExecutionException("tablespace " + tableSpaceName
+                    + " has failed and its log cannot be replayed: it accepts no more writes"));
+        }
 
         if (transactionContext.transactionId == TransactionContext.AUTOTRANSACTION_ID
                 && statement.supportsTransactionAutoCreate() // Do not autostart transaction on alter table statements
@@ -3045,6 +3086,7 @@ public class TableSpaceManager {
         // a failed tablespace must never write a checkpoint: its memory may lack entries that are in
         // the log, and the checkpoint would let the log be trimmed
         refuseCheckpointIfFailed();
+        refuseCheckpointIfClosed();
 
         long _start = System.currentTimeMillis();
         LogSequenceNumber logSequenceNumber = null;
@@ -3060,8 +3102,9 @@ public class TableSpaceManager {
             }
             try {
                 // checked again under the lock: a statement holding the read lock may have failed the
-                // tablespace while this checkpoint was waiting
+                // tablespace while this checkpoint was waiting, and close() may have closed it
                 refuseCheckpointIfFailed();
+                refuseCheckpointIfClosed();
                 logSequenceNumber = log.getLastSequenceNumber();
 
                 if (logSequenceNumber.isStartOfTime()) {
@@ -3133,6 +3176,20 @@ public class TableSpaceManager {
             LOGGER.log(Level.INFO, "{0} checkpoint finish {1} started ad {2}, finished at {3}, total time {4} ms",
                     new Object[]{nodeId, tableSpaceName, logSequenceNumber, _logSequenceNumber, Long.toString(_stop - _start)});
             checkpointTimeStats.registerSuccessfulEvent(_stop, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    /**
+     * A closed tablespace must never write a checkpoint: its tables are closed and skip their own
+     * checkpoint, so the checkpoint would record a log position beyond the last checkpoint of each
+     * table, and the entries in between would never be replayed. A caller may still hold a reference
+     * to a manager closed meanwhile (a dump or a restore waiting for the write lock while the
+     * activator stops the tablespace). close() sets the flag before taking the write lock and closes
+     * the tables under it, so the check made holding the write lock is reliable.
+     */
+    private void refuseCheckpointIfClosed() throws DataStorageManagerException {
+        if (closed) {
+            throw new DataStorageManagerException("tablespace " + tableSpaceName + " is closed, checkpoint refused");
         }
     }
 
