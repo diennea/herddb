@@ -202,9 +202,9 @@ public class PageFlushFailureTest {
     }
 
     /**
-     * The same with an Error, for instance an OutOfMemoryError allocating a direct buffer for the
-     * write: the page must not be left as flushed, otherwise the next checkpoint skips it, trims the
-     * log and its rows are lost.
+     * The same with an Error that is not fatal for the node (a VirtualMachineError would stop it,
+     * see FatalErrorTest): the page must not be left as flushed, otherwise the next checkpoint skips
+     * it, trims the log and its rows are lost.
      */
     @Test
     public void pageWriteErrorWhileUnloading() throws Exception {
@@ -212,14 +212,14 @@ public class PageFlushFailureTest {
                 : (tableSpace, pageId, records) -> {
                     if (tableSpace.equals(owner)) {
                         dataStorageManager.writePageFailures.incrementAndGet();
-                        throw new OutOfMemoryError("Direct buffer memory (simulated)");
+                        throw new AssertionError("simulated");
                     }
                 });
     }
 
     /**
-     * A new page whose write fails with an Error during a checkpoint must stay a new, writable page,
-     * as for any other failure.
+     * A new page whose write fails with an Error, not fatal for the node, during a checkpoint must
+     * stay a new, writable page, as for any other failure.
      */
     @Test
     public void newPageWriteErrorDuringCheckpoint() throws Exception {
@@ -233,14 +233,15 @@ public class PageFlushFailureTest {
             AtomicBoolean armed = new AtomicBoolean(true);
             dataStorageManager.writePageHook = (tableSpace, pageId, records) -> {
                 if (armed.compareAndSet(true, false)) {
-                    throw new OutOfMemoryError("Direct buffer memory (simulated)");
+                    throw new AssertionError("simulated");
                 }
             };
             try {
                 tableSpaceManager.checkpoint(false, false, false);
                 fail("the checkpoint must fail");
-            } catch (OutOfMemoryError expectedError) {
-                assertTrue(expectedError.getMessage(), expectedError.getMessage().contains("simulated"));
+            } catch (AssertionError expectedError) {
+                // not the AssertionError of fail()
+                assertEquals("simulated", expectedError.getMessage());
             }
             dataStorageManager.writePageHook = null;
             assertTrue("a page that cannot be written must fail the tablespace", tableSpaceManager.isFailed());

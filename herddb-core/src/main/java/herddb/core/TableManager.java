@@ -816,9 +816,12 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                              * working on another tablespace: the failure, an Error too (for instance an
                              * OutOfMemoryError allocating a direct buffer for the write), belongs to this
                              * table and the caller must not see it. The tablespace has been marked as
-                             * failed by the flush, and the page, not written, stays in memory. Only
-                             * ThreadDeath is let through. A write failed only because this thread has
-                             * been interrupted does not get here, see writePage.
+                             * failed by the flush, and the page, not written, stays in memory; a fatal
+                             * error, an OutOfMemoryError for heap memory for instance (not one for direct
+                             * memory), stops the whole node too (see DBManager.isFatalError and
+                             * handleFatalError). Only ThreadDeath is let through. A write
+                             * failed only because this thread has been interrupted does not get here,
+                             * see writePage.
                              *
                              * The page replacement policy has already forgotten the page: from now on its
                              * memory is no longer accounted, and it will never be chosen for unloading
@@ -3632,11 +3635,17 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                 throw new DataStorageManagerException("table " + table.tablespace + "." + table.name
                         + " is closed, checkpoint refused");
             }
-            // a failed tablespace must never write a checkpoint, see TableSpaceManager.checkpoint
+            // a failed tablespace must never write a checkpoint, see TableSpaceManager.checkpoint,
+            // nor a node stopped by a fatal error, see DBManager.handleFatalError
             if (tableSpaceManager.isFailed()) {
                 refused = true;
                 throw new DataStorageManagerException("tablespace " + table.tablespace + " is failed, checkpoint of table "
                         + table.name + " refused");
+            }
+            if (tableSpaceManager.getDbmanager().isFatal()) {
+                refused = true;
+                throw new DataStorageManagerException("the node has been stopped by a fatal error, checkpoint of table "
+                        + table.tablespace + "." + table.name + " refused");
             }
 
             LogSequenceNumber sequenceNumber = log.getLastSequenceNumber();

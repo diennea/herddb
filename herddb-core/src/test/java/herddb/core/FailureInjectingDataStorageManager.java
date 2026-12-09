@@ -30,6 +30,7 @@ import java.nio.file.Path;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * A file data storage manager whose operations can be made to fail on demand, to test how the
@@ -43,6 +44,11 @@ public class FailureInjectingDataStorageManager extends FileDataStorageManager {
      */
     public volatile boolean failLoadTables;
     public final AtomicInteger loadTablesFailures = new AtomicInteger();
+
+    /**
+     * An error thrown by the next load of the tables of a tablespace, once, or null.
+     */
+    public final AtomicReference<Error> loadTablesError = new AtomicReference<>();
 
     /**
      * While true, releasing the primary key index of a table throws, so that closing the table fails.
@@ -82,6 +88,10 @@ public class FailureInjectingDataStorageManager extends FileDataStorageManager {
 
     @Override
     public List<Table> loadTables(LogSequenceNumber sequenceNumber, String tableSpace) throws DataStorageManagerException {
+        Error error = loadTablesError.getAndSet(null);
+        if (error != null) {
+            throw error;
+        }
         if (failLoadTables) {
             loadTablesFailures.incrementAndGet();
             throw new IllegalStateException("simulated unchecked failure while loading the tables of " + tableSpace);

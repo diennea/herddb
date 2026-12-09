@@ -738,6 +738,9 @@ public class TableSpaceManager {
             ScanStatement statement, StatementEvaluationContext context,
             TransactionContext transactionContext, boolean lockRequired, boolean forWrite
     ) throws StatementExecutionException {
+        // reached directly too, by herddb-collections for instance, not only through DBManager; with
+        // an implicit transaction the scan would write a BEGIN to the log
+        checkNodeNotFatal();
         boolean rollbackOnError = false;
         if (transactionContext.transactionId == TransactionContext.AUTOTRANSACTION_ID
                 && (lockRequired || forWrite || context.isForceAcquireWriteLock() || context.isForceRetainReadLock())) {
@@ -1318,6 +1321,9 @@ public class TableSpaceManager {
     }
 
     void runLocalTableCheckPoints() {
+        if (dbmanager.isFatal()) {
+            return;
+        }
         if (isFailed()) {
             // FINE: this runs at every pass of the activator while the tablespace stays failed
             LOGGER.log(Level.FINE, "Local table checkpoints of tablespace {0} skipped: the tablespace is failed", tableSpaceName);
@@ -1331,7 +1337,13 @@ public class TableSpaceManager {
             if (tableManager != null) {
                 try {
                     tableManager.checkpoint(false);
-                } catch (DataStorageManagerException ex) {
+                } catch (ThreadDeath ex) {
+                    throw ex;
+                } catch (Throwable ex) {
+                    // an Error too: it belongs to this table, it must not end the activator
+                    if (dbmanager.handleFatalError("checkpoint of table " + tableSpaceName + "." + table, ex)) {
+                        return;
+                    }
                     if (closed) {
                         // stopped meanwhile: its tables, closed, refuse to checkpoint
                         LOGGER.log(Level.FINE, "checkpoint of table {0}.{1} refused, the tablespace has been closed",
@@ -1349,7 +1361,19 @@ public class TableSpaceManager {
         }
     }
 
+    /**
+     * Refuses a scan or a step of a restore once the node has been stopped by a fatal error, see
+     * {@link DBManager#handleFatalError}: as a statement, it would read or change a memory that may
+     * have been left half changed.
+     */
+    private void checkNodeNotFatal() throws StatementExecutionException {
+        if (dbmanager.isFatal()) {
+            throw dbmanager.fatalStateError();
+        }
+    }
+
     public void restoreRawDumpedEntryLogs(List<DumpedLogEntry> entries) throws DataStorageManagerException, DDLException, EOFException {
+        checkNodeNotFatal();
         long lockStamp = acquireWriteLock("restoreRawDumpedEntryLogs");
         try {
             for (DumpedLogEntry ld : entries) {
@@ -1362,6 +1386,7 @@ public class TableSpaceManager {
     }
 
     public void beginRestoreTable(byte[] tableDef, LogSequenceNumber dumpLogSequenceNumber) {
+        checkNodeNotFatal();
         Table table = Table.deserialize(tableDef);
         long lockStamp = acquireWriteLock("beginRestoreTable " + table.name);
         try {
@@ -1383,6 +1408,7 @@ public class TableSpaceManager {
      * here waits for callbacksExecutor.
      */
     public void restoreTableData(String table, List<Record> records) throws DataStorageManagerException {
+        checkNodeNotFatal();
         long lockStamp = acquireWriteLock("restoreTableData " + table);
         try {
             AbstractTableManager tableManager = tables.get(table);
@@ -1403,6 +1429,7 @@ public class TableSpaceManager {
      * ROLLBACK out until the indexes are complete. Nothing here waits for callbacksExecutor.
      */
     public void restoreTableFinished(String table, List<Index> indexes) {
+        checkNodeNotFatal();
         long lockStamp = acquireWriteLock("restoreTableFinished " + table);
         try {
             TableManager tableManager = (TableManager) tables.get(table);
@@ -1418,6 +1445,7 @@ public class TableSpaceManager {
     }
 
     public void restoreRawDumpedTransactions(List<Transaction> entries) {
+        checkNodeNotFatal();
         for (Transaction ld : entries) {
             LOGGER.log(Level.INFO, "restore transaction " + ld);
             transactions.put(ld.transactionId, ld);
@@ -1599,6 +1627,7 @@ public class TableSpaceManager {
     }
 
     public void restoreFinished() throws DataStorageManagerException {
+        checkNodeNotFatal();
         LOGGER.log(Level.INFO, "restore finished of tableSpace " + tableSpaceName + ". requesting checkpoint");
         transactions.clear();
         checkpoint(false, false, false);
@@ -1660,12 +1689,20 @@ public class TableSpaceManager {
      * checkpoint. This is the single entry point for every failure; the reason is logged once, at
      * the first failure.
      *
+     * <p>
+     * A fatal cause (see {@link DBManager#isFatalError}) stops the whole node too, see
+     * {@link DBManager#handleFatalError}: the tablespace is then not restarted.
+     * </p>
+     *
      * @param reason what failed, for the log
      * @param cause the error, or null
      */
     public void setFailed(String reason, Throwable cause) {
         if (failed.compareAndSet(false, true)) {
             LOGGER.log(Level.SEVERE, "tablespace " + tableSpaceName + " on " + nodeId + " marked as failed: " + reason, cause);
+        }
+        if (cause != null) {
+            dbmanager.handleFatalError("tablespace " + tableSpaceName + ": " + reason, cause);
         }
         dbmanager.triggerActivator(ActivatorRunRequest.FULL);
     }
@@ -1918,6 +1955,11 @@ public class TableSpaceManager {
             Statement statement, StatementEvaluationContext context,
             TransactionContext transactionContext
     ) throws StatementExecutionException {
+
+        if (dbmanager.isFatal()) {
+            // reached directly too, by herddb-collections for instance, not only through DBManager
+            return Futures.exception(dbmanager.fatalStateError());
+        }
 
         if (isFailedForGood() && !isAcceptedWhenFailedForGood(statement, transactionContext)) {
             // not a retriable error: this tablespace will never accept a write again
@@ -3196,6 +3238,11 @@ public class TableSpaceManager {
     private void refuseCheckpointIfFailed() throws DataStorageManagerException {
         if (isFailed()) {
             throw new DataStorageManagerException("tablespace " + tableSpaceName + " is failed, checkpoint refused");
+        }
+        if (dbmanager.isFatal()) {
+            // the memory of any tablespace may have been left half changed by the fatal error
+            throw new DataStorageManagerException("node " + nodeId + " has been stopped by a fatal error, checkpoint of tablespace "
+                    + tableSpaceName + " refused");
         }
     }
 

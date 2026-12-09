@@ -106,6 +106,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -164,6 +165,28 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
     private boolean haltOnTableSpaceBootError = ServerConfiguration.PROPERTY_HALT_ON_TABLESPACE_BOOT_ERROR_DEAULT;
     private Runnable haltProcedure = DefaultJVMHalt.INSTANCE;
     private final AtomicLong lastCheckPointTs = new AtomicLong(System.currentTimeMillis());
+
+    /**
+     * The first fatal error, see {@link #handleFatalError}, or null.
+     */
+    private final AtomicReference<Throwable> fatalError = new AtomicReference<>();
+    private volatile FatalErrorHandler fatalErrorHandler;
+
+    /**
+     * Told once, on the thread that caught it, of the fatal error that has stopped this node, see
+     * {@link #handleFatalError}.
+     */
+    @FunctionalInterface
+    public interface FatalErrorHandler {
+
+        /**
+         * Called once the node has entered the fatal state, which it never leaves. It runs on the
+         * thread that caught the error, which may hold locks of the engine, and with little or no
+         * memory left: it must neither wait for the engine nor allocate much. A host that cannot
+         * keep running without the database exits the process here.
+         */
+        void onFatalError(Throwable error);
+    }
 
     private final RunningStatementsStats runningStatements;
     private final ExecutorService followersThreadPool;
@@ -309,6 +332,123 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
 
     public void setHaltProcedure(Runnable haltProcedure) {
         this.haltProcedure = haltProcedure;
+    }
+
+    /**
+     * Sets the handler told of the fatal error that stops this node, see {@link #handleFatalError};
+     * to be set before {@link #start()}. By default there is none: the node only enters the fatal
+     * state, and the process hosting it, an embedding application for instance, keeps running.
+     */
+    public void setFatalErrorHandler(FatalErrorHandler fatalErrorHandler) {
+        this.fatalErrorHandler = fatalErrorHandler;
+    }
+
+    /**
+     * Tells whether an error is fatal for the node: a {@link VirtualMachineError}
+     * ({@link OutOfMemoryError}, {@link StackOverflowError}, {@link InternalError},
+     * {@link UnknownError}), possibly wrapped as the cause of another error. After such an error
+     * nothing done by the JVM can be trusted: the thread that got it may have left a structure of
+     * the engine half changed, with no other trace than the error itself. Any other error is
+     * handled as an exception.
+     * <p>
+     * An {@link OutOfMemoryError} for direct memory is not fatal, see {@link #isDirectMemoryError}:
+     * it is thrown only by the allocation of an off-heap buffer, a page write or a network buffer for
+     * instance, before anything is changed, and leaves the heap and the JVM sound. It is handled as
+     * any other error: the tablespace that got it, if any, is failed and restarted.
+     * </p>
+     */
+    public static boolean isFatalError(Throwable error) {
+        int depth = 0;
+        for (Throwable t = error; t != null && depth < 32; t = t.getCause(), depth++) {
+            if (t instanceof VirtualMachineError && !isDirectMemoryError(t)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Tells whether an error is an {@link OutOfMemoryError} reporting that direct memory is
+     * exhausted: the one thrown by the JDK allocating a direct buffer (its message is "Direct buffer
+     * memory" up to JDK 11, "Cannot reserve N bytes of direct buffer memory (...)" since JDK 16), or
+     * Netty's {@code OutOfDirectMemoryError}, recognised by its name so that a relocated copy of
+     * Netty is recognised too.
+     */
+    static boolean isDirectMemoryError(Throwable error) {
+        if (!(error instanceof OutOfMemoryError)) {
+            return false;
+        }
+        String className = error.getClass().getName();
+        if (className.equals("OutOfDirectMemoryError") || className.endsWith(".OutOfDirectMemoryError")) {
+            return true;
+        }
+        if (error.getClass() != OutOfMemoryError.class) {
+            return false;
+        }
+        String message = error.getMessage();
+        return message != null
+                && (message.equals("Direct buffer memory") || message.contains("bytes of direct buffer memory"));
+    }
+
+    /**
+     * Handles an error caught by the engine: if it is fatal (see {@link #isFatalError}) the node
+     * enters the fatal state, which it never leaves: the activator does no more work (no tablespace
+     * is booted, restarted, checkpointed or reported alive any more) without dying, every new
+     * statement and every checkpoint is refused, and the {@link FatalErrorHandler}, if any, is told.
+     * The error is logged once, at the first fatal error. The node is meant to be closed, and the
+     * process restarted, so that every tablespace is rebuilt from its last checkpoint and its log.
+     *
+     * @param where what was being done, for the log
+     * @return true if the error is fatal
+     */
+    public boolean handleFatalError(String where, Throwable error) {
+        if (!isFatalError(error)) {
+            return false;
+        }
+        if (fatalError.compareAndSet(null, error)) {
+            try {
+                LOGGER.log(Level.SEVERE, "node " + nodeId + " stopped by a fatal error (" + where + "): no tablespace is booted"
+                        + " or restarted any more and every statement is refused, the process must be restarted", error);
+            } catch (Throwable logError) {
+                // nothing more can be done: the fatal state is set anyway
+            }
+            FatalErrorHandler handler = fatalErrorHandler;
+            if (handler != null) {
+                try {
+                    handler.onFatalError(error);
+                } catch (Throwable handlerError) {
+                    try {
+                        LOGGER.log(Level.SEVERE, "the fatal error handler of node " + nodeId + " failed", handlerError);
+                    } catch (Throwable logError) {
+                        // ignored, see above
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Tells whether this node has been stopped by a fatal error, see {@link #handleFatalError}.
+     */
+    public boolean isFatal() {
+        return fatalError.get() != null;
+    }
+
+    /**
+     * The fatal error that has stopped this node, see {@link #handleFatalError}, or null.
+     */
+    public Throwable getFatalError() {
+        return fatalError.get();
+    }
+
+    /**
+     * The error refusing a statement, or a step of a restore, once this node has been stopped by a
+     * fatal error, see {@link #handleFatalError}.
+     */
+    StatementExecutionException fatalStateError() {
+        return new StatementExecutionException("node " + nodeId + " has been stopped by a fatal error ("
+                + fatalError.get() + "): it accepts no statements, it must be restarted");
     }
 
     public boolean isErrorIfNotLeader() {
@@ -609,6 +749,10 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
 
     private void handleTableSpace(TableSpace tableSpace) throws DataStorageManagerException, LogNotAvailableException, MetadataStorageManagerException, DDLException {
         String tableSpaceName = tableSpace.name;
+        if (isFatal()) {
+            // nothing is booted, stopped or restarted any more
+            return;
+        }
 
         TableSpaceManager actual_manager = tablesSpaces.get(tableSpaceName);
         if (actual_manager != null && actual_manager.isFailed()) {
@@ -732,6 +876,9 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
     }
 
     public CompletableFuture<StatementExecutionResult> executeStatementAsync(Statement statement, StatementEvaluationContext context, TransactionContext transactionContext) {
+        if (isFatal()) {
+            return Futures.exception(fatalStateError());
+        }
         context.setDefaultTablespace(statement.getTableSpace());
         context.setManager(this);
         context.setTransactionContext(transactionContext);
@@ -819,6 +966,9 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
     }
 
     public CompletableFuture<StatementExecutionResult> executePlanAsync(ExecutionPlan plan, StatementEvaluationContext context, TransactionContext transactionContext) {
+        if (isFatal()) {
+            return Futures.exception(fatalStateError());
+        }
         try {
             context.setManager(this);
             plan.validateContext(context);
@@ -862,6 +1012,9 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
     }
 
     public DataScanner scan(ScanStatement statement, StatementEvaluationContext context, TransactionContext transactionContext) throws StatementExecutionException {
+        if (isFatal()) {
+            throw fatalStateError();
+        }
         context.setDefaultTablespace(statement.getTableSpace());
         context.setManager(this);
         context.setTransactionContext(transactionContext);
@@ -978,9 +1131,14 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
     /**
      * Checkpoints every tablespace running on this node, except the failed ones, which must never
      * write a checkpoint. A tablespace failing to checkpoint does not stop the others: the first
-     * error is rethrown at the end, with the following ones suppressed.
+     * error is rethrown at the end, with the following ones suppressed. A fatal error (see
+     * {@link #handleFatalError}) stops the checkpoint at once, and once in the fatal state the node
+     * refuses to checkpoint.
      */
     public void checkpoint() throws DataStorageManagerException, LogNotAvailableException {
+        if (isFatal()) {
+            throw new DataStorageManagerException("node " + nodeId + " has been stopped by a fatal error, checkpoint refused");
+        }
         Throwable error = null;
         for (TableSpaceManager man : tablesSpaces.values()) {
             if (man.isFailed()) {
@@ -997,7 +1155,14 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
                 throw err;
             } catch (Throwable err) {
                 // DataStorageManagerException and LogNotAvailableException included, and an Error,
-                // which belongs to that tablespace as much as an exception does
+                // which belongs to that tablespace as much as an exception does, unless it is fatal
+                if (handleFatalError("checkpoint of tablespace " + man.getTableSpaceName(), err)) {
+                    if (error != null) {
+                        err.addSuppressed(error);
+                    }
+                    error = err;
+                    break;
+                }
                 if (man.isFailed()) {
                     // refused because the tablespace failed meanwhile, or failed by this checkpoint:
                     // either way the failure has already been reported, when it was marked as failed
@@ -1094,7 +1259,11 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
     public void dumpTableSpace(String tableSpace, String dumpId, Pdu message, Channel channel, int fetchSize, boolean includeLog) {
         TableSpaceManager manager = tablesSpaces.get(tableSpace);
         ByteBuf resp;
-        if (manager == null) {
+        if (isFatal()) {
+            resp = PduCodec.ErrorResponse.write(message.messageId, fatalStateError().getMessage());
+            channel.sendReplyMessage(message.messageId, resp);
+            return;
+        } else if (manager == null) {
             resp = PduCodec.ErrorResponse.write(message.messageId, "tableSpace " + tableSpace + " not booted here");
             channel.sendReplyMessage(message.messageId, resp);
             return;
@@ -1239,13 +1408,19 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
             }
         }
 
+        /**
+         * The loop of the activator, until the node is closed. No error ends it, so that the
+         * thread never dies silently: a non fatal one is logged and the next pass runs as usual.
+         * Once the node has been stopped by a fatal error (see {@link #handleFatalError}) the
+         * passes are no longer run, but the thread stays alive, waiting for the node to be closed:
+         * closing it then releases every resource here, as usual.
+         */
         @Override
         public void run() {
             try {
-                try {
-
-                    while (!stopped.get()) {
-
+                boolean fatalReported = false;
+                while (!stopped.get()) {
+                    try {
                         runLock.lock();
                         try {
 
@@ -1264,11 +1439,23 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
                             type = ActivatorRunRequest.FULL;
                         }
                         activatorQueue.clear();
-                        if (!stopped.get()) {
+                        if (isFatal()) {
+                            if (!fatalReported) {
+                                fatalReported = true;
+                                LOGGER.log(Level.SEVERE, "{0} activator stopped by a fatal error, waiting for the node to be closed", nodeId);
+                            }
+                        } else if (!stopped.get()) {
                             executeActivator(type);
                         }
+                    } catch (InterruptedException ee) {
+                        break;
+                    } catch (ThreadDeath err) {
+                        throw err;
+                    } catch (Throwable err) {
+                        if (!handleFatalError("activator", err)) {
+                            LOGGER.log(Level.SEVERE, "unexpected error in the activator", err);
+                        }
                     }
-                } catch (InterruptedException ee) {
                 }
 
                 generalLock.writeLock().lock();
@@ -1276,7 +1463,9 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
                     for (Map.Entry<String, TableSpaceManager> manager : tablesSpaces.entrySet()) {
                         try {
                             manager.getValue().close();
-                        } catch (Exception err) {
+                        } catch (ThreadDeath err) {
+                            throw err;
+                        } catch (Throwable err) {
                             LOGGER.log(Level.SEVERE, "error during shutdown of manager of tablespace " + manager.getKey(), err);
                         }
                     }
@@ -1300,8 +1489,11 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
                     LOGGER.log(Level.SEVERE, "error during shutdown", err);
                 }
                 LOGGER.log(Level.FINE, "{0} activator stopped", nodeId);
-            } catch (RuntimeException err) {
-                LOGGER.log(Level.SEVERE, "fatal activator erro", err);
+            } catch (ThreadDeath err) {
+                throw err;
+            } catch (Throwable err) {
+                handleFatalError("activator shutdown", err);
+                LOGGER.log(Level.SEVERE, "error while stopping the activator", err);
             }
         }
 
@@ -1338,17 +1530,23 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
                     } catch (ThreadDeath error) {
                         throw error;
                     } catch (RuntimeException | Error error) {
-                        // whatever the error, the local table checkpoints and the abandoned
-                        // transactions below must still be handled; checkpoint() has already
-                        // reported every failure
+                        // whatever the error, unless fatal, the local table checkpoints and the
+                        // abandoned transactions below must still be handled; checkpoint() has
+                        // already reported every failure, and entered the fatal state if needed
                         LOGGER.log(Level.FINE, "checkpoint failed", error);
                     }
                 }
+            }
+            if (isFatal()) {
+                return;
             }
             if (!checkpointDone && type.enableTableCheckPoints()) {
                 for (TableSpaceManager man : tablesSpaces.values()) {
                     man.runLocalTableCheckPoints();
                 }
+            }
+            if (isFatal()) {
+                return;
             }
             if (!checkpointDone && type.enableAbandonedTransactionsMaintenaince()) {
                 for (TableSpaceManager man : tablesSpaces.values()) {
@@ -1359,8 +1557,13 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
                     }
                 }
             }
-        } catch (RuntimeException err) {
-            LOGGER.log(Level.SEVERE, "Fatal error during a system management task", err);
+        } catch (ThreadDeath err) {
+            throw err;
+        } catch (Throwable err) {
+            // an Error too: a non fatal one must not end the activator, see Activator.run
+            if (!handleFatalError("system management task", err)) {
+                LOGGER.log(Level.SEVERE, "Error during a system management task", err);
+            }
         }
 
     }
@@ -1386,12 +1589,23 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
                 currentTableSpaceMetadata.put(tableSpaceMetadata.uuid, tableSpaceMetadata);
                 try {
                     handleTableSpace(tableSpaceMetadata);
-                } catch (Exception err) {
+                } catch (ThreadDeath err) {
+                    throw err;
+                } catch (Throwable err) {
+                    // an Error too: a non fatal one is handled as an exception, and the pass goes on
+                    // with the other tablespaces
+                    if (handleFatalError("handling tablespace " + tableSpace, err)) {
+                        return true;
+                    }
                     LOGGER.log(Level.SEVERE, "cannot handle tablespace " + tableSpace, err);
                     if (haltOnTableSpaceBootError && haltProcedure != null) {
                         err.printStackTrace();
                         haltProcedure.run();
                     }
+                }
+                if (isFatal()) {
+                    // caught elsewhere meanwhile, by a statement or a follower for instance
+                    return true;
                 }
             }
         } catch (MetadataStorageManagerException error) {
@@ -1399,6 +1613,10 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
             return true;
         } finally {
             generalLock.writeLock().unlock();
+        }
+        if (isFatal()) {
+            // no failed tablespace is restarted, and the node is no longer reported alive
+            return true;
         }
         List<TableSpaceManager> followingActiveTableSpaces = new ArrayList<>();
         Set<String> failedTableSpaces = new HashSet<>();
