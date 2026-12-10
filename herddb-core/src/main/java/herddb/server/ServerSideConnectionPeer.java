@@ -29,6 +29,7 @@ import herddb.client.ClientConfiguration;
 import herddb.client.DMLResult;
 import herddb.client.HDBException;
 import herddb.client.ScanResultSet;
+import herddb.client.impl.LeaderChangedException;
 import herddb.codec.RecordSerializer;
 import herddb.core.HerdDBInternalException;
 import herddb.core.RunningStatementInfo;
@@ -36,6 +37,7 @@ import herddb.core.RunningStatementsStats;
 import herddb.core.TableSpaceManager;
 import herddb.core.stats.ConnectionsInfo;
 import herddb.log.LogSequenceNumber;
+import herddb.metadata.MetadataStorageManagerException;
 import herddb.model.DDLStatementExecutionResult;
 import herddb.model.DMLStatementExecutionResult;
 import herddb.model.DataConsistencyStatementResult;
@@ -45,6 +47,7 @@ import herddb.model.DuplicatePrimaryKeyException;
 import herddb.model.GetResult;
 import herddb.model.Index;
 import herddb.model.NotLeaderException;
+import herddb.model.OutcomeUnknownException;
 import herddb.model.Record;
 import herddb.model.ScanResult;
 import herddb.model.Statement;
@@ -53,6 +56,7 @@ import herddb.model.StatementExecutionException;
 import herddb.model.StatementExecutionResult;
 import herddb.model.Table;
 import herddb.model.TableAwareStatement;
+import herddb.model.TableSpaceFailedException;
 import herddb.model.Transaction;
 import herddb.model.TransactionContext;
 import herddb.model.TransactionResult;
@@ -87,8 +91,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.apache.calcite.tools.ValidationException;
@@ -304,8 +310,131 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
         }
     }
 
+    /**
+     * How deep the chain of causes of an error is searched, see {@link #findCause}.
+     */
+    private static final int MAX_CAUSE_DEPTH = 32;
+
+    /**
+     * Strips the wrappers that asynchronous execution puts around the error of a statement.
+     */
+    private static Throwable unwrapAsyncFailure(Throwable err) {
+        int depth = 0;
+        while ((err instanceof CompletionException || err instanceof ExecutionException)
+                && err.getCause() != null && depth++ < MAX_CAUSE_DEPTH) {
+            err = err.getCause();
+        }
+        return err;
+    }
+
+    /**
+     * Strips the wrappers that only carry the error of a statement to the caller: those of the
+     * asynchronous execution, and the plain SQLException that the local mode methods put around it.
+     * Any other error that has a cause is an error of its own, which may have been raised because
+     * the statement had already done something.
+     */
+    private static Throwable unwrapTransport(Throwable err) {
+        int depth = 0;
+        while ((err instanceof CompletionException || err instanceof ExecutionException || err.getClass() == SQLException.class)
+                && err.getCause() != null && depth++ < MAX_CAUSE_DEPTH) {
+            err = err.getCause();
+        }
+        return err;
+    }
+
+    /**
+     * Searches the error and its chain of causes for an error of the given type.
+     *
+     * @return the first error of the given type found in the chain, or null
+     */
+    private static <T extends Throwable> T findCause(Throwable err, Class<T> type) {
+        int depth = 0;
+        for (Throwable t = err; t != null && depth < MAX_CAUSE_DEPTH; t = t.getCause(), depth++) {
+            if (type.isInstance(t)) {
+                return type.cast(t);
+            }
+        }
+        return null;
+    }
+
     private static ByteBuf composeErrorResponse(long messageId, Throwable err) {
-        return PduCodec.ErrorResponse.write(messageId, err, err instanceof NotLeaderException, false);
+        return composeErrorResponse(messageId, err, true);
+    }
+
+    /**
+     * Builds the error response for a request.
+     * <p>
+     * A statement whose outcome is unknown (it failed after its change had been written to the log)
+     * is flagged as such, and never as to be retried, even if it was refused for some other reason
+     * too: running it again could apply it twice. The whole chain of causes is searched for it, to
+     * stay on the safe side. A statement refused because this node does not lead the tablespace, or
+     * because the tablespace has failed and is being restarted (see
+     * {@link herddb.model.TableSpaceFailedException}), is flagged as to be retried, unless the
+     * request may already have changed something before that refusal. Only the refusal itself
+     * counts, once the wrappers of the transport are stripped (see {@link #unwrapTransport}): an
+     * error that keeps a refusal as its cause may have been raised because the statement had
+     * already done something.
+     * </p>
+     *
+     * @param retriable false when the request may have changed something before failing, as a batch
+     * whose first statements have been executed: running it again would execute them twice
+     */
+    static ByteBuf composeErrorResponse(long messageId, Throwable err, boolean retriable) {
+        Throwable error = unwrapTransport(err);
+        boolean outcomeUnknown = findCause(error, OutcomeUnknownException.class) != null;
+        boolean notLeader = retriable && !outcomeUnknown && error instanceof NotLeaderException;
+        return PduCodec.ErrorResponse.write(messageId, error, notLeader, false, outcomeUnknown);
+    }
+
+    /**
+     * Converts the error of a statement executed in local mode, without going through the network,
+     * into the exception that the client would have got through the network, see
+     * {@link #composeErrorResponse(long, Throwable, boolean)}: a client retries a
+     * {@link LeaderChangedException}, and never a
+     * {@link herddb.client.impl.OutcomeUnknownException}.
+     * <p>
+     * A client retries a LeaderChangedException without any limit, and in local mode it can only ask
+     * this same node again: a refusal becomes one only when waiting can help, that is when the
+     * tablespace has failed and is being restarted (see {@link herddb.model.TableSpaceFailedException}),
+     * or when this node knows the tablespace, which may still be booting, or whose leadership may be
+     * moving. A tablespace that does not exist, a misspelled name for instance, gives a plain error.
+     * </p>
+     *
+     * @param retriable false when the request may have changed something before failing
+     * @param tableSpace the tablespace of the request
+     */
+    private HDBException toClientException(Throwable err, boolean retriable, String tableSpace) {
+        return toClientException(err, retriable, () -> isKnownTableSpace(tableSpace));
+    }
+
+    /**
+     * See {@link #toClientException(Throwable, boolean, String)}.
+     *
+     * @param knownTableSpace tells whether this node knows the tablespace of the request
+     */
+    static HDBException toClientException(Throwable err, boolean retriable, BooleanSupplier knownTableSpace) {
+        Throwable error = unwrapTransport(err);
+        OutcomeUnknownException outcomeUnknown = findCause(error, OutcomeUnknownException.class);
+        if (outcomeUnknown != null) {
+            return new herddb.client.impl.OutcomeUnknownException(outcomeUnknown.toString(), outcomeUnknown);
+        }
+        if (retriable && error instanceof NotLeaderException
+                && (error instanceof TableSpaceFailedException || knownTableSpace.getAsBoolean())) {
+            return new LeaderChangedException(error.toString(), error);
+        }
+        return new HDBException(err);
+    }
+
+    private boolean isKnownTableSpace(String tableSpace) {
+        if (tableSpace == null) {
+            return false;
+        }
+        try {
+            return server.getManager().getMetadataStorageManager().describeTableSpace(tableSpace) != null;
+        } catch (MetadataStorageManagerException | RuntimeException err) {
+            LOGGER.log(Level.FINE, "cannot tell whether tablespace " + tableSpace + " exists", err);
+            return false;
+        }
     }
 
     private void handleTableRestoreFinished(Pdu message, Channel channel) {
@@ -642,7 +771,9 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
                 @Override
                 public void accept(StatementExecutionResult result, Throwable error) {
                     if (error != null) {
-                        ByteBuf errorMsg = composeErrorResponse(message.messageId, error);
+                        // once a statement of the batch has been executed, running the batch again
+                        // would execute that statement twice
+                        ByteBuf errorMsg = composeErrorResponse(message.messageId, error, current == 1);
                         channel.sendReplyMessage(message.messageId, errorMsg);
                         message.close();
                         runningStatements.unregisterRunningStatement(statementInfo);
@@ -760,7 +891,7 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
             while (err instanceof CompletionException) {
                 err = err.getCause();
             }
-            throw new HDBException(err);
+            throw toClientException(err, true, tablespace);
         }
     }
 
@@ -823,7 +954,7 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
             while (err instanceof CompletionException) {
                 err = err.getCause();
             }
-            throw new HDBException(err);
+            throw toClientException(err, true, tablespace);
         }
     }
 
@@ -876,14 +1007,9 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
             try {
                 runningStatements.unregisterRunningStatement(statementInfo);
                 if (err != null) {
-                    while (err instanceof CompletionException) {
-                        err = err.getCause();
-                    }
+                    err = unwrapAsyncFailure(err);
                     if (err instanceof DuplicatePrimaryKeyException) {
                         ByteBuf error = PduCodec.ErrorResponse.writeSqlIntegrityConstraintsViolation(message.messageId, new SQLIntegrityConstraintViolationException(err));
-                        channel.sendReplyMessage(message.messageId, error);
-                    } else if (err instanceof NotLeaderException) {
-                        ByteBuf error = composeErrorResponse(message.messageId, err);
                         channel.sendReplyMessage(message.messageId, error);
                     } else if (err instanceof StatementExecutionException) {
                         ByteBuf error = composeErrorResponse(message.messageId, err);
@@ -979,7 +1105,7 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
             TransactionContext transactionContext = new TransactionContext(txId);
             server.getManager().executeStatement(statement, StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), transactionContext);
         } catch (HerdDBInternalException t) {
-            throw new HDBException(t);
+            throw toClientException(t, true, tableSpace);
         }
     }
 
@@ -989,7 +1115,7 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
             TransactionContext transactionContext = new TransactionContext(txId);
             server.getManager().executeStatement(statement, StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), transactionContext);
         } catch (HerdDBInternalException t) {
-            throw new HDBException(t);
+            throw toClientException(t, true, tableSpace);
         }
     }
 
@@ -999,7 +1125,7 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
             TransactionContext transactionContext = TransactionContext.NO_TRANSACTION;
             return server.getManager().executeStatement(statement, StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), transactionContext).transactionId;
         } catch (HerdDBInternalException t) {
-            throw new HDBException(t);
+            throw toClientException(t, true, tableSpace);
         }
     }
 
@@ -1036,10 +1162,10 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
             res.whenComplete((result, err) -> {
                 try {
                     if (err != null) {
-                        if (err instanceof NotLeaderException) {
-                            ByteBuf error = composeErrorResponse(message.messageId, err);
-                            channel.sendReplyMessage(message.messageId, error);
-                        } else if (err instanceof StatementExecutionException) {
+                        // a refusal reaches here wrapped, as a BEGIN refused by a failed tablespace:
+                        // composeErrorResponse recognizes it once the wrappers of the transport are stripped
+                        err = unwrapAsyncFailure(err);
+                        if (err instanceof StatementExecutionException) {
                             ByteBuf error = composeErrorResponse(message.messageId, err);
                             channel.sendReplyMessage(message.messageId, error);
                         } else {
@@ -1182,7 +1308,7 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
             } else {
                 LOGGER.log(Level.SEVERE, "error on scanner: " + err, err);
             }
-            throw new HDBException(err);
+            throw toClientException(err, true, tableSpace);
         }
     }
 
@@ -1195,6 +1321,9 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
         for (int i = 0; i < originalBatch.size(); i++) {
             batch.add(PduCodec.normalizeParametersList(originalBatch.get(i)));
         }
+        // set when a statement of the batch fails after some have been executed: running the batch
+        // again would execute those twice
+        AtomicBoolean failedAfterFirstStatement = new AtomicBoolean();
         try {
 
             List<TranslatedQuery> queries = new ArrayList<>();
@@ -1221,6 +1350,7 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
                 @Override
                 public void accept(StatementExecutionResult result, Throwable error) {
                     if (error != null) {
+                        failedAfterFirstStatement.set(current > 1);
                         finalResult.completeExceptionally(error);
                         return;
                     }
@@ -1288,12 +1418,12 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
             return returnedValues;
 
         } catch (HerdDBInternalException err) {
-            throw new HDBException(err);
+            throw toClientException(err, true, tableSpace);
         } catch (InterruptedException err) {
             Thread.currentThread().interrupt();
             throw new HDBException(err);
         } catch (ExecutionException err) {
-            throw new HDBException(err.getCause());
+            throw toClientException(err.getCause(), !failedAfterFirstStatement.get(), tableSpace);
         }
     }
 
