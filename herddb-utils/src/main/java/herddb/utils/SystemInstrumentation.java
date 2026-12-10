@@ -92,6 +92,16 @@ public abstract class SystemInstrumentation {
         notifyListeners(crashpointid, NO_ARGS);
     }
 
+    /**
+     * Reaches an instrumentation point with two arguments, allocating their
+     * array only when there are listeners, so that it can stay on hot paths.
+     */
+    public static void instrumentationPoint(String crashpointid, Object arg1, Object arg2) {
+        if (listeners != null) {
+            notifyListeners(crashpointid, new Object[]{arg1, arg2});
+        }
+    }
+
     public static void instrumentationPoint(String crashpointid, Object... args) {
         notifyListeners(crashpointid, args);
     }

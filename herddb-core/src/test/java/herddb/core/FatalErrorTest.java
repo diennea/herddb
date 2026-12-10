@@ -44,6 +44,7 @@ import herddb.server.ServerConfiguration;
 import herddb.storage.DataStorageManagerException;
 import herddb.utils.DataAccessor;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -54,6 +55,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.StampedLock;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -250,6 +252,47 @@ public class FatalErrorTest {
             assertEquals(Arrays.asList("1=1", "2=2"), rows(reopened));
             assertFalse(reopened.isFatal());
         }
+    }
+
+    /**
+     * A fatal error applying a TRUNCATE TABLE, which runs under the tablespace write lock, written to
+     * the log already: the node stops, the statement fails, and the write lock is released, so that
+     * the node can be closed.
+     */
+    @Test(timeout = 120_000)
+    public void outOfMemoryApplyingATruncateStopsTheNodeAndReleasesTheLock() throws Exception {
+        DBManager manager = startManagerWithData();
+        try {
+            TableSpaceManager tableSpace = manager.getTableSpaceManager("tblspace1");
+            OutOfMemoryError oom = new OutOfMemoryError("simulated");
+            dataStorageManager.truncateKeyToPageError.set(oom);
+            try {
+                executeUpdate(manager, "TRUNCATE TABLE tblspace1.t", Collections.emptyList());
+                fail("the statement must fail");
+            } catch (StatementExecutionException expected) {
+                assertSame(oom, expected.getCause());
+            }
+            assertTrue(manager.isFatal());
+            assertSame(oom, manager.getFatalError());
+            assertEquals(1, fatalErrors.get());
+            assertTrue(tableSpace.isFailed());
+            assertFalse("the tablespace write lock must be released", isTableSpaceWriteLocked(tableSpace));
+            assertStatementsRefused(manager);
+        } finally {
+            closeAndCheckTheActivator(manager);
+        }
+        try (DBManager reopened = newManager()) {
+            reopened.start();
+            assertTrue(reopened.waitForTablespace("tblspace1", 10000));
+            // the TRUNCATE is in the log
+            assertEquals(Collections.emptyList(), rows(reopened));
+        }
+    }
+
+    private static boolean isTableSpaceWriteLocked(TableSpaceManager tableSpaceManager) throws Exception {
+        Field field = TableSpaceManager.class.getDeclaredField("generalLock");
+        field.setAccessible(true);
+        return ((StampedLock) field.get(tableSpaceManager)).isWriteLocked();
     }
 
     @Test

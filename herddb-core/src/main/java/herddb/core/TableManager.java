@@ -116,6 +116,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.StampedLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -641,7 +642,9 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             } else {
                 res = Futures.exception(new StatementExecutionException("not implemented " + statement.getClass()));
             }
-        } catch (RuntimeException err) {
+        } catch (Throwable err) {
+            // not only RuntimeException: a fatal error must release the lock too, and stops the node
+            tableSpaceManager.stopNodeIfFatal(err);
             LOGGER.log(Level.SEVERE, "Unexpected error executing " + statement, err);
             res = Futures.exception(err);
         }
@@ -658,7 +661,10 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
         } catch (StatementExecutionException err) {
             LOGGER.log(Level.SEVERE, "Truncate table failed", err);
             res = Futures.exception(err);
-        } catch (RuntimeException err) {
+        } catch (Throwable err) {
+            // a fatal error too, which stops the node: the caller releases the tablespace write lock
+            // when the future completes
+            tableSpaceManager.stopNodeIfFatal(err);
             LOGGER.log(Level.SEVERE, "Unexpected error executing " + truncate, err);
             res = Futures.exception(err);
         }
@@ -1180,9 +1186,10 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                  * The spare page, a page rebuilt by this checkpoint, is neither a new page nor an active
                  * one: its remaining records can be read, but a statement changing one of them in a
                  * table without secondary indexes fails, after it has been logged, as the page set
-                 * refuses to set an unknown page as dirty. Writes to a failed tablespace are not
-                 * refused before being logged: such a statement fails until the tablespace has been
-                 * restarted.
+                 * refuses to set an unknown page as dirty. A failed tablespace refuses new entries
+                 * (see TableSpaceManager.appendToLog), but a statement that wrote its entry just
+                 * before the failure can still meet the page: it fails as an outcome unknown, and the
+                 * restart from the log applies its change.
                  */
                 page.writable = true;
                 failTableSpace("cannot write new page " + page.pageId, err);
@@ -1314,9 +1321,10 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                  * here: it stays in memory, writable, so that those records can still be read. It is
                  * neither a new page nor an active one: a statement changing one of its records in a
                  * table without secondary indexes fails, after it has been logged, as the page set
-                 * refuses to set an unknown page as dirty. Writes to a failed tablespace are not
-                 * refused before being logged: such a statement fails until the tablespace, failed
-                 * here, has been restarted from the log.
+                 * refuses to set an unknown page as dirty. The tablespace, failed here, refuses new
+                 * entries (see TableSpaceManager.appendToLog), but a statement that wrote its entry
+                 * just before can still meet the page: it fails as an outcome unknown, and the restart
+                 * from the log applies its change.
                  */
                 if (!locked) {
                     lock.lock();
@@ -1534,16 +1542,36 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                 entry = LogEntryFactory.insert(table, key, Bytes.from_array(value), transaction);
             }
             // the log can refuse the entry by throwing: the error must reach the returned future, which
-            // releases the locks of the record and of the unique indexes taken above
+            // releases the locks of the record and of the unique indexes taken above. A failure once the
+            // entry is written fails the tablespace before those locks are released, see
+            // TableSpaceManager.applyAfterAppend
+            boolean upsert = fallbackToUpsert;
+            CommitLogResult written = null;
             try {
-                CommitLogResult pos = log.log(entry, entry.transactionId <= 0);
-                res = pos.logSequenceNumber.thenApplyAsync((lsn) -> {
-                    apply(pos, entry, false);
-                    return new DMLStatementExecutionResult(entry.transactionId, 1, key,
-                            insert.isReturnValues() ? Bytes.from_array(value) : null);
-                }, tableSpaceManager.getCallbacksExecutor());
-            } catch (RuntimeException err) {
-                res = Futures.exception(err);
+                CommitLogResult pos = tableSpaceManager.appendToLog(entry, entry.transactionId <= 0);
+                written = pos;
+                res = tableSpaceManager.applyAfterAppend(pos.logSequenceNumber, new TableSpaceManager.AppendedChange<StatementExecutionResult>() {
+                    @Override
+                    StatementExecutionResult apply() {
+                        TableManager.this.apply(pos, entry, false);
+                        return new DMLStatementExecutionResult(entry.transactionId, 1, key,
+                                insert.isReturnValues() ? Bytes.from_array(value) : null);
+                    }
+
+                    @Override
+                    String describe() {
+                        return (upsert ? "UPSERT" : "INSERT") + " on table " + table.name;
+                    }
+                });
+            } catch (Throwable err) {
+                if (written != null) {
+                    // the entry may be in the log
+                    res = Futures.exception(tableSpaceManager.failureAfterAppend(
+                            () -> (upsert ? "UPSERT" : "INSERT") + " on table " + table.name, err));
+                } else {
+                    tableSpaceManager.stopNodeIfFatal(err);
+                    res = Futures.exception(err);
+                }
             }
         }
         if (uniqueIndexes != null) {
@@ -1896,25 +1924,26 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                                     + " is to big to be update: new size " + size + ", actual size " + DataPage.estimateEntrySize(current)
                                     + ", max size " + maxLogicalPageSize);
                         }
+                        // inside the try: if it fails, the locks of this record are released below
+                        changes.add(new PendingRecordChange(current.key, Bytes.from_array(newValue), lockHandle, uniqueIndexes));
                     } catch (IllegalArgumentException | herddb.utils.IllegalDataAccessException | StatementExecutionException err) {
                         validationError.value = rejectRecordChange(err, lockHandle, uniqueIndexes);
                         // the statement fails as a whole: stop scanning, nothing has been written to the log yet
                         throw new ExitLoop(false);
-                    } catch (RuntimeException err) {
+                    } catch (RuntimeException | Error err) {
                         locksManager.releaseLock(lockHandle);
                         releaseUniqueIndexLocks(uniqueIndexes);
                         throw err;
                     }
-
-                    changes.add(new PendingRecordChange(current.key, Bytes.from_array(newValue), lockHandle, uniqueIndexes));
                     lastKey.value = current.key;
                     lastValue.value = newValue;
                     updateCount.incrementAndGet();
                 }
             }, transaction, true, true);
-        } catch (RuntimeException err) {
+        } catch (Throwable err) {
             // any failure, not only the expected ones: the locks of the records collected so far must
-            // be released, nothing has been written to the log yet
+            // be released, nothing has been written to the log yet. A fatal error stops the node
+            tableSpaceManager.stopNodeIfFatal(err);
             LOGGER.log(Level.SEVERE, "bad error during an update", err);
             releaseLocks(changes);
             return Futures.exception(err);
@@ -1976,25 +2005,26 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                                 }
                             }
                         }
+                        // inside the try: if it fails, the locks of this record are released below
+                        changes.add(new PendingRecordChange(current.key, null, lockHandle, uniqueIndexes));
                     } catch (IllegalArgumentException | herddb.utils.IllegalDataAccessException | StatementExecutionException err) {
                         validationError.value = rejectRecordChange(err, lockHandle, uniqueIndexes);
                         // the statement fails as a whole: stop scanning, nothing has been written to the log yet
                         throw new ExitLoop(false);
-                    } catch (RuntimeException err) {
+                    } catch (RuntimeException | Error err) {
                         locksManager.releaseLock(lockHandle);
                         releaseUniqueIndexLocks(uniqueIndexes);
                         throw err;
                     }
-
-                    changes.add(new PendingRecordChange(current.key, null, lockHandle, uniqueIndexes));
                     lastKey.value = current.key;
                     lastValue.value = current.value;
                     updateCount.incrementAndGet();
                 }
             }, transaction, true, true);
-        } catch (RuntimeException err) {
+        } catch (Throwable err) {
             // any failure, not only the expected ones: the locks of the records collected so far must
-            // be released, nothing has been written to the log yet
+            // be released, nothing has been written to the log yet. A fatal error stops the node
+            tableSpaceManager.stopNodeIfFatal(err);
             LOGGER.log(Level.SEVERE, "bad error during a delete", err);
             releaseLocks(changes);
             return Futures.exception(err);
@@ -2088,22 +2118,30 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             CommitLogResult pos;
             try {
                 entry = changes.get(0).toLogEntry(table, transactionId);
-                pos = log.log(entry, entry.transactionId <= 0);
-            } catch (RuntimeException err) {
+                pos = tableSpaceManager.appendToLog(entry, entry.transactionId <= 0);
+            } catch (Throwable err) {
+                tableSpaceManager.stopNodeIfFatal(err);
                 releaseLocks(changes);
                 return Futures.exception(err);
             }
-            return pos.logSequenceNumber
-                    .whenCompleteAsync((lsn, error) -> {
-                        try {
-                            if (error == null) {
-                                apply(pos, entry, false);
-                            }
-                        } finally {
-                            releaseLocks(changes);
-                        }
-                    }, tableSpaceManager.getCallbacksExecutor())
-                    .thenApply((lsn) -> null);
+            // a failure from here on fails the tablespace before the locks are released, see
+            // TableSpaceManager.applyAfterAppend
+            try {
+                return tableSpaceManager.applyAfterAppend(pos.logSequenceNumber, new TableSpaceManager.AppendedChange<Void>() {
+                    @Override
+                    Void apply() {
+                        TableManager.this.apply(pos, entry, false);
+                        return null;
+                    }
+
+                    @Override
+                    String describe() {
+                        return TableSpaceManager.describe(entry);
+                    }
+                }).whenComplete((v, error) -> releaseLocks(changes));
+            } catch (Throwable err) {
+                return failAfterAppendAndReleaseLocks(() -> TableSpaceManager.describe(entry), err, changes);
+            }
         }
         List<LogEntry> entries = new ArrayList<>(changes.size());
         List<CommitLogResult> positions = new ArrayList<>(changes.size());
@@ -2111,31 +2149,62 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
         try {
             for (PendingRecordChange change : changes) {
                 LogEntry entry = change.toLogEntry(table, transactionId);
-                CommitLogResult pos = log.log(entry, entry.transactionId <= 0);
+                CommitLogResult pos = tableSpaceManager.appendToLog(entry, entry.transactionId <= 0);
                 entries.add(entry);
                 positions.add(pos);
                 writes.add(pos.logSequenceNumber);
             }
-        } catch (RuntimeException err) {
-            releaseLocks(changes);
-            return Futures.exception(err);
+        } catch (Throwable err) {
+            try {
+                Throwable error = err;
+                if (!writes.isEmpty()) {
+                    // the changes written so far belong to the transaction, which may still commit
+                    // them, while none of them has been applied. A fatal error is returned too, once
+                    // the node has been stopped
+                    int failedChange = writes.size() + 1;
+                    error = tableSpaceManager.failureAfterAppend(() -> "cannot write the change " + failedChange + " of " + changes.size()
+                            + " to table " + table.name + " in transaction " + transactionId, err);
+                } else {
+                    tableSpaceManager.stopNodeIfFatal(err);
+                }
+                return Futures.exception(error);
+            } finally {
+                releaseLocks(changes);
+            }
         }
-        return Futures
-                .collect(writes)
-                .whenCompleteAsync((lsns, error) -> {
-                    try {
-                        // in case of any error writing to the log we do not
-                        // apply any of the DML operations
-                        if (error == null) {
-                            for (int i = 0; i < entries.size(); i++) {
-                                apply(positions.get(i), entries.get(i), false);
-                            }
-                        }
-                    } finally {
-                        releaseLocks(changes);
+        // a failure from here on fails the tablespace before the locks are released, see
+        // TableSpaceManager.applyAfterAppend
+        try {
+            return tableSpaceManager.applyAfterAppend(Futures.collect(writes), new TableSpaceManager.AppendedChange<Void>() {
+                @Override
+                Void apply() {
+                    for (int i = 0; i < entries.size(); i++) {
+                        TableManager.this.apply(positions.get(i), entries.get(i), false);
                     }
-                }, tableSpaceManager.getCallbacksExecutor())
-                .thenApply((lsns) -> null);
+                    return null;
+                }
+
+                @Override
+                String describe() {
+                    return changes.size() + " changes to table " + table.name + " in transaction " + transactionId;
+                }
+            }).whenComplete((v, error) -> releaseLocks(changes));
+        } catch (Throwable err) {
+            return failAfterAppendAndReleaseLocks(() -> changes.size() + " changes to table " + table.name
+                    + " in transaction " + transactionId, err, changes);
+        }
+    }
+
+    /**
+     * Handles a failure met once the changes of an UPDATE or a DELETE have been written to the log,
+     * see {@link TableSpaceManager#failAfterAppend}, then releases their locks.
+     */
+    private CompletableFuture<Void> failAfterAppendAndReleaseLocks(Supplier<String> what, Throwable error, List<PendingRecordChange> changes) {
+        try {
+            return Futures.exception(tableSpaceManager.failureAfterAppend(what, error));
+        } finally {
+            releaseLocks(changes);
+        }
     }
 
     /**
@@ -2155,53 +2224,63 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
         List<CompletableFuture<LogSequenceNumber>> writes = new ArrayList<>(changes.size() + 2);
         boolean beginWritten = false;
         try {
-            writes.add(log.log(LogEntryFactory.beginTransaction(transactionId), false).logSequenceNumber);
+            writes.add(tableSpaceManager.appendToLog(LogEntryFactory.beginTransaction(transactionId), false).logSequenceNumber);
             beginWritten = true;
             for (PendingRecordChange change : changes) {
-                writes.add(log.log(change.toLogEntry(table, transactionId), false).logSequenceNumber);
+                writes.add(tableSpaceManager.appendToLog(change.toLogEntry(table, transactionId), false).logSequenceNumber);
             }
-        } catch (RuntimeException err) {
+        } catch (Throwable err) {
             if (beginWritten) {
                 // the COMMIT has not been written: let the followers forget the transaction now, a
                 // replay drops it anyway because it never completes. Without its BEGIN in the log a
                 // ROLLBACK would make the replay fail, so it is written only after the BEGIN.
                 try {
-                    log.log(LogEntryFactory.rollbackTransaction(transactionId), true);
-                } catch (RuntimeException rollbackError) {
+                    tableSpaceManager.appendToLog(LogEntryFactory.rollbackTransaction(transactionId), true);
+                } catch (Throwable rollbackError) {
+                    tableSpaceManager.stopNodeIfFatal(rollbackError);
                     err.addSuppressed(rollbackError);
                 }
             }
+            tableSpaceManager.stopNodeIfFatal(err);
             releaseLocks(changes);
             return Futures.exception(err);
         }
         CommitLogResult commit;
         try {
-            commit = log.log(LogEntryFactory.commitTransaction(transactionId), true);
-        } catch (RuntimeException err) {
+            commit = tableSpaceManager.appendToLog(LogEntryFactory.commitTransaction(transactionId), true);
+        } catch (Throwable err) {
+            // no COMMIT, so the statement has no effect: a replay drops the transaction, which never
+            // completes, as above
+            tableSpaceManager.stopNodeIfFatal(err);
             releaseLocks(changes);
             return Futures.exception(err);
         }
-        writes.add(commit.logSequenceNumber);
-        return Futures
-                .collect(writes)
-                .whenCompleteAsync((lsns, error) -> {
-                    try {
-                        // in case of any error writing to the log we do not
-                        // apply any of the DML operations
-                        if (error == null) {
-                            for (PendingRecordChange change : changes) {
-                                if (change.newValue != null) {
-                                    applyUpdate(change.key, change.newValue);
-                                } else {
-                                    applyDelete(change.key);
-                                }
-                            }
+        // a failure from here on fails the tablespace before the locks are released, see
+        // TableSpaceManager.applyAfterAppend
+        try {
+            writes.add(commit.logSequenceNumber);
+            return tableSpaceManager.applyAfterAppend(Futures.collect(writes), new TableSpaceManager.AppendedChange<Void>() {
+                @Override
+                Void apply() {
+                    for (PendingRecordChange change : changes) {
+                        if (change.newValue != null) {
+                            applyUpdate(change.key, change.newValue);
+                        } else {
+                            applyDelete(change.key);
                         }
-                    } finally {
-                        releaseLocks(changes);
                     }
-                }, tableSpaceManager.getCallbacksExecutor())
-                .thenApply((lsns) -> null);
+                    return null;
+                }
+
+                @Override
+                String describe() {
+                    return changes.size() + " changes to table " + table.name + " in internal transaction " + transactionId;
+                }
+            }).whenComplete((v, error) -> releaseLocks(changes));
+        } catch (Throwable err) {
+            return failAfterAppendAndReleaseLocks(() -> changes.size() + " changes to table " + table.name
+                    + " in internal transaction " + transactionId, err, changes);
+        }
     }
 
     private StatementExecutionResult executeTruncate(TruncateTableStatement truncate, Transaction transaction, StatementEvaluationContext context) throws StatementExecutionException, DataStorageManagerException {
@@ -2238,8 +2317,14 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             long estimatedSize = keyToPage.size();
             LOGGER.log(Level.INFO, "TRUNCATING TABLE {0} with approx {1} records", new Object[]{table.name, estimatedSize});
             LogEntry entry = LogEntryFactory.truncate(table, null);
-            CommitLogResult pos = log.log(entry, entry.transactionId <= 0);
-            apply(pos, entry, false, true);
+            CommitLogResult pos = tableSpaceManager.appendToLog(entry, entry.transactionId <= 0);
+            try {
+                apply(pos, entry, false, true);
+            } catch (Throwable error) {
+                // before the checkpoint lock is released, see TableSpaceManager.failAfterAppend
+                throw tableSpaceManager.failAfterAppend(() -> "cannot apply the TRUNCATE of table " + table.name
+                        + " written to the log", error);
+            }
             applied = true;
             return new DMLStatementExecutionResult(0, estimatedSize > Integer.MAX_VALUE
                     ? Integer.MAX_VALUE : (int) estimatedSize, null, null);
@@ -2444,6 +2529,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             throw new DataStorageManagerException("timed out while acquiring checkpoint lock during a commit");
         }
         try {
+            SystemInstrumentation.instrumentationPoint("tableApplyCommit", table.tablespace, table.name);
             Map<Bytes, Record> changedRecords = transaction.changedRecords.get(table.name);
             // transaction is still holding locks on each record, so we can change records
             Map<Bytes, Record> newRecords = transaction.newRecords.get(table.name);
@@ -2463,6 +2549,16 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                     applyDelete(key);
                 }
             }
+        } catch (Throwable error) {
+            if (!recovery) {
+                // part of the COMMIT may have been applied to this table, and the COMMIT is in the
+                // log: the tablespace is failed before the checkpoint lock is released, so that a
+                // checkpoint of this table never persists the half applied COMMIT, see
+                // TableSpaceManager.failAfterAppend, which handles the error once rethrown
+                failTableSpace("cannot apply the COMMIT of transaction " + transaction.transactionId
+                        + " written to the log", error);
+            }
+            throw error;
         } finally {
             checkpointLock.asReadLock().unlock();
         }
@@ -2527,6 +2623,8 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             // wait for data to be stored to log
             writeResult.getLogSequenceNumber();
         }
+        // a test can make the apply of an entry fail here
+        SystemInstrumentation.instrumentationPoint("tableApplyEntry", this, entry);
 
         switch (entry.type) {
             case LogEntryType.DELETE: {
@@ -2969,6 +3067,9 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             /* Try allocate a new page if no already done */
             insertionPageId = allocateLivePage(insertionPageId);
         }
+
+        // a test can make the apply fail here, with the record in a page but not in keyToPage
+        SystemInstrumentation.instrumentationPoint("tableApplyInsertBeforeKeyToPage", this, key);
 
         /* Insert  the value on keyToPage */
         if (!keyToPage.put(key, insertionPageId, null)) {

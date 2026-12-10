@@ -75,6 +75,7 @@ import herddb.model.Index;
 import herddb.model.IndexAlreadyExistsException;
 import herddb.model.IndexDoesNotExistException;
 import herddb.model.NodeMetadata;
+import herddb.model.OutcomeUnknownException;
 import herddb.model.Record;
 import herddb.model.Statement;
 import herddb.model.StatementEvaluationContext;
@@ -86,6 +87,7 @@ import herddb.model.TableAwareStatement;
 import herddb.model.TableDoesNotExistException;
 import herddb.model.TableSpace;
 import herddb.model.TableSpaceDoesNotExistException;
+import herddb.model.TableSpaceFailedException;
 import herddb.model.Transaction;
 import herddb.model.TransactionContext;
 import herddb.model.TransactionResult;
@@ -102,6 +104,11 @@ import herddb.model.commands.RollbackTransactionStatement;
 import herddb.model.commands.SQLPlannedOperationStatement;
 import herddb.model.commands.ScanStatement;
 import herddb.model.commands.TruncateTableStatement;
+import herddb.model.planner.DeleteOp;
+import herddb.model.planner.InsertOp;
+import herddb.model.planner.PlannerOp;
+import herddb.model.planner.ReplaceOp;
+import herddb.model.planner.UpdateOp;
 import herddb.network.Channel;
 import herddb.network.ServerHostData;
 import herddb.proto.Pdu;
@@ -139,12 +146,14 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.StampedLock;
 import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -406,15 +415,43 @@ public class TableSpaceManager {
         if (!position.deferred || position.sync) {
             // this will wait for the write to be acknowledged by the log
             // it can throw LogNotAvailableException
-            this.actualLogSequenceNumber = position.getLogSequenceNumber();
+            LogSequenceNumber writtenAt;
+            try {
+                writtenAt = position.getLogSequenceNumber();
+            } catch (LogNotAvailableException err) {
+                if (recovery) {
+                    throw err;
+                }
+                // the entry may be in the log even if its write is reported as failed
+                OutcomeUnknownException outcomeUnknown = failAfterAppend(() -> "the write of " + describe(entry) + " to the log failed", err);
+                // restored only now: logging the failure may clear it
+                restoreInterruptStatus(err);
+                throw outcomeUnknown;
+            }
+            this.actualLogSequenceNumber = writtenAt;
             if (LOGGER.isLoggable(Level.FINEST)) {
-                LOGGER.log(Level.FINEST, "apply {0} {1}", new Object[]{position.getLogSequenceNumber(), entry});
+                LOGGER.log(Level.FINEST, "apply {0} {1}", new Object[]{writtenAt, entry});
             }
         } else {
             if (LOGGER.isLoggable(Level.FINEST)) {
                 LOGGER.log(Level.FINEST, "apply {0} {1}", new Object[]{position, entry});
             }
         }
+        if (recovery) {
+            // a failure here fails the boot, or the restore, of the tablespace
+            applyEntry(position, entry, true, builtIndex);
+            return;
+        }
+        try {
+            applyEntry(position, entry, false, builtIndex);
+        } catch (Throwable error) {
+            throw failAfterAppend(() -> "cannot apply " + describe(entry) + " written to the log", error);
+        }
+    }
+
+    private void applyEntry(CommitLogResult position, LogEntry entry, boolean recovery, AbstractIndexManager builtIndex) throws DataStorageManagerException, DDLException {
+        // a test can make the apply of an entry fail here, on the leader or on a follower
+        SystemInstrumentation.instrumentationPoint("tableSpaceApplyEntry", this, entry);
         switch (entry.type) {
             case LogEntryType.NOOP: {
                 // NOOP
@@ -1686,8 +1723,9 @@ public class TableSpaceManager {
      * Marks this tablespace as failed: its memory can no longer be trusted to match the log and the
      * data storage. The activator is woken up to stop it and, if its log can be replayed, to start it
      * again from the last checkpoint and the log. Once failed, a tablespace never writes a
-     * checkpoint. This is the single entry point for every failure; the reason is logged once, at
-     * the first failure.
+     * checkpoint. Every failure goes through here, or through {@link #failAfterAppend}, which
+     * reports it the same way; the reason is logged once, at the first failure. The tablespace is
+     * marked as failed before any message is built, which can fail when the heap is exhausted.
      *
      * <p>
      * A fatal cause (see {@link DBManager#isFatalError}) stops the whole node too, see
@@ -1698,13 +1736,305 @@ public class TableSpaceManager {
      * @param cause the error, or null
      */
     public void setFailed(String reason, Throwable cause) {
-        if (failed.compareAndSet(false, true)) {
-            LOGGER.log(Level.SEVERE, "tablespace " + tableSpaceName + " on " + nodeId + " marked as failed: " + reason, cause);
+        // marked before anything else is done: building a message can fail when the heap is exhausted
+        boolean first = failed.compareAndSet(false, true);
+        reportFailure(first, reason, cause);
+    }
+
+    /**
+     * Reports the failure of this tablespace, already marked as failed: a fatal cause stops the node,
+     * the reason is logged if this is the first failure, and the activator is woken up. Building a
+     * message can fail when the heap is exhausted: the node is stopped, and the activator woken up,
+     * anyway.
+     *
+     * @param first true if this is the failure that marked the tablespace as failed
+     */
+    private void reportFailure(boolean first, String reason, Throwable cause) {
+        try {
+            if (cause != null) {
+                String where;
+                try {
+                    where = "tablespace " + tableSpaceName + ": " + reason;
+                } catch (Throwable messageError) {
+                    where = reason;
+                }
+                dbmanager.handleFatalError(where, cause);
+            }
+            if (first) {
+                try {
+                    if (isExpectedWhileClosing(cause)) {
+                        // a statement still running when the tablespace is stopped, on a normal close
+                        // or when this node stops leading it: the log, or the executor applying its
+                        // changes, has just been closed. The tablespace boots again from its log anyway.
+                        LOGGER.log(Level.INFO, "tablespace " + tableSpaceName + " on " + nodeId + " is being closed: " + reason
+                                + " (" + cause + ")");
+                    } else {
+                        LOGGER.log(Level.SEVERE, "tablespace " + tableSpaceName + " on " + nodeId + " marked as failed: " + reason, cause);
+                    }
+                } catch (Throwable logError) {
+                    // the tablespace is marked as failed anyway
+                    dbmanager.handleFatalError("failure of a tablespace", logError);
+                }
+            }
+        } finally {
+            dbmanager.triggerActivator(ActivatorRunRequest.FULL);
         }
-        if (cause != null) {
-            dbmanager.handleFatalError("tablespace " + tableSpaceName + ": " + reason, cause);
+    }
+
+    /**
+     * Tells whether a failure is the expected one of a statement still running while this tablespace
+     * is being closed: the log has been closed, or the cause is the refusal of the closed executor or
+     * of the closed log. Any other failure in that window is a genuine one.
+     */
+    private boolean isExpectedWhileClosing(Throwable cause) {
+        if (!closed || cause == null || DBManager.isFatalError(cause)) {
+            return false;
         }
-        dbmanager.triggerActivator(ActivatorRunRequest.FULL);
+        if (log.isClosed()) {
+            return true;
+        }
+        int depth = 0;
+        for (Throwable t = cause; t != null && depth < 32; t = t.getCause(), depth++) {
+            if (t instanceof RejectedExecutionException || t instanceof LogNotAvailableException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Writes an entry to the log, unless this tablespace or its log has failed: in that case nothing
+     * is written and the statement is refused. Every entry written by this node as leader goes
+     * through here.
+     * <p>
+     * Once failed, the memory of the tablespace may differ from its log, and anything validated
+     * against that memory must not reach the log: the tablespace is going to be restarted from its
+     * log anyway. The refusal is a {@link TableSpaceFailedException}, which clients retry, as for a
+     * change of leader, once the tablespace is back. A tablespace failed for good (see
+     * {@link #isFailedForGood()}) is never restarted: its refusal is a plain error, and it still
+     * writes the ROLLBACK of a transaction, see {@link #isAcceptedWhenFailed}; its log is never
+     * replayed, and a ROLLBACK only discards changes kept by the transaction itself.
+     * </p>
+     * <p>
+     * Reading the flags without any lock is enough: a statement that fails the tablespace after
+     * writing an entry does it while still holding every lock it took, see {@link #failAfterAppend},
+     * so a statement depending on what that one changed cannot have passed its own validation yet.
+     * </p>
+     */
+    CommitLogResult appendToLog(LogEntry entry, boolean sync) throws LogNotAvailableException, StatementExecutionException {
+        if (isFailed()) {
+            if (isFailedForGood()) {
+                if (entry.type != LogEntryType.ROLLBACKTRANSACTION || log.isFailed()) {
+                    throw new StatementExecutionException("tablespace " + tableSpaceName
+                            + " has failed and its log cannot be replayed: it accepts no more writes");
+                }
+            } else {
+                throw new TableSpaceFailedException("tablespace " + tableSpaceName + " on " + nodeId
+                        + " has failed and is being restarted from its log: nothing has been written, retry later");
+            }
+        }
+        return log.log(entry, sync);
+    }
+
+    /**
+     * Handles any failure that happens after an entry has been written to the log, or after its
+     * write has been issued: the apply of the entry, the wait for the write, or the write of a
+     * further entry of the same statement. The log may hold the entry while the memory does not
+     * reflect it, and the log is the only source of truth, so the tablespace is marked as failed (see
+     * {@link #setFailed}): it is restarted, rebuilding its memory from the last checkpoint and the
+     * log, and meanwhile it writes nothing more to the log, see {@link #appendToLog}.
+     * <p>
+     * The caller must call this while it still holds every lock taken for the statement: the locks
+     * of the records and of the unique index values, the tablespace lock and the checkpoint lock of
+     * the table. A checkpoint, which needs the tablespace write lock, then finds the tablespace
+     * failed and refuses to run, instead of persisting a memory that may lack the entry while
+     * recording a log position past it; and no other statement can validate against what this one
+     * left half changed and reach the log.
+     * </p>
+     * <p>
+     * An error already handled here, by an inner call, is returned as it is. A fatal error (see
+     * {@link DBManager#isFatalError}) is rethrown, after the node has been stopped.
+     * </p>
+     * <p>
+     * The tablespace is marked as failed, and a fatal error stops the node, before any message is
+     * built: building one can fail when the heap is exhausted, and the description of what failed
+     * is then replaced by a fixed one.
+     * </p>
+     *
+     * @param what describes what failed, for the log and for the client; called only here
+     * @param error the failure, possibly wrapped in a CompletionException
+     * @return the error to report to the client
+     */
+    OutcomeUnknownException failAfterAppend(Supplier<String> what, Throwable error) {
+        Throwable cause = error;
+        while (cause instanceof CompletionException && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        if (cause instanceof OutcomeUnknownException) {
+            return (OutcomeUnknownException) cause;
+        }
+        // marked before any message is built, which can fail when the heap is exhausted
+        boolean first = failed.compareAndSet(false, true);
+        String description;
+        String reason;
+        try {
+            description = what.get();
+            reason = description + "; the outcome of the statement is unknown";
+        } catch (Throwable messageError) {
+            dbmanager.handleFatalError("failure of a tablespace", messageError);
+            description = "a statement failed after writing to the log";
+            reason = description;
+        }
+        reportFailure(first, reason, cause);
+        if (cause instanceof VirtualMachineError && DBManager.isFatalError(cause)) {
+            throw (VirtualMachineError) cause;
+        }
+        try {
+            String consequence = log.isReplayable()
+                    ? "the tablespace has failed and will be restarted from its log"
+                    : "the tablespace has failed and, as its log cannot be replayed, accepts no more writes";
+            return new OutcomeUnknownException("tablespace " + tableSpaceName + ": " + description + "; the change may or may not have"
+                    + " been applied: " + consequence + " (" + cause + ")", cause);
+        } catch (VirtualMachineError messageError) {
+            dbmanager.handleFatalError("failure of a tablespace", messageError);
+            throw messageError;
+        }
+    }
+
+    /**
+     * As {@link #failAfterAppend}, for a caller that completes a future with the failure instead of
+     * throwing it: a fatal error is returned too, once the node has been stopped.
+     *
+     * @return the error to complete the future of the statement with
+     */
+    Throwable failureAfterAppend(Supplier<String> what, Throwable error) {
+        try {
+            return failAfterAppend(what, error);
+        } catch (VirtualMachineError fatal) {
+            return fatal;
+        }
+    }
+
+    /**
+     * Stops the node if an error caught where a statement turns it into the failure of its future is
+     * fatal (see {@link DBManager#handleFatalError}): a fatal error must never be swallowed, reaching
+     * only the client.
+     */
+    void stopNodeIfFatal(Throwable error) {
+        dbmanager.handleFatalError("statement on a tablespace", error);
+    }
+
+    /**
+     * Applies, on callbacksExecutor, the changes of a statement whose entries have been written to
+     * the log, once the writes complete. Any failure from there on, including a failed write and an
+     * apply that never runs because the executor refuses it, is handled by {@link #failAfterAppend}
+     * before the returned future completes, hence before any stage the caller chains to it to
+     * release its locks.
+     *
+     * @param written completes when the entries have been written
+     * @param change applies the entries and returns the result of the statement
+     */
+    <T> CompletableFuture<T> applyAfterAppend(CompletableFuture<?> written, AppendedChange<T> change) {
+        try {
+            CompletableFuture<T> applied = written.thenApplyAsync((ignored) -> {
+                // a test can make the apply fail here
+                SystemInstrumentation.instrumentationPoint("tableSpaceApplyAfterAppend", this, change);
+                return change.apply();
+            }, callbacksExecutor);
+            return applied.handle((result, error) -> {
+                if (error != null) {
+                    throw failAfterAppend(change, error);
+                }
+                return result;
+            });
+        } catch (Throwable err) {
+            // the RejectedExecutionException of an executor refusing the apply when the write is
+            // already complete; on JDK 8, any Error thrown by the executor, as "unable to create new
+            // native thread"; or a failed allocation. This method must never throw: the caller
+            // releases the locks of the statement when the returned future completes
+            return Futures.exception(failureAfterAppend(change, err));
+        }
+    }
+
+    /**
+     * The apply of the entries of a statement already written to the log, see
+     * {@link #applyAfterAppend}. It describes the statement only when asked, on a failure, so that
+     * nothing is allocated for the description when the apply succeeds.
+     */
+    abstract static class AppendedChange<T> implements Supplier<String> {
+
+        /**
+         * Applies the entries and returns the result of the statement.
+         */
+        abstract T apply();
+
+        /**
+         * Describes the statement, for the log and for the client.
+         */
+        abstract String describe();
+
+        @Override
+        public final String get() {
+            return describe();
+        }
+
+        @Override
+        public final String toString() {
+            return describe();
+        }
+    }
+
+    /**
+     * Describes a log entry for the log and for a client, without its data.
+     */
+    static String describe(LogEntry entry) {
+        String type;
+        switch (entry.type) {
+            case LogEntryType.CREATE_TABLE:
+                type = "CREATE TABLE";
+                break;
+            case LogEntryType.INSERT:
+                type = "INSERT";
+                break;
+            case LogEntryType.UPDATE:
+                type = "UPDATE";
+                break;
+            case LogEntryType.DELETE:
+                type = "DELETE";
+                break;
+            case LogEntryType.BEGINTRANSACTION:
+                type = "BEGIN";
+                break;
+            case LogEntryType.COMMITTRANSACTION:
+                type = "COMMIT";
+                break;
+            case LogEntryType.ROLLBACKTRANSACTION:
+                type = "ROLLBACK";
+                break;
+            case LogEntryType.ALTER_TABLE:
+                type = "ALTER TABLE";
+                break;
+            case LogEntryType.DROP_TABLE:
+                type = "DROP TABLE";
+                break;
+            case LogEntryType.CREATE_INDEX:
+                type = "CREATE INDEX";
+                break;
+            case LogEntryType.DROP_INDEX:
+                type = "DROP INDEX";
+                break;
+            case LogEntryType.TRUNCATE_TABLE:
+                type = "TRUNCATE TABLE";
+                break;
+            case LogEntryType.TABLE_CONSISTENCY_CHECK:
+                type = "consistency check";
+                break;
+            default:
+                type = "entry of type " + entry.type;
+                break;
+        }
+        return type + (entry.tableName != null ? " on table " + entry.tableName : "")
+                + (entry.transactionId > 0 ? " in transaction " + entry.transactionId : "");
     }
 
     public boolean isFailed() {
@@ -1718,19 +2048,29 @@ public class TableSpaceManager {
      * Tells whether this tablespace has failed and cannot be restarted, because its log cannot be
      * replayed (see {@link CommitLog#isReplayable()}): it stays failed, it can still be read but it
      * refuses every write, except the ROLLBACK of the transactions still open, see
-     * {@link #isAcceptedWhenFailedForGood}.
+     * {@link #isAcceptedWhenFailed}.
      */
     public boolean isFailedForGood() {
         return isFailed() && !log.isReplayable();
     }
 
     /**
-     * Tells whether a statement is accepted by a tablespace that has failed for good (see
-     * {@link #isFailedForGood()}): the reads, and the ROLLBACK of a transaction, which only discards
-     * changes kept by the transaction itself and releases its locks; refusing it would keep the
-     * transaction, and its locks, forever.
+     * Tells whether a statement is executed by a failed tablespace, see {@link #isFailed()}: the
+     * reads, and the ROLLBACK of a transaction. Every other statement writes to the log, or would
+     * start a transaction, and is refused at once, before it is validated: the memory of a failed
+     * tablespace may differ from its log, and a statement validated against it could fail with an
+     * error that the log does not justify, as a duplicate key, instead of being refused. The refusal
+     * of the log (see {@link #appendToLog}) remains the guard for a statement that passes this check
+     * while the tablespace fails.
+     * <p>
+     * The ROLLBACK goes on as for a tablespace that has not failed: it releases the locks of the
+     * transaction, then a tablespace that is going to be restarted refuses to write it, like any other
+     * entry, while a tablespace failed for good (see {@link #isFailedForGood()}) writes it, since it
+     * only discards changes kept by the transaction itself; refusing it would keep the transaction,
+     * and its locks, forever.
+     * </p>
      */
-    private static boolean isAcceptedWhenFailedForGood(Statement statement, TransactionContext transactionContext) {
+    private static boolean isAcceptedWhenFailed(Statement statement, TransactionContext transactionContext) {
         if (statement instanceof RollbackTransactionStatement) {
             return true;
         }
@@ -1739,10 +2079,17 @@ public class TableSpaceManager {
             // it would start a transaction
             return false;
         }
-        // a planned operation that changes data runs its changes as statements of their own
+        if (statement instanceof SQLPlannedOperationStatement) {
+            // a planned operation that changes data runs its changes as statements of their own,
+            // after reading the records to change
+            PlannerOp rootOp = ((SQLPlannedOperationStatement) statement).getRootOp();
+            return !(rootOp instanceof InsertOp
+                    || rootOp instanceof UpdateOp
+                    || rootOp instanceof DeleteOp
+                    || rootOp instanceof ReplaceOp);
+        }
         return statement instanceof ScanStatement
-                || statement instanceof GetStatement
-                || statement instanceof SQLPlannedOperationStatement;
+                || statement instanceof GetStatement;
     }
 
     private void startAsFollower() throws DataStorageManagerException, LogNotAvailableException {
@@ -1814,15 +2161,31 @@ public class TableSpaceManager {
         } catch (LogNotAvailableException err) {
             logError = err;
         }
+        RuntimeException error;
         try {
-            applyTransactionCompletion(txId, pos, entry, logError);
+            error = applyTransactionCompletion(txId, pos, entry, logError);
         } finally {
-            // restored only now, so that the in-memory rollback is not disturbed by it
+            // restored only now, so that the in-memory rollback, and logging the failure, do not
+            // disturb it
             restoreInterruptStatus(logError);
         }
-        if (logError != null) {
-            throw logError;
+        if (error != null) {
+            throw error;
         }
+    }
+
+    /**
+     * The error to report for a COMMIT or a ROLLBACK whose write the log reported as failed, computed
+     * before the transaction is rolled back in memory. The outcome of a COMMIT is unknown: it may be
+     * in the log, and a replay would then apply it, so the tablespace is marked as failed here, see
+     * {@link #failAfterAppend}. A ROLLBACK has taken effect anyway: a transaction that never
+     * completes in the log is rolled back when a leader starts.
+     */
+    private RuntimeException completionLogError(long txId, LogEntry entry, Throwable logError) {
+        if (isCommit(entry)) {
+            return failAfterAppend(() -> "the write of the COMMIT of transaction " + txId + " to the log failed", logError);
+        }
+        return logError instanceof RuntimeException ? (RuntimeException) logError : new CompletionException(logError);
     }
 
     /**
@@ -1844,13 +2207,40 @@ public class TableSpaceManager {
     private CompletableFuture<StatementExecutionResult> completeTransactionAsync(long txId, LogEntry entry, TransactionResult.OutcomeType outcome)
             throws LogNotAvailableException {
         CommitLogResult pos = logTransactionCompletion(txId, entry);
-        return pos.logSequenceNumber.handleAsync((lsn, error) -> {
-            applyTransactionCompletion(txId, pos, entry, error);
-            if (error != null) {
-                throw new CompletionException(error);
-            }
-            return new TransactionResult(txId, outcome);
-        }, callbacksExecutor);
+        try {
+            AtomicBoolean completed = new AtomicBoolean();
+            CompletableFuture<StatementExecutionResult> result = pos.logSequenceNumber.handleAsync((lsn, error) -> {
+                completed.set(true);
+                RuntimeException logError = applyTransactionCompletion(txId, pos, entry, error);
+                if (logError != null) {
+                    throw logError;
+                }
+                return new TransactionResult(txId, outcome);
+            }, callbacksExecutor);
+            return result.handle((r, error) -> {
+                if (error != null && !completed.get()) {
+                    // the executor refused to run the completion
+                    throw failAfterAppend(describeNotCompleted(txId, entry), error);
+                }
+                if (error != null) {
+                    throw error instanceof CompletionException ? (CompletionException) error : new CompletionException(error);
+                }
+                return r;
+            });
+        } catch (Throwable err) {
+            // the RejectedExecutionException of an executor refusing the completion when the write is
+            // already complete; on JDK 8, any Error thrown by the executor, as "unable to create new
+            // native thread"; or a failed allocation
+            return Futures.exception(failureAfterAppend(describeNotCompleted(txId, entry), err));
+        }
+    }
+
+    /**
+     * Describes a COMMIT or a ROLLBACK whose completion never ran: the transaction is still
+     * registered, with its locks and the completion claim, while the entry may be in the log.
+     */
+    private static Supplier<String> describeNotCompleted(long txId, LogEntry entry) {
+        return () -> "cannot complete transaction " + txId + " after writing its " + describe(entry) + " to the log";
     }
 
     /**
@@ -1858,15 +2248,36 @@ public class TableSpaceManager {
      * was written; if the log reported the write as failed the transaction is rolled back in memory
      * instead (see {@link #applyRollbackAfterLogFailure}), since it must not survive a completion
      * that may or may not be in the log.
+     * <p>
+     * For a failed COMMIT the tablespace is marked as failed before the rollback releases the locks
+     * of the transaction (see {@link #completionLogError}): the COMMIT may be in the log, and no other
+     * statement may reach the log after validating against the rolled back memory, see
+     * {@link #failAfterAppend}.
+     * </p>
      *
      * @param logError the failure reported by the log, or null if the entry was written
+     * @return the error to report for a failed write, or null if the entry was written
      */
-    private void applyTransactionCompletion(long txId, CommitLogResult pos, LogEntry entry, Throwable logError) {
+    private RuntimeException applyTransactionCompletion(long txId, CommitLogResult pos, LogEntry entry, Throwable logError) {
         if (logError == null) {
             apply(pos, entry, false);
-        } else {
-            applyRollbackAfterLogFailure(txId);
+            return null;
         }
+        RuntimeException error;
+        try {
+            error = completionLogError(txId, entry, logError);
+        } catch (Throwable fatal) {
+            // a fatal error, rethrown by failAfterAppend once the tablespace has been marked as failed
+            // and the node stopped: the transaction must still be rolled back, releasing its locks
+            try {
+                applyRollbackAfterLogFailure(txId);
+            } catch (Throwable rollbackError) {
+                fatal.addSuppressed(rollbackError);
+            }
+            throw fatal;
+        }
+        applyRollbackAfterLogFailure(txId);
+        return error;
     }
 
     /**
@@ -1905,7 +2316,7 @@ public class TableSpaceManager {
      * share.
      */
     private void failIfLogStillWritable(long txId) {
-        if (closed || log.isClosed() || log.isFailed()) {
+        if (closed || isFailed() || log.isClosed() || log.isFailed()) {
             return;
         }
         setFailed("the completion of transaction " + txId + " failed in the log but the log has not failed;"
@@ -1920,7 +2331,7 @@ public class TableSpaceManager {
      */
     private CommitLogResult logTransactionCompletion(long txId, LogEntry entry) throws LogNotAvailableException {
         try {
-            return log.log(entry, true);
+            return appendToLog(entry, true);
         } catch (RuntimeException err) {
             Transaction transaction = transactions.get(txId);
             if (transaction != null) {
@@ -1961,10 +2372,14 @@ public class TableSpaceManager {
             return Futures.exception(dbmanager.fatalStateError());
         }
 
-        if (isFailedForGood() && !isAcceptedWhenFailedForGood(statement, transactionContext)) {
-            // not a retriable error: this tablespace will never accept a write again
-            return Futures.exception(new StatementExecutionException("tablespace " + tableSpaceName
-                    + " has failed and its log cannot be replayed: it accepts no more writes"));
+        if (isFailed() && !isAcceptedWhenFailed(statement, transactionContext)) {
+            if (isFailedForGood()) {
+                // not a retriable error: this tablespace will never accept a write again
+                return Futures.exception(new StatementExecutionException("tablespace " + tableSpaceName
+                        + " has failed and its log cannot be replayed: it accepts no more writes"));
+            }
+            return Futures.exception(new TableSpaceFailedException("tablespace " + tableSpaceName + " on " + nodeId
+                    + " has failed and is being restarted from its log: nothing has been done, retry later"));
         }
 
         if (transactionContext.transactionId == TransactionContext.AUTOTRANSACTION_ID
@@ -2057,11 +2472,13 @@ public class TableSpaceManager {
             return CompletableFuture.completedFuture(Futures.result(
                     executeStatementAsyncInternal(statement, context, new TransactionContext(txId))));
         } catch (Throwable error) {
+            stopNodeIfFatal(error);
             if (txId > 0) {
                 LOGGER.log(Level.FINE, tableSpaceName + " force rollback of implicit transaction " + txId, error);
                 try {
                     rollbackTransactionSync(txId, context);
                 } catch (Throwable t) {
+                    stopNodeIfFatal(t);
                     LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback implicit tx " + txId, t);
                     error.addSuppressed(t);
                 }
@@ -2135,9 +2552,11 @@ public class TableSpaceManager {
                 res = Futures.exception(new StatementExecutionException("unsupported statement " + statement)
                         .fillInStackTrace());
             }
-        } catch (RuntimeException error) {
-            // not only StatementExecutionException: the refcount taken above is given back, and an
-            // implicit transaction rolled back, only when the returned future completes
+        } catch (Throwable error) {
+            // not only StatementExecutionException, a fatal error too: the refcount taken above is
+            // given back, and an implicit transaction rolled back, only when the returned future
+            // completes
+            stopNodeIfFatal(error);
             res = Futures.exception(error);
         }
         if (transaction != null && !isTransactionCommand) {
@@ -2164,8 +2583,9 @@ public class TableSpaceManager {
         CompletableFuture<StatementExecutionResult> res;
         try {
             res = planned.getRootOp().executeAsync(this, transactionContext, context, false, false);
-        } catch (RuntimeException err) {
+        } catch (Throwable err) {
             // ensure we are able to release locks correctly
+            stopNodeIfFatal(err);
             LOGGER.log(Level.SEVERE, "Internal error", err);
             res = Futures.exception(err);
         }
@@ -2213,7 +2633,9 @@ public class TableSpaceManager {
                 checkTableNotDroppedByOtherTransaction(table, transaction);
                 res = manager.executeStatementAsync(statement, transaction, context);
             }
-        } catch (RuntimeException err) {
+        } catch (Throwable err) {
+            // a fatal error too, which stops the node
+            stopNodeIfFatal(err);
             res = Futures.exception(err);
         }
         if (lockAcquired) {
@@ -2330,8 +2752,11 @@ public class TableSpaceManager {
             }
             LogEntry entry = LogEntryFactory.alterTable(newTable, null);
             try {
-                CommitLogResult pos = log.log(entry, entry.transactionId <= 0);
+                CommitLogResult pos = appendToLog(entry, entry.transactionId <= 0);
                 apply(pos, entry, false);
+            } catch (StatementExecutionException err) {
+                // in particular a refusal of the log, or a failure after the write (see failAfterAppend)
+                throw err;
             } catch (Exception err) {
                 throw new StatementExecutionException(err);
             }
@@ -2430,13 +2855,19 @@ public class TableSpaceManager {
                 }
             }
             LogEntry entry = LogEntryFactory.createTable(statement.getTableDefinition(), transaction);
-            CommitLogResult pos = log.log(entry, entry.transactionId <= 0);
-            apply(pos, entry, false);
+            CommitLogResult pos = appendToLog(entry, entry.transactionId <= 0);
+            // from here on the table is in the log: any failure, a refusal of the log for an index
+            // included, leaves the statement half done, see failAfterAppend
+            try {
+                apply(pos, entry, false);
 
-            for (Index additionalIndex : statement.getAdditionalIndexes()) {
-                LogEntry index_entry = LogEntryFactory.createIndex(additionalIndex, transaction);
-                CommitLogResult index_pos = log.log(index_entry, index_entry.transactionId <= 0);
-                apply(index_pos, index_entry, false);
+                for (Index additionalIndex : statement.getAdditionalIndexes()) {
+                    LogEntry index_entry = LogEntryFactory.createIndex(additionalIndex, transaction);
+                    CommitLogResult index_pos = appendToLog(index_entry, index_entry.transactionId <= 0);
+                    apply(index_pos, index_entry, false);
+                }
+            } catch (Throwable error) {
+                throw failAfterAppend(() -> "CREATE TABLE " + table.name + " failed after its first entry was written to the log", error);
             }
 
             return new DDLStatementExecutionResult(entry.transactionId);
@@ -2471,7 +2902,7 @@ public class TableSpaceManager {
                 LogEntry entry = LogEntryFactory.createIndex(index, transaction);
                 CommitLogResult pos;
                 try {
-                    pos = log.log(entry, entry.transactionId <= 0);
+                    pos = appendToLog(entry, entry.transactionId <= 0);
                 } catch (LogNotAvailableException ex) {
                     throw new StatementExecutionException(ex);
                 }
@@ -2757,19 +3188,32 @@ public class TableSpaceManager {
                 }
             }
             SystemInstrumentation.instrumentationPoint("dropTableValidated", table.tablespace, table.name);
-            if (indexesOnTable != null) {
-                for (String index : new ArrayList<>(indexesOnTable.keySet())) {
-                    LogEntry entry = LogEntryFactory.dropIndex(index, transaction);
-                    CommitLogResult pos = log.log(entry, entry.transactionId <= 0);
-                    apply(pos, entry, false);
+            // one entry for each index, then one for the table: once the first one is in the log any
+            // failure, a refusal of the log included, leaves the statement half done, see
+            // failAfterAppend
+            boolean appended = false;
+            try {
+                if (indexesOnTable != null) {
+                    for (String index : new ArrayList<>(indexesOnTable.keySet())) {
+                        LogEntry entry = LogEntryFactory.dropIndex(index, transaction);
+                        CommitLogResult pos = appendToLog(entry, entry.transactionId <= 0);
+                        appended = true;
+                        apply(pos, entry, false);
+                    }
                 }
+
+                LogEntry entry = LogEntryFactory.dropTable(tableNameNormalized, transaction);
+                CommitLogResult pos = appendToLog(entry, entry.transactionId <= 0);
+                appended = true;
+                apply(pos, entry, false);
+
+                return new DDLStatementExecutionResult(entry.transactionId);
+            } catch (Throwable error) {
+                if (appended) {
+                    throw failAfterAppend(() -> "DROP TABLE " + table.name + " failed after its first entry was written to the log", error);
+                }
+                throw error;
             }
-
-            LogEntry entry = LogEntryFactory.dropTable(tableNameNormalized, transaction);
-            CommitLogResult pos = log.log(entry, entry.transactionId <= 0);
-            apply(pos, entry, false);
-
-            return new DDLStatementExecutionResult(entry.transactionId);
         } catch (DataStorageManagerException | LogNotAvailableException err) {
             throw new StatementExecutionException(err);
         } finally {
@@ -2815,7 +3259,7 @@ public class TableSpaceManager {
             LogEntry entry = LogEntryFactory.dropIndex(statement.getIndexName(), transaction);
             CommitLogResult pos;
             try {
-                pos = log.log(entry, entry.transactionId <= 0);
+                pos = appendToLog(entry, entry.transactionId <= 0);
             } catch (LogNotAvailableException ex) {
                 throw new StatementExecutionException(ex);
             }
@@ -3103,7 +3547,7 @@ public class TableSpaceManager {
 
             Bytes value = Bytes.from_array(serialize);
             LogEntry entry = LogEntryFactory.dataConsistency(tableName, value);
-            pos = log.log(entry, false);
+            pos = appendToLog(entry, false);
             apply(pos, entry, false);
             return scanResult;
 
@@ -3276,14 +3720,30 @@ public class TableSpaceManager {
         // the log can refuse the entry by throwing (the file commit log does once it has failed): the
         // error must end up in the returned future, which releases the lock taken above, or which the
         // caller that keeps the lock waits for before releasing it
+        CommitLogResult written = null;
         try {
-            CommitLogResult pos = log.log(entry, false);
-            res = pos.logSequenceNumber.thenApplyAsync((lsn) -> {
-                apply(pos, entry, false);
-                return new TransactionResult(id, TransactionResult.OutcomeType.BEGIN);
-            }, callbacksExecutor);
-        } catch (RuntimeException err) {
-            res = Futures.exception(err);
+            CommitLogResult pos = appendToLog(entry, false);
+            written = pos;
+            res = applyAfterAppend(pos.logSequenceNumber, new AppendedChange<StatementExecutionResult>() {
+                @Override
+                StatementExecutionResult apply() {
+                    TableSpaceManager.this.apply(pos, entry, false);
+                    return new TransactionResult(id, TransactionResult.OutcomeType.BEGIN);
+                }
+
+                @Override
+                String describe() {
+                    return "BEGIN of transaction " + id;
+                }
+            });
+        } catch (Throwable err) {
+            if (written != null) {
+                // the BEGIN may be in the log
+                res = Futures.exception(failureAfterAppend(() -> "BEGIN of transaction " + id, err));
+            } else {
+                stopNodeIfFatal(err);
+                res = Futures.exception(err);
+            }
         }
         if (lockAcquired && releaseLock) {
             long lockStamp = context.getTableSpaceLock();
@@ -3308,14 +3768,16 @@ public class TableSpaceManager {
     private long beginTransactionSync() throws LogNotAvailableException, DataStorageManagerException {
         long id = newTransactionId.incrementAndGet();
         LogEntry entry = LogEntryFactory.beginTransaction(id);
-        CommitLogResult pos = log.log(entry, false);
+        CommitLogResult pos = appendToLog(entry, false);
         try {
             pos.getLogSequenceNumber();
         } catch (LogNotAvailableException err) {
-            // the transaction is not registered, as when the write fails; the BEGIN may still reach
-            // the log, where a transaction never completed is rolled back when a leader starts
+            // the transaction is not registered; the BEGIN may still reach the log, as for any entry
+            // whose write is reported as failed
+            OutcomeUnknownException outcomeUnknown = failAfterAppend(() -> "the write of the BEGIN of transaction " + id + " to the log failed", err);
+            // restored only now: logging the failure may clear it
             restoreInterruptStatus(err);
-            throw err;
+            throw outcomeUnknown;
         }
         apply(pos, entry, false);
         return id;
@@ -3501,7 +3963,7 @@ public class TableSpaceManager {
         CompletableFuture<StatementExecutionResult> res;
         try {
             res = completeTransactionAsync(txId, entry, outcome);
-        } catch (RuntimeException err) {
+        } catch (RuntimeException | Error err) {
             if (lockAcquired) {
                 releaseReadLock(lockStamp, statement);
                 context.setTableSpaceLock(0);
@@ -3522,7 +3984,8 @@ public class TableSpaceManager {
             TransactionResult.OutcomeType outcome, Statement statement, StatementEvaluationContext context) {
         try {
             completeClaimedTransactionSync(txId, entry, context, statement);
-        } catch (RuntimeException err) {
+        } catch (Throwable err) {
+            stopNodeIfFatal(err);
             return Futures.exception(err);
         }
         return CompletableFuture.completedFuture(new TransactionResult(txId, outcome));

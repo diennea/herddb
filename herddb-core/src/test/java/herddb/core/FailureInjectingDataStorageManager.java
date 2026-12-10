@@ -23,9 +23,12 @@ package herddb.core;
 import herddb.file.FileDataStorageManager;
 import herddb.index.KeyToPageIndex;
 import herddb.log.LogSequenceNumber;
+import herddb.model.Index;
 import herddb.model.Record;
 import herddb.model.Table;
 import herddb.storage.DataStorageManagerException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.List;
@@ -82,8 +85,40 @@ public class FailureInjectingDataStorageManager extends FileDataStorageManager {
 
     public volatile WritePageHook writePageHook;
 
+    /**
+     * While true, writing the metadata of the tables and indexes of a tablespace outside of a
+     * checkpoint fails: that is what the apply of a DDL entry, or of the COMMIT of a transaction
+     * that changed the schema, does.
+     */
+    public volatile boolean failWriteTables;
+
+    /**
+     * An error thrown, as it is, by the next truncate of the primary key index of a table, once, or
+     * null.
+     */
+    public final AtomicReference<Error> truncateKeyToPageError = new AtomicReference<>();
+
     public FailureInjectingDataStorageManager(Path baseDirectory) {
         super(baseDirectory);
+    }
+
+    @Override
+    public KeyToPageIndex createKeyToPageMap(String tablespace, String name, MemoryManager memoryManager) throws DataStorageManagerException {
+        KeyToPageIndex index = super.createKeyToPageMap(tablespace, name, memoryManager);
+        return (KeyToPageIndex) Proxy.newProxyInstance(KeyToPageIndex.class.getClassLoader(), new Class<?>[]{KeyToPageIndex.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("truncate")) {
+                        Error error = truncateKeyToPageError.getAndSet(null);
+                        if (error != null) {
+                            throw error;
+                        }
+                    }
+                    try {
+                        return method.invoke(index, args);
+                    } catch (InvocationTargetException err) {
+                        throw err.getCause();
+                    }
+                });
     }
 
     @Override
@@ -97,6 +132,15 @@ public class FailureInjectingDataStorageManager extends FileDataStorageManager {
             throw new IllegalStateException("simulated unchecked failure while loading the tables of " + tableSpace);
         }
         return super.loadTables(sequenceNumber, tableSpace);
+    }
+
+    @Override
+    public Collection<PostCheckpointAction> writeTables(String tableSpace, LogSequenceNumber sequenceNumber, List<Table> tables,
+            List<Index> indexlist, boolean prepareActions) throws DataStorageManagerException {
+        if (failWriteTables && !prepareActions) {
+            throw new DataStorageManagerException("simulated failure writing the tables of " + tableSpace);
+        }
+        return super.writeTables(tableSpace, sequenceNumber, tables, indexlist, prepareActions);
     }
 
     @Override

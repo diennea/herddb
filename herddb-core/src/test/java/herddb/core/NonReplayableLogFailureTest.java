@@ -25,6 +25,7 @@ import static herddb.core.TestUtils.execute;
 import static herddb.core.TestUtils.executeUpdate;
 import static herddb.core.TestUtils.roolbackTransaction;
 import static herddb.core.TestUtils.scan;
+import static herddb.utils.TestUtils.expectThrows;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
@@ -35,16 +36,19 @@ import herddb.mem.MemoryDataStorageManager;
 import herddb.mem.MemoryMetadataStorageManager;
 import herddb.model.DataScanner;
 import herddb.model.NotLeaderException;
+import herddb.model.OutcomeUnknownException;
 import herddb.model.StatementEvaluationContext;
 import herddb.model.StatementExecutionException;
 import herddb.model.TransactionContext;
 import herddb.model.commands.CreateTableSpaceStatement;
 import herddb.server.ServerConfiguration;
 import herddb.utils.DataAccessor;
+import herddb.utils.SystemInstrumentation;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.Test;
 
 /**
@@ -171,6 +175,31 @@ public class NonReplayableLogFailureTest {
             }
             assertTrue("the abandoned transaction must be rolled back", failed.getOpenTransactions().isEmpty());
             assertSame(failed, manager.getTableSpaceManager("tblspace1"));
+        }
+    }
+
+    /**
+     * A statement whose outcome is unknown tells that the tablespace, whose log cannot be replayed,
+     * will not be restarted.
+     */
+    @Test
+    public void outcomeUnknownTellsThatTheTableSpaceIsNotRestarted() throws Exception {
+        try (DBManager manager = startManager(0)) {
+            AtomicBoolean armed = new AtomicBoolean(true);
+            SystemInstrumentation.addListener(new SystemInstrumentation.SingleInstrumentationPointListener("tableSpaceApplyAfterAppend") {
+                @Override
+                public void acceptSingle(Object... args) {
+                    if (args[1].toString().startsWith("INSERT") && armed.compareAndSet(true, false)) {
+                        throw new IllegalStateException("simulated apply failure");
+                    }
+                }
+            });
+            OutcomeUnknownException error = expectThrows(OutcomeUnknownException.class,
+                    () -> executeUpdate(manager, "INSERT INTO tblspace1.t (k,v) values(2,2)", Collections.emptyList()));
+            assertTrue(error.getMessage(), error.getMessage().contains("as its log cannot be replayed, accepts no more writes"));
+            assertTrue(manager.getTableSpaceManager("tblspace1").isFailedForGood());
+        } finally {
+            SystemInstrumentation.clear();
         }
     }
 }
