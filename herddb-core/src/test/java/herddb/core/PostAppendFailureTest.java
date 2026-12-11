@@ -644,4 +644,81 @@ public class PostAppendFailureTest {
         executeUpdate(restarted, "UPDATE tblspace1.t SET v=50 WHERE k=5", Collections.emptyList());
         assertEquals(Arrays.asList("1=1", "2=2", "3=3", "5=50"), rows(restarted));
     }
+
+    /**
+     * An INSERT of several records outside of a transaction runs in an internal transaction: the
+     * tablespace fails after the first record has been written, the second one is refused, and the
+     * statement has had no effect, so it can be retried.
+     */
+    @Test
+    public void multiRowInsertRefusedAfterTheFirstRecord() throws Exception {
+        DBManager manager = startNewTableSpace();
+        pauseActivator(manager);
+        TableSpaceManager tsm = manager.getTableSpaceManager(TABLESPACE);
+        AtomicInteger statements = new AtomicInteger();
+        SystemInstrumentation.addListener(new SystemInstrumentation.SingleInstrumentationPointListener("tableAwareStatementLocked") {
+            @Override
+            public void acceptSingle(Object... args) {
+                if (statements.incrementAndGet() == 2) {
+                    tsm.setFailed("simulated failure", null);
+                }
+            }
+        });
+        expectThrows(TableSpaceFailedException.class,
+                () -> executeUpdate(manager, "INSERT INTO tblspace1.t (k,v) values (5,5),(6,6)", Collections.emptyList()));
+        assertEquals(2, statements.get());
+        assertEquals(Arrays.asList("1=1", "2=2", "3=3"), rows(manager));
+
+        awaitRestart(manager, tsm);
+        assertEquals(Arrays.asList("1=1", "2=2", "3=3"), rows(manager));
+        assertEquals(2, executeUpdate(manager, "INSERT INTO tblspace1.t (k,v) values (5,5),(6,6)", Collections.emptyList()).getUpdateCount());
+        DBManager restarted = restartNode(manager);
+        assertEquals(Arrays.asList("1=1", "2=2", "3=3", "5=5", "6=6"), rows(restarted));
+    }
+
+    /**
+     * The apply of the second record of an INSERT of several records fails, after it has been
+     * written to the log: the outcome of that record is unknown, but the internal transaction is
+     * never committed, so the statement has had no effect, and it is reported as a refusal.
+     */
+    @Test
+    public void multiRowInsertApplyFailureBeforeTheCommit() throws Exception {
+        DBManager manager = startNewTableSpace();
+        pauseActivator(manager);
+        TableSpaceManager tsm = manager.getTableSpaceManager(TABLESPACE);
+        AtomicInteger inserts = new AtomicInteger();
+        failOnce("tableApplyEntry", args -> ((LogEntry) args[1]).type == LogEntryType.INSERT && inserts.incrementAndGet() == 2);
+        TableSpaceFailedException refused = expectThrows(TableSpaceFailedException.class,
+                () -> executeUpdate(manager, "INSERT INTO tblspace1.t (k,v) values (5,5),(6,6)", Collections.emptyList()));
+        assertTrue(refused.getMessage(), refused.getMessage().contains("no effect"));
+        assertTrue(tsm.isFailed());
+
+        TableSpaceManager restarted = awaitRestart(manager, tsm);
+        // never committed: rolled back when the tablespace starts again
+        assertTrue(restarted.getOpenTransactions().isEmpty());
+        assertEquals(Arrays.asList("1=1", "2=2", "3=3"), rows(manager));
+        DBManager restartedNode = restartNode(manager);
+        assertEquals(Arrays.asList("1=1", "2=2", "3=3"), rows(restartedNode));
+    }
+
+    /**
+     * The COMMIT of the internal transaction of an INSERT of several records fails after being
+     * written to the log: the outcome is unknown, and the restart applies every record, once.
+     */
+    @Test
+    public void multiRowInsertCommitApplyFailure() throws Exception {
+        DBManager manager = startNewTableSpace();
+        pauseActivator(manager);
+        TableSpaceManager tsm = manager.getTableSpaceManager(TABLESPACE);
+        failOnce("tableSpaceApplyEntry", entryOfType(LogEntryType.COMMITTRANSACTION));
+        expectThrows(OutcomeUnknownException.class,
+                () -> executeUpdate(manager, "INSERT INTO tblspace1.t (k,v) values (5,5),(6,6)", Collections.emptyList()));
+        assertTrue(tsm.isFailed());
+        assertRefusedUntilRestart(manager, "INSERT INTO tblspace1.t (k,v) values (5,5),(6,6)");
+
+        awaitRestart(manager, tsm);
+        assertEquals(Arrays.asList("1=1", "2=2", "3=3", "5=5", "6=6"), rows(manager));
+        DBManager restarted = restartNode(manager);
+        assertEquals(Arrays.asList("1=1", "2=2", "3=3", "5=5", "6=6"), rows(restarted));
+    }
 }

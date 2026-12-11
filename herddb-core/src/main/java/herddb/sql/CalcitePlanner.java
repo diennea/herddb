@@ -790,7 +790,7 @@ public class CalcitePlanner extends AbstractSQLPlanner {
             }
         } else {
             // bad stuff ! we are updating the PK, we need to transform this to a sequence of delete and inserts
-            // ReplaceOp won't execute the two statements atomically
+            // outside of a transaction ReplaceOp runs them in an internal transaction, see DMLStatementSequence
             RecordFunction functionForValue = new SQLRecordFunction(updateColumnListInValue, table, expressionsForValue);
             SQLRecordKeyFunction functionForKey = new SQLRecordKeyFunction(updateColumnListInPk, expressionsForKey, table);
             return new ReplaceOp(tableSpace, tableName, input, returnValues, functionForKey, functionForValue);

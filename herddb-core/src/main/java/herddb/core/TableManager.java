@@ -22,6 +22,7 @@ package herddb.core;
 
 import static herddb.sql.JSQLParserPlanner.delimit;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import herddb.codec.RecordSerializer;
 import herddb.core.PageSet.DataPageMetaData;
 import herddb.core.stats.TableManagerStats;
@@ -610,6 +611,18 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
     @Override
     public void rebuildForeignKeyReferences(Table tableThatWasModified) {
         this.childrenTables = tableSpaceManager.collectChildrenTables(this.table);
+    }
+
+    /**
+     * Returns the tables having a foreign key that references this table, this table itself
+     * included if it references itself, or null if there are none: the same list that the checks
+     * and actions of the foreign keys use. It is rebuilt when a table is created or altered, which a
+     * leader does under the tablespace write lock; a table dropped since may still be in it. The
+     * array is the one in use, to be read and never changed.
+     */
+    @SuppressFBWarnings(value = "EI_EXPOSE_REP", justification = "read on every statement changing several records, a copy would allocate each time; the array is replaced, never changed, when rebuilt")
+    public Table[] getChildrenTables() {
+        return childrenTables;
     }
 
     @Override

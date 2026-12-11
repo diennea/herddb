@@ -29,6 +29,11 @@ package herddb.model;
  * log, and once it is back reading the data tells whether the change is there. A tablespace whose
  * log cannot be replayed is never restarted: it stays failed and accepts no more writes.
  * <p>
+ * It is also the error of a planned statement changing several records whose internal transaction
+ * has been committed, written to the log and applied, when completing the statement then fails
+ * unexpectedly: the change has taken effect, and the tablespace has not failed.
+ * </p>
+ * <p>
  * Retrying the statement blindly is not safe: it may apply the change twice.
  * </p>
  */
