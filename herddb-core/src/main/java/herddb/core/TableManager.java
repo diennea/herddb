@@ -1495,7 +1495,9 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                     if (transaction == null) {
                         uniqueIndexLock.lockHandle = lockForIndex;
                     }
-                    if (index.valueAlreadyMapped(uniqueIndexLock.key, null)) {
+                    // the record itself does not count: an UPSERT can keep its value, and an INSERT of
+                    // a record that exists already is reported as a duplicate primary key below
+                    if (isUniqueIndexValueTaken(index, uniqueIndexLock.key, key, transaction)) {
                         res = Futures.exception(new UniqueIndexContraintViolationException(index.getIndexName(), key,
                                 "key " + key + ", already exists in table " + table.name + " on UNIQUE index " + index.getIndexName()));
                     }
@@ -1513,9 +1515,15 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                 if (transaction.recordDeleted(table.name, key)) {
                     // OK, INSERT on a DELETED record inside this transaction
                 } else if (transaction.recordInserted(table.name, key) != null) {
-                    // ERROR, INSERT on a INSERTED record inside this transaction
-                    res = Futures.exception(new DuplicatePrimaryKeyException(key,
-                            "key " + key + ", decoded as " + RecordSerializer.deserializePrimaryKey(key, table) + ", already exists in table " + table.name + " inside transaction " + transaction.transactionId));
+                    if (insert.isUpsert()) {
+                        // UPSERT on a record INSERTED inside this transaction: as for a record
+                        // already in the table, the transaction then holds its new value
+                        fallbackToUpsert = true;
+                    } else {
+                        // ERROR, INSERT on a INSERTED record inside this transaction
+                        res = Futures.exception(new DuplicatePrimaryKeyException(key,
+                                "key " + key + ", decoded as " + RecordSerializer.deserializePrimaryKey(key, table) + ", already exists in table " + table.name + " inside transaction " + transaction.transactionId));
+                    }
                 } else if (keyToPage.containsKey(key)) {
                     if (insert.isUpsert()) {
                         fallbackToUpsert = true;
@@ -1584,6 +1592,76 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
             res = releaseWriteLock(res, lock);
         }
         return res;
+    }
+
+    /**
+     * Tells whether a value of a unique index belongs to a record other than the one being written.
+     * The caller holds the lock on the value in the lock manager of the index, so no other transaction
+     * can give the value to a record, or take it away, meanwhile. Within a transaction the lock is
+     * re-entrant: two statements of the same transaction running concurrently can both give the
+     * value, each to a different record, each of them not seeing the record of the other one, which
+     * is not written yet.
+     * <p>
+     * Outside of a transaction the index tells. A transaction sees the committed records, which are
+     * in the index, with its own changes on top, which reach the index only when it commits: a
+     * record that the index maps to the value counts with its version in the transaction, if the
+     * transaction changed or deleted it, and the records to which the transaction gave the value
+     * count too. Those are remembered by the transaction (see
+     * {@link Transaction#registerUniqueIndexValue}), so that the check looks only at the few records
+     * that may hold the value, whatever the number of records the transaction has written. The value
+     * is then remembered as given to the record being written.
+     * </p>
+     * <p>
+     * The records that the statement being executed has validated, and not yet written, are not
+     * seen here: a statement giving the same value to several records detects it by itself.
+     * </p>
+     *
+     * @param primaryKey the record being written, inserted or changed, whose own value does not count:
+     * for an INSERT of a record that exists already the duplicate primary key is reported instead
+     */
+    private boolean isUniqueIndexValueTaken(AbstractIndexManager index, Bytes indexKey, Bytes primaryKey,
+                                            Transaction transaction) throws DataStorageManagerException {
+        if (transaction == null) {
+            return index.valueAlreadyMapped(indexKey, primaryKey);
+        }
+        for (Bytes owner : index.getPrimaryKeysMappedTo(indexKey)) {
+            if (owner.equals(primaryKey) || transaction.recordDeleted(table.name, owner)) {
+                continue;
+            }
+            Record version = transaction.getNewOrChangedRecord(table.name, owner);
+            if (version == null || holdsUniqueIndexValue(version, index, indexKey)) {
+                return true;
+            }
+        }
+        String indexName = index.getIndexName();
+        for (Bytes holder : transaction.getRecordsGivenUniqueIndexValue(indexName, indexKey)) {
+            if (holder.equals(primaryKey)) {
+                continue;
+            }
+            Record version = transaction.getNewOrChangedRecord(table.name, holder);
+            if (version != null && holdsUniqueIndexValue(version, index, indexKey)) {
+                return true;
+            }
+            // deleted, or changed again, since, or the statement giving it the value failed
+            transaction.forgetUniqueIndexValue(indexName, indexKey, holder);
+        }
+        List<Bytes> givenEarlier = transaction.getUniqueIndexValuesGivenTo(indexName, primaryKey);
+        if (!givenEarlier.isEmpty()) {
+            // the values that the record does not hold anymore: the one given by this statement is
+            // not written yet, so the record keeps at most two of them
+            Record version = transaction.getNewOrChangedRecord(table.name, primaryKey);
+            for (Bytes earlier : givenEarlier) {
+                if (!earlier.equals(indexKey) && (version == null || !holdsUniqueIndexValue(version, index, earlier))) {
+                    transaction.forgetUniqueIndexValue(indexName, earlier, primaryKey);
+                }
+            }
+        }
+        transaction.registerUniqueIndexValue(indexName, indexKey, primaryKey);
+        return false;
+    }
+
+    private boolean holdsUniqueIndexValue(Record record, AbstractIndexManager index, Bytes indexKey) {
+        return indexKey.equals(RecordSerializer.serializeIndexKey(record.getDataAccessor(table), index.getIndex(), index.getColumnNames()));
     }
 
     private void executeForeignKeyConstraintsAsParentTable(Table childTable, DataAccessor previousValuesOnParentTable,
@@ -1874,6 +1952,9 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
         ScanStatement scan = new ScanStatement(table.tablespace, table, predicate);
         List<PendingRecordChange> changes = new ArrayList<>();
         Holder<StatementExecutionException> validationError = new Holder<>();
+        // the values of unique indexes given by this statement, by index name: the records are written
+        // only once all of them have been validated, so neither the index nor the transaction know them
+        Map<String, Set<Bytes>> uniqueIndexValuesGiven = new HashMap<>();
         try {
             accessTableData(scan, context, new ScanResultOperation() {
                 @Override
@@ -1900,6 +1981,11 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                                 for (AbstractIndexManager index : indexes.values()) {
                                     if (index.isUnique()) {
                                         Bytes indexKey = RecordSerializer.serializeIndexKey(values, index.getIndex(), index.getColumnNames());
+                                        if (!uniqueIndexValuesGiven.computeIfAbsent(index.getIndexName(), (name) -> new HashSet<>()).add(indexKey)) {
+                                            // given to another record by this same statement; checked before taking
+                                            // the lock on the value, which this statement already holds
+                                            throw new UniqueIndexContraintViolationException(index.getIndexName(), indexKey, "Value " + indexKey + " already present in index " + index.getIndexName());
+                                        }
                                         if (uniqueIndexes == null) {
                                             uniqueIndexes = new ArrayList<>(1);
                                         }
@@ -1909,7 +1995,7 @@ public final class TableManager implements AbstractTableManager, Page.Owner {
                                         if (transaction == null) {
                                             uniqueIndexLock.lockHandle = lockForIndex;
                                         }
-                                        if (index.valueAlreadyMapped(indexKey, current.key)) {
+                                        if (isUniqueIndexValueTaken(index, indexKey, current.key, transaction)) {
                                             throw new UniqueIndexContraintViolationException(index.getIndexName(), indexKey, "Value " + indexKey + " already present in index " + index.getIndexName());
                                         }
                                     } else {

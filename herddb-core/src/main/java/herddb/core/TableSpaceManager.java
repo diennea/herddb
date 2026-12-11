@@ -3016,6 +3016,13 @@ public class TableSpaceManager {
      * records. Only a table created by the transaction can hold such records (see
      * {@link #checkNoPendingValuesForUniqueIndex}); they are already held in memory by the
      * transaction, so the set of their values is bounded by them.
+     * <p>
+     * If there is no clash, the transaction is told which of those records holds each value (see
+     * {@link Transaction#registerUniqueIndexValue}): they reach the index only when the transaction
+     * commits, and the later statements of the transaction find the records holding a value only
+     * there. Should the index not be created in the end, what the transaction remembers is a hint,
+     * checked against the index of the same name in force when it is used.
+     * </p>
      */
     private Record findDuplicateAmongPendingRecords(AbstractIndexManager indexManager, Table table, Transaction transaction)
             throws DataStorageManagerException {
@@ -3028,7 +3035,7 @@ public class TableSpaceManager {
         if (updated != null) {
             pending.addAll(updated.values());
         }
-        Set<Bytes> values = new HashSet<>();
+        Map<Bytes, Bytes> holders = new HashMap<>();
         Index index = indexManager.getIndex();
         for (Record record : pending) {
             Bytes indexKey = RecordSerializer.serializeIndexKey(record.getDataAccessor(table), index, index.columnNames);
@@ -3036,9 +3043,12 @@ public class TableSpaceManager {
                 continue;
             }
             // a value mapped to this same record is the committed version of an updated record
-            if (indexManager.valueAlreadyMapped(indexKey, record.key) || !values.add(indexKey)) {
+            if (indexManager.valueAlreadyMapped(indexKey, record.key) || holders.putIfAbsent(indexKey, record.key) != null) {
                 return record;
             }
+        }
+        for (Map.Entry<Bytes, Bytes> holder : holders.entrySet()) {
+            transaction.registerUniqueIndexValue(index.name, holder.getKey(), holder.getValue());
         }
         return null;
     }
