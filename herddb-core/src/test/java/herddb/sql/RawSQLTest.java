@@ -256,7 +256,7 @@ public class RawSQLTest {
                 }
                 Bytes key = Bytes.from_string("a");
                 Transaction transaction = manager.getTableSpaceManager("tblspace1").getTransaction(tx);
-                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.locks.get("tsql").get(key);
+                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.getLocksOnTable("tsql").get(key);
                 System.out.println("LOCK: " + lock);
                 assertNotNull(lock);
                 assertTrue(lock.write);
@@ -272,7 +272,7 @@ public class RawSQLTest {
                 }
                 Bytes key = Bytes.from_string("a");
                 Transaction transaction = manager.getTableSpaceManager("tblspace1").getTransaction(tx);
-                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.locks.get("tsql").get(key);
+                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.getLocksOnTable("tsql").get(key);
                 System.out.println("LOCK: " + lock);
                 assertNotNull(lock);
                 assertFalse(lock.write);
@@ -288,7 +288,7 @@ public class RawSQLTest {
                 }
                 Bytes key = Bytes.from_string("a");
                 Transaction transaction = manager.getTableSpaceManager("tblspace1").getTransaction(tx);
-                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.locks.get("tsql").get(key);
+                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.getLocksOnTable("tsql").get(key);
                 System.out.println("LOCK: " + lock);
                 assertNull(lock);
                 commitTransaction(manager, "tblspace1", tx);
@@ -303,7 +303,7 @@ public class RawSQLTest {
                 }
                 Bytes key = Bytes.from_string("a");
                 Transaction transaction = manager.getTableSpaceManager("tblspace1").getTransaction(tx);
-                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.locks.get("tsql").get(key);
+                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.getLocksOnTable("tsql").get(key);
                 System.out.println("LOCK: " + lock);
                 assertNotNull(lock);
                 assertTrue(lock.write);
@@ -319,7 +319,7 @@ public class RawSQLTest {
                 }
                 Bytes key = Bytes.from_string("a");
                 Transaction transaction = manager.getTableSpaceManager("tblspace1").getTransaction(tx);
-                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.locks.get("tsql").get(key);
+                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.getLocksOnTable("tsql").get(key);
                 System.out.println("LOCK: " + lock);
                 assertNotNull(lock);
                 assertFalse(lock.write);
@@ -335,7 +335,7 @@ public class RawSQLTest {
                 }
                 Bytes key = Bytes.from_string("a");
                 Transaction transaction = manager.getTableSpaceManager("tblspace1").getTransaction(tx);
-                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.locks.get("tsql").get(key);
+                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.getLocksOnTable("tsql").get(key);
                 System.out.println("LOCK: " + lock);
                 assertNull(lock);
                 commitTransaction(manager, "tblspace1", tx);
@@ -351,7 +351,7 @@ public class RawSQLTest {
                 }
                 Bytes key = Bytes.from_string("a");
                 Transaction transaction = manager.getTableSpaceManager("tblspace1").getTransaction(tx);
-                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.locks.get("tsql").get(key);
+                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.getLocksOnTable("tsql").get(key);
                 System.out.println("LOCK: " + lock);
                 assertNotNull(lock);
                 assertTrue(lock.write);
@@ -365,7 +365,7 @@ public class RawSQLTest {
 
 
                 Transaction transaction2 = manager.getTableSpaceManager("tblspace1").getTransaction(tx);
-                herddb.utils.LockHandle lock2 = (herddb.utils.LockHandle) transaction2.locks.get("tsql").get(key);
+                herddb.utils.LockHandle lock2 = (herddb.utils.LockHandle) transaction2.getLocksOnTable("tsql").get(key);
                 System.out.println("LOCK2: " + lock2);
                 assertNotNull(lock2);
                 assertSame(lock2, lock);
@@ -383,7 +383,7 @@ public class RawSQLTest {
                 }
                 Bytes key = Bytes.from_string("a");
                 Transaction transaction = manager.getTableSpaceManager("tblspace1").getTransaction(tx);
-                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.locks.get("tsql").get(key);
+                herddb.utils.LockHandle lock = (herddb.utils.LockHandle) transaction.getLocksOnTable("tsql").get(key);
                 System.out.println("LOCK: " + lock);
                 assertNotNull(lock);
                 assertFalse(lock.write);
@@ -397,7 +397,7 @@ public class RawSQLTest {
 
 
                 Transaction transaction2 = manager.getTableSpaceManager("tblspace1").getTransaction(tx);
-                herddb.utils.LockHandle lock2 = (herddb.utils.LockHandle) transaction2.locks.get("tsql").get(key);
+                herddb.utils.LockHandle lock2 = (herddb.utils.LockHandle) transaction2.getLocksOnTable("tsql").get(key);
                 System.out.println("LOCK2: " + lock2);
                 assertNotNull(lock2);
                 assertNotSame(lock2, lock);

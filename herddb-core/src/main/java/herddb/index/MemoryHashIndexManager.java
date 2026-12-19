@@ -20,7 +20,6 @@
 
 package herddb.index;
 
-import herddb.codec.RecordSerializer;
 import herddb.core.AbstractIndexManager;
 import herddb.core.AbstractTableManager;
 import herddb.core.PostCheckpointAction;
@@ -30,14 +29,12 @@ import herddb.log.LogSequenceNumber;
 import herddb.model.Index;
 import herddb.model.StatementEvaluationContext;
 import herddb.model.StatementExecutionException;
-import herddb.model.Table;
 import herddb.model.TableContext;
 import herddb.sql.SQLRecordKeyFunction;
 import herddb.storage.DataStorageManager;
 import herddb.storage.DataStorageManagerException;
 import herddb.storage.IndexStatus;
 import herddb.utils.Bytes;
-import herddb.utils.DataAccessor;
 import herddb.utils.Holder;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -131,21 +128,8 @@ public class MemoryHashIndexManager extends AbstractIndexManager {
     }
 
     @Override
-    public void rebuild() throws DataStorageManagerException {
-        long _start = System.currentTimeMillis();
-        LOGGER.log(Level.INFO, "building index {0}", index.name);
-        dataStorageManager.initIndex(tableSpaceUUID, index.uuid);
+    protected void resetForBuild() {
         data.clear();
-        Table table = tableManager.getTable();
-        tableManager.scanForIndexRebuild(r -> {
-            DataAccessor values = r.getDataAccessor(table);
-            Bytes key = RecordSerializer.serializeIndexKey(values, table, table.primaryKey);
-            Bytes indexKey = RecordSerializer.serializeIndexKey(values, index, index.columnNames);
-//            LOGGER.log(Level.SEVERE, "adding " + key + " -> " + values);
-            recordInserted(key, indexKey);
-        });
-        long _stop = System.currentTimeMillis();
-        LOGGER.log(Level.INFO, "building index {0} took {1}", new Object[]{index.name, (_stop - _start) + " ms"});
     }
 
     @Override

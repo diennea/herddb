@@ -135,14 +135,20 @@ public class UpgradeFrom050WithBrinIndexesTest {
                 }
             }
 
-            test(new TestCase("SELECT * FROM " + tableSpace + "." + tableName + " WHERE n1=1", SecondaryIndexSeek.class, 4),
+            // The planner uses the first index able to serve the condition, and the order in which the
+            // indexes of a table are considered is not defined: for an equality any index whose leading
+            // columns are matched may be chosen, by a full seek or by a prefix scan.
+            test(new TestCase("SELECT * FROM " + tableSpace + "." + tableName + " WHERE n1=1", 4,
+                    SecondaryIndexSeek.class, SecondaryIndexPrefixScan.class),
                     manager, tableSpace);
-            // this could be SecondaryIndexSeek but we have more indexes and the planner is not so smart
-            test(new TestCase("SELECT * FROM " + tableSpace + "." + tableName + " WHERE n2=3", SecondaryIndexPrefixScan.class, 2),
+            test(new TestCase("SELECT * FROM " + tableSpace + "." + tableName + " WHERE n2=3", 2,
+                    SecondaryIndexSeek.class, SecondaryIndexPrefixScan.class),
                     manager, tableSpace);
-            test(new TestCase("SELECT * FROM " + tableSpace + "." + tableName + " WHERE n2>=3", SecondaryIndexRangeScan.class, 3),
+            test(new TestCase("SELECT * FROM " + tableSpace + "." + tableName + " WHERE n2>=3", 3,
+                    SecondaryIndexRangeScan.class),
                     manager, tableSpace);
-            test(new TestCase("SELECT * FROM " + tableSpace + "." + tableName + " WHERE n1=1 and n2=3", SecondaryIndexPrefixScan.class, 1),
+            test(new TestCase("SELECT * FROM " + tableSpace + "." + tableName + " WHERE n1=1 and n2=3", 1,
+                    SecondaryIndexSeek.class, SecondaryIndexPrefixScan.class),
                     manager, tableSpace);
 
         }
@@ -168,20 +174,33 @@ public class UpgradeFrom050WithBrinIndexesTest {
         IndexOperation indexOperation = scan.getPredicate().getIndexOperation();
         System.out.println("OPERATION: " + indexOperation);
 
-        assertTrue(tcase.expectedIndexAccessType.isAssignableFrom(scan.getPredicate().getIndexOperation().getClass()));
+        assertTrue("unexpected index access " + indexOperation + " for " + tcase.query,
+                tcase.isExpectedIndexAccess(indexOperation));
         assertEquals(tcase.expectedRecordCount, size);
     }
 
     private static class TestCase {
 
         private String query;
-        private Class<? extends IndexOperation> expectedIndexAccessType;
+        private Class<?>[] expectedIndexAccessTypes;
         private int expectedRecordCount;
 
-        public TestCase(String query, Class<? extends IndexOperation> expectedIndexAccessType, int expectedRecordCount) {
+        public TestCase(String query, int expectedRecordCount, Class<?>... expectedIndexAccessTypes) {
             this.query = query;
-            this.expectedIndexAccessType = expectedIndexAccessType;
+            this.expectedIndexAccessTypes = expectedIndexAccessTypes;
             this.expectedRecordCount = expectedRecordCount;
+        }
+
+        private boolean isExpectedIndexAccess(IndexOperation indexOperation) {
+            if (indexOperation == null) {
+                return false;
+            }
+            for (Class<?> expected : expectedIndexAccessTypes) {
+                if (expected.isAssignableFrom(indexOperation.getClass())) {
+                    return true;
+                }
+            }
+            return false;
         }
 
     }

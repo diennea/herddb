@@ -917,7 +917,7 @@ public class SimpleClientServerTest {
                     assertEquals(Long.valueOf(1), record.get("n1"));
                     assertEquals(Integer.valueOf(2), record.get("n2"));
                     Transaction transaction = server.getManager().getTableSpaceManager(TableSpace.DEFAULT).getTransaction(tx);
-                    assertNull(transaction.lookupLock("mytable", Bytes.from_string("test")));
+                    assertNull(transaction.getLocksOnTable("mytable").get(Bytes.from_string("test")));
                 }
 
                 // keep locks
@@ -928,7 +928,7 @@ public class SimpleClientServerTest {
                     assertEquals(Long.valueOf(1), record.get("n1"));
                     assertEquals(Integer.valueOf(2), record.get("n2"));
                     Transaction transaction = server.getManager().getTableSpaceManager(TableSpace.DEFAULT).getTransaction(tx);
-                    assertFalse(transaction.lookupLock("mytable", Bytes.from_string("test")).write);
+                    assertFalse(transaction.getLocksOnTable("mytable").get(Bytes.from_string("test")).write);
                 }
 
                 // upgrade lock to write
@@ -939,7 +939,7 @@ public class SimpleClientServerTest {
                     assertEquals(Long.valueOf(1), record.get("n1"));
                     assertEquals(Integer.valueOf(2), record.get("n2"));
                     Transaction transaction = server.getManager().getTableSpaceManager(TableSpace.DEFAULT).getTransaction(tx);
-                    assertTrue(transaction.lookupLock("mytable", Bytes.from_string("test")).write);
+                    assertTrue(transaction.getLocksOnTable("mytable").get(Bytes.from_string("test")).write);
                 }
 
                 connection.rollbackTransaction(TableSpace.DEFAULT, tx);
@@ -955,7 +955,7 @@ public class SimpleClientServerTest {
                     assertEquals(Long.valueOf(1), record.get("n1"));
                     assertEquals(Integer.valueOf(2), record.get("n2"));
                     Transaction transaction = server.getManager().getTableSpaceManager(TableSpace.DEFAULT).getTransaction(tx);
-                    assertTrue(transaction.lookupLock("mytable", Bytes.from_string("test")).write);
+                    assertTrue(transaction.getLocksOnTable("mytable").get(Bytes.from_string("test")).write);
                 }
             }
         }

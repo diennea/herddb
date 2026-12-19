@@ -84,16 +84,16 @@ public class TransactionIsolationTest {
                     Transaction transaction = server.getManager().getTableSpaceManager(TableSpace.DEFAULT).getTransaction(tx);
 
                     // in TRANSACTION_READ_COMMITTED no lock is to be retained
-                    assertTrue(transaction.locks.get("mytable").isEmpty());
+                    assertTrue(transaction.getLocksOnTable("mytable").isEmpty());
 
                     con.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
                     statement.executeQuery("SELECT * FROM mytable").close();
 
-                    LockHandle lock = transaction.lookupLock("mytable", Bytes.from_string("k1"));
+                    LockHandle lock = transaction.getLocksOnTable("mytable").get(Bytes.from_string("k1"));
                     assertFalse(lock.write);
 
                     statement.executeQuery("SELECT * FROM mytable FOR UPDATE").close();
-                    lock = transaction.lookupLock("mytable", Bytes.from_string("k1"));
+                    lock = transaction.getLocksOnTable("mytable").get(Bytes.from_string("k1"));
                     assertTrue(lock.write);
 
                     con.rollback();
@@ -112,7 +112,7 @@ public class TransactionIsolationTest {
 
                     statement.executeQuery("SELECT * FROM mytable FOR UPDATE").close();
                     Transaction transaction = server.getManager().getTableSpaceManager(TableSpace.DEFAULT).getTransaction(tx);
-                    LockHandle lock = transaction.lookupLock("mytable", Bytes.from_string("k1"));
+                    LockHandle lock = transaction.getLocksOnTable("mytable").get(Bytes.from_string("k1"));
                     assertTrue(lock.write);
 
                     con.rollback();
