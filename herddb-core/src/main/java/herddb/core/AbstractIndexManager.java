@@ -319,4 +319,10 @@ public abstract class AbstractIndexManager implements AutoCloseable {
     public abstract void truncate() throws DataStorageManagerException;
 
     public abstract boolean valueAlreadyMapped(Bytes key, Bytes primaryKey)  throws DataStorageManagerException;
+
+    /**
+     * Returns the primary keys of the records that the index maps to the given value: the committed
+     * records, since the records of a transaction reach the indexes only when it commits.
+     */
+    public abstract List<Bytes> getPrimaryKeysMappedTo(Bytes key) throws DataStorageManagerException;
 }

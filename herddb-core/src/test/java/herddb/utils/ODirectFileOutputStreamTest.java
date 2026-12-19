@@ -22,8 +22,11 @@ package herddb.utils;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
@@ -221,4 +224,41 @@ public class ODirectFileOutputStreamTest {
         assertEquals(3, _oo.getWrittenBlocks());
     }
 
+    @Test
+    public void testAbortWritesNothing() throws Exception {
+        File file = tmp.newFile();
+        try (ODirectFileOutputStream oo = new ODirectFileOutputStream(file.toPath())) {
+            oo.write("foo".getBytes(StandardCharsets.US_ASCII));
+            oo.abort();
+            assertFalse(oo.getFc().isOpen());
+            // closing an aborted stream has no effect
+        }
+        assertEquals(0, Files.readAllBytes(file.toPath()).length);
+    }
+
+    @Test
+    public void testNoWriteNorFlushAfterAbort() throws Exception {
+        File file = tmp.newFile();
+        try (ODirectFileOutputStream oo = new ODirectFileOutputStream(file.toPath())) {
+            oo.write("foo".getBytes(StandardCharsets.US_ASCII));
+            oo.abort();
+            // the direct buffer has been freed: nothing may be written into it any more
+            try {
+                oo.write('a');
+                fail();
+            } catch (IOException expected) {
+            }
+            try {
+                oo.write("bar".getBytes(StandardCharsets.US_ASCII));
+                fail();
+            } catch (IOException expected) {
+            }
+            try {
+                oo.flush();
+                fail();
+            } catch (IOException expected) {
+            }
+        }
+        assertEquals(0, Files.readAllBytes(file.toPath()).length);
+    }
 }

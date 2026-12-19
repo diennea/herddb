@@ -36,6 +36,8 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -145,5 +147,35 @@ public class TestUtils {
     public static DataScanner scan(DBManager manager, String query, List<Object> parameters, int maxRows, TransactionContext transactionContext) throws StatementExecutionException {
         TranslatedQuery translated = manager.getPlanner().translate(TableSpace.DEFAULT, query, parameters, true, true, false, maxRows);
         return ((ScanResult) manager.executePlan(translated.plan, translated.context, transactionContext)).dataScanner;
+    }
+
+    /**
+     * Closes a resource on another thread, waiting for it at most the given time: a test that leaves
+     * a lock held, a statement that never completes for instance, then fails instead of hanging the
+     * whole run in the close. A close that does not complete is left running, on a daemon thread.
+     */
+    public static void closeWithin(AutoCloseable resource, long timeoutSeconds) throws Exception {
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        Thread closer = new Thread(() -> {
+            try {
+                resource.close();
+            } catch (Throwable t) {
+                error.set(t);
+            }
+        }, "close-within-" + timeoutSeconds + "s");
+        closer.setDaemon(true);
+        closer.start();
+        closer.join(TimeUnit.SECONDS.toMillis(timeoutSeconds));
+        if (closer.isAlive()) {
+            throw new AssertionError("the close of " + resource + " did not complete within " + timeoutSeconds
+                    + " seconds: something still holds a lock");
+        }
+        Throwable failure = error.get();
+        if (failure instanceof Exception) {
+            throw (Exception) failure;
+        }
+        if (failure instanceof Error) {
+            throw (Error) failure;
+        }
     }
 }

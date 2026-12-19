@@ -22,6 +22,7 @@ package herddb.server;
 
 import static java.util.Locale.ROOT;
 import static java.util.stream.Collectors.toMap;
+import herddb.core.DBManager;
 import herddb.daemons.PidFileLocker;
 import java.io.File;
 import java.io.FileInputStream;
@@ -67,6 +68,13 @@ public class ServerMain implements AutoCloseable {
 
     private static ServerMain runningInstance;
 
+    /**
+     * The exit code of a server process halted by a fatal error, see {@link #haltOnFatalError}.
+     */
+    public static final int FATAL_ERROR_EXIT_CODE = 2;
+
+    private DBManager.FatalErrorHandler fatalErrorHandler;
+
     public ServerMain(Properties configuration) {
         this.configuration = configuration;
         this.pidFileLocker = new PidFileLocker(Paths.get(System.getProperty("user.dir", ".")).toAbsolutePath());
@@ -95,6 +103,42 @@ public class ServerMain implements AutoCloseable {
         }
         pidFileLocker.close();
         running.countDown();
+    }
+
+    /**
+     * Sets the handler told of a fatal error of the database, see
+     * {@link DBManager#setFatalErrorHandler}; to be set before {@link #start()}. The server
+     * process started by {@link #main} halts, see {@link #haltOnFatalError}.
+     */
+    public void setFatalErrorHandler(DBManager.FatalErrorHandler fatalErrorHandler) {
+        this.fatalErrorHandler = fatalErrorHandler;
+    }
+
+    /**
+     * Halts the process with {@link #FATAL_ERROR_EXIT_CODE}, so that its supervisor restarts it:
+     * the node, stopped by a fatal error (see {@link DBManager#handleFatalError}), is of no use
+     * any more, and every tablespace is rebuilt at the restart from its last checkpoint and its
+     * log, which hold every acknowledged change.
+     * <p>
+     * {@link Runtime#halt} and not System.exit, which runs the shutdown hooks and waits for them:
+     * the hook of this class closes the server, which joins the activator and closes every
+     * tablespace, taking its lock. The handler runs on the thread that caught the error, which can
+     * be the activator itself, or a thread holding the lock of a tablespace: System.exit would then
+     * wait forever, and the process, hung, would never be restarted. With the memory exhausted the
+     * hooks may fail anyway.
+     * </p>
+     */
+    static void haltOnFatalError(Throwable error) {
+        try {
+            // the error has already been logged by the database, this line is for whoever reads
+            // the standard error of the process
+            System.err.println("HerdDB has been stopped by a fatal error, halting the JVM: " + error);
+            System.err.flush();
+        } catch (Throwable ignored) {
+            // halting is all that matters
+        } finally {
+            Runtime.getRuntime().halt(FATAL_ERROR_EXIT_CODE);
+        }
     }
 
     public static void main(String... args) {
@@ -162,6 +206,7 @@ public class ServerMain implements AutoCloseable {
 
             });
             runningInstance = new ServerMain(configuration);
+            runningInstance.setFatalErrorHandler(ServerMain::haltOnFatalError);
             runningInstance.start();
 
             runningInstance.join();
@@ -216,6 +261,9 @@ public class ServerMain implements AutoCloseable {
         ServerConfiguration config = new ServerConfiguration(this.configuration);
 
         server = new Server(config, statsProvider);
+        if (fatalErrorHandler != null) {
+            server.getManager().setFatalErrorHandler(fatalErrorHandler);
+        }
         server.start();
 
         boolean httpEnabled = config.getBoolean("http.enable", true);

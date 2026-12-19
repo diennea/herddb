@@ -572,6 +572,16 @@ public class BookkeeperCommitLog extends CommitLog {
             throw err;
         } finally {
             if (pendingLedgerId != null) {
+                // the header could not be written: release the write handle of the new ledger
+                CommitFileWriter badWriter = writer;
+                writer = null;
+                if (badWriter != null) {
+                    try {
+                        badWriter.close();
+                    } catch (RuntimeException closeError) {
+                        LOGGER.log(Level.SEVERE, tableSpaceDescription() + " Cannot close bad ledger " + pendingLedgerId, closeError);
+                    }
+                }
                 LOGGER.log(Level.SEVERE, tableSpaceDescription() + " Trying to delete bad ledge from metadata {0}", pendingLedgerId);
                 try {
                     bookKeeper.deleteLedger(pendingLedgerId);
@@ -862,9 +872,13 @@ public class BookkeeperCommitLog extends CommitLog {
             if (closed) {
                 return;
             }
-            closeCurrentWriter(false);
-            closed = true;
-            LOGGER.severe("closed");
+            try {
+                closeCurrentWriter(false);
+            } finally {
+                // even if the ledger could not be closed: this log must not be used any more
+                closed = true;
+                LOGGER.severe("closed");
+            }
         } finally {
             writer = null;
             lock.writeLock().unlock();

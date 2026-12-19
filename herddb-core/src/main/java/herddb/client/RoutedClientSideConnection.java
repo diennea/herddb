@@ -26,6 +26,7 @@ import herddb.backup.DumpedLogEntry;
 import herddb.backup.DumpedTableMetadata;
 import herddb.client.impl.HDBOperationTimeoutException;
 import herddb.client.impl.LeaderChangedException;
+import herddb.client.impl.OutcomeUnknownException;
 import herddb.client.impl.RetryRequestException;
 import herddb.client.impl.UnreachableServerException;
 import herddb.log.LogSequenceNumber;
@@ -705,11 +706,15 @@ public class RoutedClientSideConnection implements ChannelEventListener, ClientS
         boolean notLeader = PduCodec.ErrorResponse.readIsNotLeader(reply);
         boolean missingPreparedStatement = ErrorResponse.readIsMissingPreparedStatementError(reply);
         boolean sqlIntegrityViolation = ErrorResponse.readIsSqlIntegrityViolationError(reply);
+        boolean outcomeUnknown = ErrorResponse.readIsOutcomeUnknown(reply);
         String msg = PduCodec.ErrorResponse.readError(reply);
         if (release) {
             reply.close();
         }
-        if (notLeader) {
+        if (outcomeUnknown) {
+            // checked first: the statement may have taken effect, so it must never be retried
+            throw new OutcomeUnknownException(msg);
+        } else if (notLeader) {
             throw new LeaderChangedException(msg);
         } else if (missingPreparedStatement) {
             LOGGER.log(Level.INFO, "Statement was flushed from server side cache " + msg);

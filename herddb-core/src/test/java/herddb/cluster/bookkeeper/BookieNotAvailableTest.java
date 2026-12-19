@@ -204,36 +204,10 @@ public class BookieNotAvailableTest extends BookkeeperFailuresBase {
 
             BookieId bookieAddr = testEnv.stopBookie();
 
-            // transaction will continue and see the failure only the time of the commit
-            try {
-                server.getManager().executeUpdate(new InsertStatement(TableSpace.DEFAULT, "t1", RecordSerializer.
-                        makeRecord(table, "c", 4)), StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(),
-                        new TransactionContext(transactionId));
-                System.out.println("Insert of c,4 OK"); // this will piggyback the LAC for the transaction
-            } catch (StatementExecutionException expected) {
-                System.out.println("Insert of c,4 failed " + expected);
-                // in can happen that the log gets closed
-                assertEquals(herddb.model.NotLeaderException.class, expected.getClass());
-            }
-            try {
-                server.getManager().executeUpdate(new InsertStatement(TableSpace.DEFAULT, "t1", RecordSerializer.
-                        makeRecord(table, "c", 5)), StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(),
-                        new TransactionContext(transactionId));
-                System.out.println("Insert of c,5 OK");  // this will piggyback the LAC for the transaction
-            } catch (StatementExecutionException expected) {
-                System.out.println("Insert of c,5 failed " + expected);
-                // in can happen that the log gets closed
-                assertEquals(herddb.model.NotLeaderException.class, expected.getClass());
-            }
-            try {
-                server.getManager().executeUpdate(new InsertStatement(TableSpace.DEFAULT, "t1", RecordSerializer.
-                        makeRecord(table, "c", 6)), StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(),
-                        new TransactionContext(transactionId));
-                System.out.println("Insert of c,6 OK");  // this will piggyback the LAC for the transaction
-            } catch (StatementExecutionException expected) {
-                System.out.println("Insert of c,6 failed " + expected);
-                // in can happen that the log gets closed
-                assertEquals(herddb.model.NotLeaderException.class, expected.getClass());
+            // the transaction sees the failure at the latest at COMMIT; its inserts may already be refused,
+            // if one of its appends has already failed for the lack of bookies
+            for (int value = 4; value <= 6; value++) {
+                insertInTransactionAfterLogFailure(server, tableSpaceManager, table, value, transactionId);
             }
 
             try {
