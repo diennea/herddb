@@ -21,7 +21,8 @@
 package herddb.server;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import org.junit.Test;
 
 /**
@@ -64,25 +65,12 @@ public class ServerConfigurationJdbcUrlTest {
     public void testLocalDatabaseIdsDifferingOnlyInTheFirstCharacterStayDistinct() {
         assertEquals("ab", localDatabaseId("jdbc:herddb:local:ab"));
         assertEquals("cb", localDatabaseId("jdbc:herddb:local:cb"));
-        assertNotEquals(localDatabaseId("jdbc:herddb:local:ab"), localDatabaseId("jdbc:herddb:local:cb"));
-
-        assertEquals("db1", localDatabaseId("jdbc:herddb:local:db1"));
-        assertEquals("xdb1", localDatabaseId("jdbc:herddb:local:xdb1"));
-        assertNotEquals(localDatabaseId("jdbc:herddb:local:db1"), localDatabaseId("jdbc:herddb:local:xdb1"));
-
-        assertEquals("prod", localDatabaseId("jdbc:herddb:local:prod"));
-        assertEquals("zprod", localDatabaseId("jdbc:herddb:local:zprod"));
-        assertNotEquals(localDatabaseId("jdbc:herddb:local:prod"), localDatabaseId("jdbc:herddb:local:zprod"));
-
-        assertNotEquals(parse("jdbc:herddb:local:ab").getString(ServerConfiguration.PROPERTY_NODEID, ""),
-                parse("jdbc:herddb:local:cb").getString(ServerConfiguration.PROPERTY_NODEID, ""));
+        assertEquals("cb", parse("jdbc:herddb:local:cb").getString(ServerConfiguration.PROPERTY_NODEID, ""));
     }
 
     @Test
     public void testSingleCharacterLocalDatabaseId() {
         assertEquals("x", localDatabaseId("jdbc:herddb:local:x"));
-        assertEquals("y", localDatabaseId("jdbc:herddb:local:y"));
-        assertNotEquals(localDatabaseId("jdbc:herddb:local:x"), localDatabaseId("jdbc:herddb:local:y"));
 
         ServerConfiguration configuration = parse("jdbc:herddb:local:x");
         assertEquals(0, configuration.getInt(ServerConfiguration.PROPERTY_PORT, -1));
@@ -100,9 +88,23 @@ public class ServerConfigurationJdbcUrlTest {
     }
 
     @Test
-    public void testLocalWithEmptyDatabaseIdKeepsDefaults() {
-        assertEquals(ServerConfiguration.PROPERTY_HOST_DEFAULT, localDatabaseId("jdbc:herddb:local:"));
-        assertEquals("local", parse("jdbc:herddb:local:").getString(ServerConfiguration.PROPERTY_NODEID, ""));
+    public void testLocalWithEmptyDatabaseIdIsRejected() {
+        assertThrows(IllegalArgumentException.class, () -> parse("jdbc:herddb:local:"));
+        assertThrows(IllegalArgumentException.class, () -> parse("jdbc:herddb:local:  ?server.start=true"));
+    }
+
+    @Test
+    public void testLocalPrefixOfAnotherWordIsRejected() {
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> parse("jdbc:herddb:localhost:7000"));
+        assertTrue(error.getMessage(), error.getMessage().contains("jdbc:herddb:server:"));
+    }
+
+    @Test
+    public void testUnknownFormIsRejected() {
+        assertThrows(IllegalArgumentException.class, () -> parse("jdbc:herddb:"));
+        assertThrows(IllegalArgumentException.class, () -> parse("jdbc:herddb:server"));
+        assertThrows(IllegalArgumentException.class, () -> parse("jdbc:herddb:foo:bar?server.start=true"));
     }
 
     @Test

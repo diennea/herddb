@@ -20,6 +20,7 @@
 
 package herddb.server;
 
+import herddb.client.HerdDBJdbcUrl;
 import herddb.utils.SystemProperties;
 import java.io.File;
 import java.io.FileInputStream;
@@ -416,49 +417,36 @@ public final class ServerConfiguration {
         if (questionMark <= 0) {
             questionMark = url.length();
         }
-        String before = url.substring(0, questionMark);
-        if (!before.startsWith("jdbc:herddb:")) {
-            throw new IllegalArgumentException("invalid url " + url);
-        }
-        if (before.startsWith("jdbc:herddb:zookeeper:")) {
-            set(PROPERTY_MODE, PROPERTY_MODE_CLUSTER);
-            String zkaddress = before.substring("jdbc:herddb:zookeeper:".length());
-            int slash = zkaddress.indexOf('/');
-            if (slash <= 0) {
-                set(PROPERTY_ZOOKEEPER_ADDRESS, zkaddress);
-            } else {
-                String path = zkaddress.substring(slash);
-                zkaddress = zkaddress.substring(0, slash);
-                set(PROPERTY_ZOOKEEPER_ADDRESS, zkaddress);
-                set(PROPERTY_ZOOKEEPER_PATH, path);
-            }
-        } else if (before.startsWith("jdbc:herddb:server:")) {
-            set(PROPERTY_MODE, PROPERTY_MODE_STANDALONE);
-            before = before.substring("jdbc:herddb:server:".length());
-            int port_pos = before.indexOf(':');
-            String host = before;
-            int port = PROPERTY_PORT_DEFAULT;
-            if (port_pos > 0) {
-                host = before.substring(0, port_pos);
-                port = Integer.parseInt(before.substring(port_pos + 1));
-            }
-            set(PROPERTY_HOST, host);
-            set(PROPERTY_PORT, port);
-        } else if (before.startsWith("jdbc:herddb:local")) {
-            set(PROPERTY_MODE, PROPERTY_MODE_LOCAL);
-            set(PROPERTY_NODEID, "local");
-            if (before.startsWith("jdbc:herddb:local:")) {
-                String databaseId = before.substring("jdbc:herddb:local:".length()).trim().toLowerCase();
-                if (!databaseId.isEmpty()) {
-                    set(PROPERTY_HOST, databaseId);
-                    set(PROPERTY_PORT, 0);
-                    set(PROPERTY_NODEID, databaseId);
+        HerdDBJdbcUrl parsed = HerdDBJdbcUrl.parse(url);
+        switch (parsed.getMode()) {
+            case ZOOKEEPER:
+                set(PROPERTY_MODE, PROPERTY_MODE_CLUSTER);
+                set(PROPERTY_ZOOKEEPER_ADDRESS, parsed.getZookeeperAddress());
+                if (parsed.getZookeeperPath() != null) {
+                    set(PROPERTY_ZOOKEEPER_PATH, parsed.getZookeeperPath());
                 }
-            }
-            set(ServerConfiguration.PROPERTY_JMX_ENABLE, false);
-            set(PROPERTY_NETWORK_CALLBACK_THREADS, 4);
-            set(PROPERTY_NETWORK_WORKER_THREADS, 4);
-            set(PROPERTY_ASYNC_WORKER_THREADS, 4);
+                break;
+            case SERVER:
+                set(PROPERTY_MODE, PROPERTY_MODE_STANDALONE);
+                set(PROPERTY_HOST, parsed.getHost());
+                set(PROPERTY_PORT, parsed.getPort() != null ? parsed.getPort() : PROPERTY_PORT_DEFAULT);
+                break;
+            case LOCAL:
+                set(PROPERTY_MODE, PROPERTY_MODE_LOCAL);
+                if (parsed.getLocalDatabaseId() != null) {
+                    set(PROPERTY_HOST, parsed.getLocalDatabaseId());
+                    set(PROPERTY_PORT, 0);
+                    set(PROPERTY_NODEID, parsed.getLocalDatabaseId());
+                } else {
+                    set(PROPERTY_NODEID, "local");
+                }
+                set(ServerConfiguration.PROPERTY_JMX_ENABLE, false);
+                set(PROPERTY_NETWORK_CALLBACK_THREADS, 4);
+                set(PROPERTY_NETWORK_WORKER_THREADS, 4);
+                set(PROPERTY_ASYNC_WORKER_THREADS, 4);
+                break;
+            default:
+                throw new IllegalStateException("unexpected mode " + parsed.getMode());
         }
         if (questionMark < url.length()) {
             String qs = url.substring(questionMark + 1);

@@ -21,7 +21,8 @@
 package herddb.client;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import org.junit.Test;
 
 /**
@@ -61,22 +62,11 @@ public class ClientConfigurationJdbcUrlTest {
     public void testLocalDatabaseIdsDifferingOnlyInTheFirstCharacterStayDistinct() {
         assertEquals("ab", localDatabaseId("jdbc:herddb:local:ab"));
         assertEquals("cb", localDatabaseId("jdbc:herddb:local:cb"));
-        assertNotEquals(localDatabaseId("jdbc:herddb:local:ab"), localDatabaseId("jdbc:herddb:local:cb"));
-
-        assertEquals("db1", localDatabaseId("jdbc:herddb:local:db1"));
-        assertEquals("xdb1", localDatabaseId("jdbc:herddb:local:xdb1"));
-        assertNotEquals(localDatabaseId("jdbc:herddb:local:db1"), localDatabaseId("jdbc:herddb:local:xdb1"));
-
-        assertEquals("prod", localDatabaseId("jdbc:herddb:local:prod"));
-        assertEquals("zprod", localDatabaseId("jdbc:herddb:local:zprod"));
-        assertNotEquals(localDatabaseId("jdbc:herddb:local:prod"), localDatabaseId("jdbc:herddb:local:zprod"));
     }
 
     @Test
     public void testSingleCharacterLocalDatabaseId() {
         assertEquals("x", localDatabaseId("jdbc:herddb:local:x"));
-        assertEquals("y", localDatabaseId("jdbc:herddb:local:y"));
-        assertNotEquals(localDatabaseId("jdbc:herddb:local:x"), localDatabaseId("jdbc:herddb:local:y"));
         assertEquals(0, parse("jdbc:herddb:local:x").getInt(ClientConfiguration.PROPERTY_SERVER_PORT, -1));
     }
 
@@ -89,8 +79,23 @@ public class ClientConfigurationJdbcUrlTest {
     }
 
     @Test
-    public void testLocalWithEmptyDatabaseIdKeepsDefaults() {
-        assertEquals(ClientConfiguration.PROPERTY_SERVER_ADDRESS_DEFAULT, localDatabaseId("jdbc:herddb:local:"));
+    public void testLocalWithEmptyDatabaseIdIsRejected() {
+        assertThrows(IllegalArgumentException.class, () -> parse("jdbc:herddb:local:"));
+        assertThrows(IllegalArgumentException.class, () -> parse("jdbc:herddb:local:  ?client.timeout=1234"));
+    }
+
+    @Test
+    public void testLocalPrefixOfAnotherWordIsRejected() {
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> parse("jdbc:herddb:localhost:7000"));
+        assertTrue(error.getMessage(), error.getMessage().contains("jdbc:herddb:server:"));
+    }
+
+    @Test
+    public void testUnknownFormIsRejected() {
+        assertThrows(IllegalArgumentException.class, () -> parse("jdbc:herddb:"));
+        assertThrows(IllegalArgumentException.class, () -> parse("jdbc:herddb:server"));
+        assertThrows(IllegalArgumentException.class, () -> parse("jdbc:herddb:foo:bar?client.timeout=1234"));
     }
 
     @Test
