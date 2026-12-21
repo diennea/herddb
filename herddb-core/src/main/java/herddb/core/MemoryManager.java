@@ -22,6 +22,7 @@ package herddb.core;
 
 import herddb.utils.SystemProperties;
 import java.util.Locale;
+import java.util.function.IntFunction;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -34,8 +35,15 @@ public class MemoryManager {
 
     private static final Logger LOGGER = Logger.getLogger(MemoryManager.class.getName());
 
+    /**
+     * System property selecting the page replacement policy implementation: {@code cp} (CLOCK-Pro, the
+     * default), {@code car} (Clock with Adaptive Replacement) or {@code random}, case insensitive. Any other
+     * value is rejected when a {@link MemoryManager} is built.
+     */
+    static final String PAGE_REPLACEMENT_POLICY_PROPERTY = MemoryManager.class.getName() + ".pageReplacementPolicy";
+
     private static final String PAGE_REPLACEMENT_POLICY = SystemProperties.getStringSystemProperty(
-            MemoryManager.class.getName() + ".pageReplacementPolicy", "cp").toLowerCase(Locale.US);
+            PAGE_REPLACEMENT_POLICY_PROPERTY, "cp");
 
     private final long maxDataUsedMemory;
     private final long maxIndexUsedMemory;
@@ -46,7 +54,23 @@ public class MemoryManager {
     private final PageReplacementPolicy indexPageReplacementPolicy;
     private final PageReplacementPolicy pkPageReplacementPolicy;
 
+    /**
+     * Builds a manager whose page replacement policies are of the implementation selected by the
+     * {@value #PAGE_REPLACEMENT_POLICY_PROPERTY} system property.
+     *
+     * @throws IllegalArgumentException if the system property names no known policy, or if a memory limit
+     *                                  is smaller than the page size
+     */
     public MemoryManager(long maxDataUsedMemory, long maxIndexUsedMemory, long maxPKUsedMemory, long maxLogicalPageSize) {
+        this(maxDataUsedMemory, maxIndexUsedMemory, maxPKUsedMemory, maxLogicalPageSize, factoryFromSystemProperty());
+    }
+
+    /**
+     * Builds a manager whose page replacement policies are all created by the given factory, which receives
+     * the capacity of each pool in pages.
+     */
+    MemoryManager(long maxDataUsedMemory, long maxIndexUsedMemory, long maxPKUsedMemory, long maxLogicalPageSize,
+                  IntFunction<PageReplacementPolicy> policyFactory) {
 
         this.maxDataUsedMemory = maxDataUsedMemory;
         this.maxIndexUsedMemory = maxIndexUsedMemory;
@@ -86,26 +110,36 @@ public class MemoryManager {
                     new Object[]{(maxDataUsedMemory / (1024 * 1024)) + " MB", dataPages});
         }
 
-        switch (PAGE_REPLACEMENT_POLICY) {
-            case "random":
-                dataPageReplacementPolicy = new RandomPageReplacementPolicy(dataPages);
-                indexPageReplacementPolicy = indexPages > 0 ? new RandomPageReplacementPolicy(indexPages) : dataPageReplacementPolicy;
-                pkPageReplacementPolicy = new RandomPageReplacementPolicy(pkPages);
-                break;
+        dataPageReplacementPolicy = policyFactory.apply(dataPages);
+        indexPageReplacementPolicy = indexPages > 0 ? policyFactory.apply(indexPages) : dataPageReplacementPolicy;
+        pkPageReplacementPolicy = policyFactory.apply(pkPages);
+    }
 
+    private static IntFunction<PageReplacementPolicy> factoryFromSystemProperty() {
+        return policyFactory(PAGE_REPLACEMENT_POLICY);
+    }
+
+    /**
+     * Resolves a page replacement policy name, as accepted by the {@value #PAGE_REPLACEMENT_POLICY_PROPERTY}
+     * system property, to the constructor of its implementation.
+     *
+     * @param policy policy name, case insensitive
+     * @return a factory creating a policy of the given capacity, in pages
+     * @throws IllegalArgumentException if the name is not one of {@code cp}, {@code car} or {@code random}
+     */
+    static IntFunction<PageReplacementPolicy> policyFactory(String policy) {
+        switch (policy.toLowerCase(Locale.US)) {
             case "cp":
-                dataPageReplacementPolicy = new ClockProPolicy(dataPages);
-                indexPageReplacementPolicy = indexPages > 0 ? new ClockProPolicy(indexPages) : dataPageReplacementPolicy;
-                pkPageReplacementPolicy = new ClockProPolicy(pkPages);
-                break;
-
+                return ClockProPolicy::new;
             case "car":
+                return ClockAdaptiveReplacement::new;
+            case "random":
+                return RandomPageReplacementPolicy::new;
             default:
-                dataPageReplacementPolicy = new ClockAdaptiveReplacement(dataPages);
-                indexPageReplacementPolicy = indexPages > 0 ? new ClockAdaptiveReplacement(indexPages) : dataPageReplacementPolicy;
-                pkPageReplacementPolicy = new ClockAdaptiveReplacement(pkPages);
+                throw new IllegalArgumentException("invalid page replacement policy '" + policy
+                        + "' in system property " + PAGE_REPLACEMENT_POLICY_PROPERTY
+                        + ", accepted values are cp (the default), car and random");
         }
-
     }
 
     public long getMaxDataUsedMemory() {
