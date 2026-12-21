@@ -58,11 +58,11 @@ public abstract class Channel implements AutoCloseable {
 
     /**
      * Sends a message, without expecting any answer. The channel takes ownership of the buffer: the caller must not
-     * release it, nor touch it after this call. A message that cannot be sent, because the channel is already gone, is
-     * released by the channel itself, so callers never have to check the state of the channel beforehand.
+     * release it, nor touch it after this call. A message that cannot be sent, for whatever reason, is released by the
+     * channel or by the transport, so callers never have to check the state of the channel beforehand.
      *
      * @param message the message to send
-     * @param callback notified with the outcome of the send
+     * @param callback notified with the outcome of the send, whether it succeeded or failed
      */
     public abstract void sendOneWayMessage(ByteBuf message, SendResultCallback callback);
 

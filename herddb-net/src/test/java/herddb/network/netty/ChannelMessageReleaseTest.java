@@ -21,6 +21,7 @@ package herddb.network.netty;
 
 import static herddb.utils.TestUtils.NOOP;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -33,6 +34,7 @@ import herddb.utils.TestUtils;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.nio.NioEventLoopGroup;
+import java.io.IOException;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -72,7 +74,7 @@ public class ChannelMessageReleaseTest {
     public void replyToADeadChannelIsReleased() {
         channel.valid = false;
 
-        ByteBuf message = Unpooled.buffer(16).writeInt(1);
+        ByteBuf message = newMessage();
         channel.sendReplyMessage(1, message);
 
         assertEquals(0, message.refCnt());
@@ -80,20 +82,18 @@ public class ChannelMessageReleaseTest {
     }
 
     @Test
-    public void replyToALiveChannelIsReleasedOnlyByTheTransport() {
-        ByteBuf message = Unpooled.buffer(16).writeInt(1);
-        channel.sendReplyMessage(1, message);
+    public void replyToALiveChannelReachesTheTransport() {
+        channel.sendReplyMessage(1, newMessage());
 
         assertEquals(1, channel.sentMessages.get());
         assertEquals("the message must reach the transport alive", 1, channel.refCntOnSend.get());
-        assertEquals(0, message.refCnt());
     }
 
     @Test
     public void requestToADeadChannelIsReleased() {
         channel.valid = false;
 
-        ByteBuf message = Unpooled.buffer(16).writeInt(1);
+        ByteBuf message = newMessage();
         AtomicReference<Throwable> failure = new AtomicReference<>();
         channel.sendRequestWithAsyncReply(1, message, 10000, (reply, error) -> failure.set(error));
 
@@ -104,16 +104,75 @@ public class ChannelMessageReleaseTest {
     }
 
     @Test
-    public void requestToALiveChannelIsReleasedOnlyByTheTransport() {
-        ByteBuf message = Unpooled.buffer(16).writeInt(1);
+    public void requestToALiveChannelReachesTheTransport() {
         AtomicReference<Throwable> failure = new AtomicReference<>();
-        channel.sendRequestWithAsyncReply(1, message, 10000, (reply, error) -> failure.set(error));
+        channel.sendRequestWithAsyncReply(1, newMessage(), 10000, (reply, error) -> failure.set(error));
 
         assertEquals(1, channel.sentMessages.get());
         assertEquals("the message must reach the transport alive", 1, channel.refCntOnSend.get());
-        assertEquals(0, message.refCnt());
         assertNull(failure.get());
         assertEquals("the request is waiting for its answer", 1, channel.pendingCallbacks());
+    }
+
+    @Test
+    public void oneWayMessageToAClosedChannelIsReleased() {
+        channel.close();
+
+        ByteBuf message = newMessage();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        channel.sendOneWayMessage(message, failure::set);
+
+        assertEquals(0, message.refCnt());
+        assertEquals(0, channel.sentMessages.get());
+        assertNotNull(failure.get());
+    }
+
+    @Test
+    public void requestThatFailsInTheTransportIsNotifiedOnlyOnce() throws Exception {
+        // the transport fails the write and closes the channel, as Netty does
+        channel.failSends = true;
+
+        AtomicInteger notifications = new AtomicInteger();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        channel.sendRequestWithAsyncReply(1, newMessage(), 10000, (reply, error) -> {
+            notifications.incrementAndGet();
+            failure.set(error);
+        });
+        waitForCallbacks(callbackExecutor);
+
+        assertEquals(1, channel.sentMessages.get());
+        assertTrue(channel.isClosed());
+        assertNotNull(failure.get());
+        assertEquals("the closing of the channel must not notify the request a second time", 1, notifications.get());
+        assertEquals(0, channel.pendingCallbacks());
+    }
+
+    @Test
+    public void nettyChannelReleasesASentMessageOnlyOnce() throws Exception {
+        try (NettyChannelAcceptor acceptor = new NettyChannelAcceptor("localhost", NetworkUtils.assignFirstFreePort(), false)) {
+            acceptor.setEnableJVMNetwork(false);
+            acceptor.setAcceptor(ChannelMessageReleaseTest::answerWithAck);
+            acceptor.start();
+
+            ExecutorService executor = Executors.newCachedThreadPool();
+            NioEventLoopGroup networkGroup = new NioEventLoopGroup(2, executor);
+            try (Channel client = NettyConnector.connect(acceptor.getHost(), acceptor.getPort(), acceptor.isSsl(), 0, 0,
+                    new ChannelEventListener() {
+                    }, executor, networkGroup)) {
+                assertTrue(client instanceof NettyChannel);
+
+                // a second release would throw instead of answering, as the channel uses a strict release
+                ByteBuf request = unpooledCopyOf(Utils.buildAckRequest(7));
+                try (Pdu result = client.sendMessageWithPduReply(7, request, 10000)) {
+                    assertEquals(Pdu.TYPE_ACK, result.type);
+                }
+                TestUtils.waitForCondition(() -> request.refCnt() == 0, NOOP, 10);
+                assertTrue(client.isValid());
+            } finally {
+                networkGroup.shutdownGracefully();
+                executor.shutdown();
+            }
+        }
     }
 
     @Test
@@ -125,35 +184,19 @@ public class ChannelMessageReleaseTest {
 
             ExecutorService executor = Executors.newCachedThreadPool();
             NioEventLoopGroup networkGroup = new NioEventLoopGroup(2, executor);
-            try {
-                Channel client = NettyConnector.connect(acceptor.getHost(), acceptor.getPort(), acceptor.isSsl(), 0, 0,
-                        new ChannelEventListener() {
-                        }, executor, networkGroup);
+            try (Channel client = NettyConnector.connect(acceptor.getHost(), acceptor.getPort(), acceptor.isSsl(), 0, 0,
+                    new ChannelEventListener() {
+                    }, executor, networkGroup)) {
                 assertTrue(client instanceof NettyChannel);
-
-                ByteBuf request = unpooledCopyOf(Utils.buildAckRequest(7));
-                try (Pdu result = client.sendMessageWithPduReply(7, request, 10000)) {
-                    assertEquals(Pdu.TYPE_ACK, result.type);
-                }
-                TestUtils.waitForCondition(() -> request.refCnt() == 0, NOOP, 10);
-
                 client.close();
 
-                ByteBuf oneWay = Unpooled.buffer(16).writeInt(1);
+                // replies and requests are stopped earlier, because the channel is not valid anymore: only a one-way
+                // message reaches the check of the socket
+                ByteBuf oneWay = newMessage();
                 AtomicReference<Throwable> oneWayFailure = new AtomicReference<>();
                 client.sendOneWayMessage(oneWay, oneWayFailure::set);
                 assertEquals(0, oneWay.refCnt());
                 assertNotNull(oneWayFailure.get());
-
-                ByteBuf reply = Unpooled.buffer(16).writeInt(1);
-                client.sendReplyMessage(1, reply);
-                assertEquals(0, reply.refCnt());
-
-                ByteBuf pending = Unpooled.buffer(16).writeInt(1);
-                AtomicReference<Throwable> pendingFailure = new AtomicReference<>();
-                client.sendRequestWithAsyncReply(2, pending, 10000, (answer, error) -> pendingFailure.set(error));
-                assertEquals(0, pending.refCnt());
-                assertNotNull(pendingFailure.get());
             } finally {
                 networkGroup.shutdownGracefully();
                 executor.shutdown();
@@ -168,25 +211,106 @@ public class ChannelMessageReleaseTest {
             acceptor.setAcceptor(ChannelMessageReleaseTest::answerWithAck);
             acceptor.start();
 
-            ExecutorService executor = Executors.newCachedThreadPool();
-            try {
-                Channel client = NettyConnector.connect(acceptor.getHost(), acceptor.getPort(), acceptor.isSsl(), 0, 0,
-                        new ChannelEventListener() {
-                        }, executor, null);
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try (Channel client = NettyConnector.connect(acceptor.getHost(), acceptor.getPort(), acceptor.isSsl(), 0, 0,
+                    new ChannelEventListener() {
+                    }, executor, null)) {
                 assertTrue(client instanceof LocalVMChannel);
                 client.close();
+                assertFalse("a closed local channel must not report itself as valid", client.isValid());
 
-                ByteBuf oneWay = Unpooled.buffer(16).writeInt(1);
+                ByteBuf oneWay = newMessage();
                 AtomicReference<Throwable> oneWayFailure = new AtomicReference<>();
                 client.sendOneWayMessage(oneWay, oneWayFailure::set);
                 assertEquals(0, oneWay.refCnt());
                 assertNotNull(oneWayFailure.get());
 
-                // a closed local channel still reports itself as valid, so the reply travels down to the transport,
-                // which is the one that drops it
-                ByteBuf reply = Unpooled.buffer(16).writeInt(1);
+                ByteBuf reply = newMessage();
                 client.sendReplyMessage(1, reply);
                 assertEquals(0, reply.refCnt());
+
+                ByteBuf request = newMessage();
+                AtomicInteger notifications = new AtomicInteger();
+                client.sendRequestWithAsyncReply(2, request, 10000, (answer, error) -> notifications.incrementAndGet());
+                waitForCallbacks(executor);
+                assertEquals(0, request.refCnt());
+                assertEquals(1, notifications.get());
+                assertEquals("a closed channel must not keep the request waiting for an answer", 0, ((AbstractChannel) client).pendingCallbacks());
+            } finally {
+                executor.shutdown();
+            }
+        }
+    }
+
+    @Test
+    public void localChannelNotifiesARequestItCannotDeliverOnlyOnce() throws Exception {
+        try (NettyChannelAcceptor acceptor = new NettyChannelAcceptor("localhost", NetworkUtils.assignFirstFreePort(), false)) {
+            acceptor.setEnableRealNetwork(false);
+            acceptor.setAcceptor(ChannelMessageReleaseTest::answerWithAck);
+            acceptor.start();
+
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try (Channel client = NettyConnector.connect(acceptor.getHost(), acceptor.getPort(), acceptor.isSsl(), 0, 0,
+                    new ChannelEventListener() {
+                    }, executor, null)) {
+                assertTrue(client instanceof LocalVMChannel);
+
+                // the channel is valid, but the message cannot be decoded, so the send fails after the checks
+                ByteBuf request = newMessage();
+                AtomicInteger notifications = new AtomicInteger();
+                AtomicReference<Throwable> failure = new AtomicReference<>();
+                client.sendRequestWithAsyncReply(2, request, 10000, (answer, error) -> {
+                    notifications.incrementAndGet();
+                    failure.set(error);
+                });
+                assertEquals(0, request.refCnt());
+                assertNotNull(failure.get());
+                assertEquals("a failed send must not leave the request waiting for an answer", 0, ((AbstractChannel) client).pendingCallbacks());
+
+                client.close();
+                waitForCallbacks(executor);
+                assertEquals("the closing of the channel must not notify the request a second time", 1, notifications.get());
+            } finally {
+                executor.shutdown();
+            }
+        }
+    }
+
+    @Test
+    public void localChannelNotifiesASuccessfulSend() throws Exception {
+        AtomicInteger received = new AtomicInteger();
+        try (NettyChannelAcceptor acceptor = new NettyChannelAcceptor("localhost", NetworkUtils.assignFirstFreePort(), false)) {
+            acceptor.setEnableRealNetwork(false);
+            acceptor.setAcceptor(serverSide -> {
+                serverSide.setMessagesReceiver(new ChannelEventListener() {
+                    @Override
+                    public void requestReceived(Pdu message, Channel channel) {
+                        received.incrementAndGet();
+                        message.close();
+                    }
+                });
+                return (ServerSideConnection) () -> new Random().nextLong();
+            });
+            acceptor.start();
+
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try (Channel client = NettyConnector.connect(acceptor.getHost(), acceptor.getPort(), acceptor.isSsl(), 0, 0,
+                    new ChannelEventListener() {
+                    }, executor, null)) {
+                assertTrue(client instanceof LocalVMChannel);
+
+                ByteBuf message = unpooledCopyOf(Utils.buildAckRequest(7));
+                AtomicInteger notifications = new AtomicInteger();
+                AtomicReference<Throwable> failure = new AtomicReference<>(new Exception("never notified"));
+                client.sendOneWayMessage(message, error -> {
+                    notifications.incrementAndGet();
+                    failure.set(error);
+                });
+
+                assertEquals(1, received.get());
+                assertEquals(0, message.refCnt());
+                assertEquals(1, notifications.get());
+                assertNull(failure.get());
             } finally {
                 executor.shutdown();
             }
@@ -200,12 +324,15 @@ public class ChannelMessageReleaseTest {
                 channel.sendReplyMessage(message.messageId, Utils.buildAckResponse(message));
                 message.close();
             }
-
-            @Override
-            public void channelClosed(Channel channel) {
-            }
         });
         return () -> new Random().nextLong();
+    }
+
+    /**
+     * A message that no codec can decode, which is enough for the paths that never get to decoding it.
+     */
+    private static ByteBuf newMessage() {
+        return Unpooled.buffer(16).writeInt(1);
     }
 
     /**
@@ -221,12 +348,21 @@ public class ChannelMessageReleaseTest {
     }
 
     /**
+     * Waits for the callbacks already submitted to a single-threaded executor to run.
+     */
+    private static void waitForCallbacks(ExecutorService executor) throws Exception {
+        executor.submit(() -> {
+        }).get();
+    }
+
+    /**
      * A channel that hands no message to any network, so that the branches that give up on sending can be reached
      * without one.
      */
     private static final class TestChannel extends AbstractChannel {
 
         private volatile boolean valid = true;
+        private volatile boolean failSends = false;
         private final AtomicInteger sentMessages = new AtomicInteger();
         private final AtomicInteger refCntOnSend = new AtomicInteger(-1);
 
@@ -235,17 +371,28 @@ public class ChannelMessageReleaseTest {
         }
 
         @Override
-        public void sendOneWayMessage(ByteBuf message, SendResultCallback callback) {
+        protected boolean canSend() {
+            return !isClosed();
+        }
+
+        @Override
+        protected void doSendOneWayMessage(ByteBuf message, SendResultCallback callback) {
             sentMessages.incrementAndGet();
             refCntOnSend.set(message.refCnt());
-            // this is what a real transport does: it takes the message over and releases it once it has been written
+            // this is what a real transport does: it takes the message over and releases it, whether the write
+            // succeeds or not; Netty also closes the channel when a write fails
             message.release();
-            callback.messageSent(null);
+            if (failSends) {
+                callback.messageSent(new IOException("write failed"));
+                close();
+            } else {
+                callback.messageSent(null);
+            }
         }
 
         @Override
         public boolean isValid() {
-            return valid;
+            return valid && !isClosed();
         }
 
         @Override

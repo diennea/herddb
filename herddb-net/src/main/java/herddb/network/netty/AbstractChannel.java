@@ -124,12 +124,55 @@ public abstract class AbstractChannel extends Channel {
         }
     }
 
+    /**
+     * Sends a message, or releases it if this channel can no longer send anything. This is the single place where a
+     * channel gives up on a message before handing it to its transport: the transport is then responsible for
+     * releasing it, both when it writes it and when it fails to.
+     */
+    @Override
+    public final void sendOneWayMessage(ByteBuf message, SendResultCallback callback) {
+        if (!canSend()) {
+            failSend(message, callback, new IOException(this + " connection is closed"));
+            return;
+        }
+        doSendOneWayMessage(message, callback);
+    }
+
+    /**
+     * Tells whether a message can still be handed to the transport. A channel can close right after this check: the
+     * transport must then fail the send, and release the message, by itself.
+     *
+     * @return false if the channel cannot send anything anymore
+     */
+    protected abstract boolean canSend();
+
+    /**
+     * Hands a message to the transport, which takes ownership of it: the transport releases the message once it has
+     * been written, or when the write fails, and notifies the callback with the outcome in both cases.
+     *
+     * @param message the message to send
+     * @param callback notified with the outcome of the send
+     */
+    protected abstract void doSendOneWayMessage(ByteBuf message, SendResultCallback callback);
+
+    /**
+     * Gives up on a message that was never handed to the transport: notifies the callback with the failure, then
+     * releases the message.
+     */
+    protected static void failSend(ByteBuf message, SendResultCallback callback, Throwable failure) {
+        try {
+            callback.messageSent(failure);
+        } finally {
+            ReferenceCountUtil.release(message);
+        }
+    }
+
     @Override
     public final void sendReplyMessage(long inAnswerTo, ByteBuf message) {
 
         if (!isValid()) {
-            LOGGER.log(Level.SEVERE, this + " channel not active, discarding reply message " + message);
-            ReferenceCountUtil.safeRelease(message);
+            LOGGER.log(Level.SEVERE, this + " channel not active, discarding the reply to message " + inAnswerTo);
+            ReferenceCountUtil.release(message);
             return;
         }
 
@@ -138,7 +181,7 @@ public abstract class AbstractChannel extends Channel {
             @Override
             public void messageSent(Throwable error) {
                 if (error != null) {
-                    LOGGER.log(Level.SEVERE, this + " error:" + error, error);
+                    LOGGER.log(Level.SEVERE, AbstractChannel.this + ": error while sending the reply to message " + inAnswerTo, error);
                 }
             }
         });
@@ -172,8 +215,11 @@ public abstract class AbstractChannel extends Channel {
     public final void sendRequestWithAsyncReply(long id, ByteBuf message, long timeout, PduCallback callback) {
 
         if (!isValid()) {
-            ReferenceCountUtil.safeRelease(message);
-            callback.responseReceived(null, new Exception(this + " connection is not active"));
+            try {
+                callback.responseReceived(null, new Exception(this + " connection is not active"));
+            } finally {
+                ReferenceCountUtil.release(message);
+            }
             return;
         }
         pendingReplyMessagesDeadline.put(id, System.currentTimeMillis() + timeout);
@@ -182,9 +228,13 @@ public abstract class AbstractChannel extends Channel {
 
             @Override
             public void messageSent(Throwable error) {
-                if (error != null) {
-                    LOGGER.log(Level.SEVERE, this + ": error while sending reply message to " + message, error);
-                    callback.responseReceived(null, new Exception(this + ": error while sending reply message to " + message, error));
+                // whoever removes the callback first notifies it: an answer, the reply timeout or the closing of the
+                // channel may have got there already
+                if (error != null && callbacks.remove(id) != null) {
+                    pendingReplyMessagesDeadline.remove(id);
+                    Exception failure = new Exception(AbstractChannel.this + ": error while sending request " + id, error);
+                    LOGGER.log(Level.SEVERE, failure.getMessage(), error);
+                    callback.responseReceived(null, failure);
                 }
             }
         });
@@ -213,15 +263,20 @@ public abstract class AbstractChannel extends Channel {
     }
     private void failPendingMessages(String socketDescription) {
 
-        callbacks.forEach((key, callback) -> {
+        // each callback is removed before being notified, so that a callback reached at the same time by a failed
+        // send, or by a second notice of the closing, is notified only once
+        for (Long key : callbacks.keySet()) {
+            PduCallback callback = callbacks.remove(key);
             pendingReplyMessagesDeadline.remove(key);
+            if (callback == null) {
+                continue;
+            }
             LOGGER.log(Level.SEVERE, "{0} message {1} was not replied callback:{2}", new Object[]{this, key, callback});
             submitCallback(() -> {
                 callback.responseReceived(null, new IOException("comunication channel is closed. Cannot wait for pending messages, socket=" + socketDescription));
             });
-        });
+        }
         pendingReplyMessagesDeadline.clear();
-        callbacks.clear();
     }
 
     final void exceptionCaught(Throwable cause) {
