@@ -25,6 +25,7 @@ import static herddb.utils.TestUtils.NOOP;
 import static herddb.utils.TestUtils.waitForCondition;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import herddb.core.RandomPageReplacementPolicy;
@@ -64,6 +65,9 @@ import org.junit.Test;
  * {@link BLink#MAINTENANCE_TASK_INSTRUMENTATION_POINT}, while other threads change the tree. Every worker is a daemon
  * thread that must finish within a timeout: a livelocked maintenance task makes the test fail instead of hanging it.
  * At the end the whole tree is walked to check its structure.
+ * </p>
+ * <p>
+ * The critic, the maintenance task that moves the anchor fast pointer, is checked here too.
  * </p>
  * <p>
  * Every entry takes 74 bytes and a node 408 bytes more: with 1024 bytes pages a leaf splits when it gets a ninth
@@ -514,6 +518,76 @@ public class BLinkConcurrentMaintenanceTest {
             assertEquals(1, warnings.size());
         } finally {
             logger.removeHandler(handler);
+        }
+    }
+
+    /**
+     * The critic keeps the anchor fast pointer on the highest level with more than one downlink, and only one critic
+     * runs at a time. A critic that fails must not prevent later ones from running: otherwise the fast pointer is
+     * never moved again and every search keeps entering the tree from a stale level.
+     * <p>
+     * Leaves 1..5 and 6..9 under a root: deleting 1..4 merges them, the root is left with a single downlink and the
+     * critic moves the fast pointer down to the leaf, failing the first time.
+     * </p>
+     */
+    @Test
+    public void testCriticRunsAgainAfterAFailure() throws Exception {
+
+        RuntimeException injected = new RuntimeException("injected critic failure");
+        AtomicInteger descents = new AtomicInteger();
+        SystemInstrumentation.addListener(new SystemInstrumentation.SingleInstrumentationPointListener(BLink.CRITIC_DESCENT_INSTRUMENTATION_POINT) {
+            @Override
+            public void acceptSingle(Object... args) {
+                if (descents.incrementAndGet() == 1) {
+                    throw injected;
+                }
+            }
+        });
+
+        try (BLink<Sized<Long>, Long> blink = newTree()) {
+
+            TreeSet<Long> expected = new TreeSet<>(range(1, 9, 1));
+            expected.forEach(k -> insert(blink, k));
+
+            BLinkMetadata<Sized<Long>> metadata = blink.checkpoint();
+            assertEquals(2, metadata.topheight);
+            assertEquals(2, metadata.fastheight);
+
+            for (long key = 1; key <= 3; ++key) {
+                delete(blink, key);
+                expected.remove(key);
+            }
+            assertEquals(0, descents.get());
+
+            /* The merge leaves the root with a single downlink, the critic fails descending from it */
+            try {
+                blink.delete(Sized.valueOf(4L));
+                fail("the critic did not fail");
+            } catch (RuntimeException e) {
+                assertSame(injected, e);
+            }
+            expected.remove(4L);
+            assertEquals(1, descents.get());
+
+            metadata = blink.checkpoint();
+            assertEquals(2, metadata.fastheight);
+            assertTree(blink, expected);
+
+            /* Split the leaf again (5..9 and 10..13), then merge it back: a new critic runs */
+            for (long key = 10; key <= 13; ++key) {
+                insert(blink, key);
+                expected.add(key);
+            }
+            for (long key = 5; key <= 8; ++key) {
+                delete(blink, key);
+                expected.remove(key);
+            }
+            assertEquals("the critic did not run again", 2, descents.get());
+
+            metadata = blink.checkpoint();
+            assertEquals(1, metadata.fastheight);
+            assertEquals(metadata.first, metadata.fast);
+            assertTree(blink, expected);
         }
     }
 

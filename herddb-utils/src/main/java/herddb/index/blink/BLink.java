@@ -139,6 +139,13 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
     static final String ASCEND_RETRY_INSTRUMENTATION_POINT = "blink.maintenance.retry";
 
     /**
+     * {@link SystemInstrumentation} point reached by the critic, descending from the root towards the highest level
+     * with more than one downlink, right before getting the leftmost child of a node: at this point the thread holds
+     * the read lock of that node.
+     */
+    static final String CRITIC_DESCENT_INSTRUMENTATION_POINT = "blink.critic.descent";
+
+    /**
      * Size value for {@link #constantKeySize} {@link #constantValueSize} and {@link #constantFullSize}
      * to signal that size isn't constant.
      *
@@ -1475,59 +1482,64 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
             return;
         }
 
-        Node<K, V> n, m;
-        int h;
-
-        lock_anchor(READ_LOCK);
-        n = anchor.top;
-        h = anchor.topheight;
-        unlock_anchor(READ_LOCK);
-        lock(n, READ_LOCK);
-
+        /* Whatever happens the flag must be cleared, or no critic would ever run again on this tree */
         try {
 
-            while (n.number_of_children() < CRITIC_MIN_CHILDREN && n.rightlink() == null && h > 1) {
+            Node<K, V> n, m;
+            int h;
 
-                try {
+            lock_anchor(READ_LOCK);
+            n = anchor.top;
+            h = anchor.topheight;
+            unlock_anchor(READ_LOCK);
+            lock(n, READ_LOCK);
 
-                    m = n.leftmost_child();
+            try {
 
-                } catch (IOException e) {
+                while (n.number_of_children() < CRITIC_MIN_CHILDREN && n.rightlink() == null && h > 1) {
 
-                    throw new IOException("failed to find leftmost child on node " + n.pageId, e);
+                    /* n stays locked if this fails: the outer finally unlocks it, once */
+                    try {
 
-                } finally {
+                        SystemInstrumentation.instrumentationPoint(CRITIC_DESCENT_INSTRUMENTATION_POINT);
+                        m = n.leftmost_child();
+
+                    } catch (IOException e) {
+
+                        throw new IOException("failed to find leftmost child on node " + n.pageId, e);
+                    }
 
                     unlock(n, READ_LOCK);
+                    n = m;
+                    lock(n, READ_LOCK);
+                    --h;
                 }
 
-                n = m;
-                lock(n, READ_LOCK);
-                --h;
+            } catch (IOException e) {
+
+                throw new IOException("failed to evaluate anchor fast height", e);
+
+            } finally {
+
+                unlock(n, READ_LOCK);
             }
 
-        } catch (IOException e) {
+            lock_anchor(READ_LOCK);
 
-            throw new IOException("failed to evaluate anchor fast height", e);
+            if (anchor.fastheight == h) {
+                unlock_anchor(READ_LOCK);
+            } else {
+                unlock_anchor(READ_LOCK);
+                lock_anchor(WRITE_LOCK);
+                anchor.fastheight = h;
+                anchor.fast = n;
+                unlock_anchor(WRITE_LOCK);
+            }
 
         } finally {
 
-            unlock(n, READ_LOCK);
+            criticRunning.set(false);
         }
-
-        lock_anchor(READ_LOCK);
-
-        if (anchor.fastheight == h) {
-            unlock_anchor(READ_LOCK);
-        } else {
-            unlock_anchor(READ_LOCK);
-            lock_anchor(WRITE_LOCK);
-            anchor.fastheight = h;
-            anchor.fast = n;
-            unlock_anchor(WRITE_LOCK);
-        }
-
-        criticRunning.set(false);
     }
 
     /**
