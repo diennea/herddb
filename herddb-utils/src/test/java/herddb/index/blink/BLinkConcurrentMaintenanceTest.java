@@ -20,6 +20,9 @@
 
 package herddb.index.blink;
 
+import static herddb.index.blink.BLinkTest.range;
+import static herddb.utils.TestUtils.NOOP;
+import static herddb.utils.TestUtils.waitForCondition;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -50,7 +53,6 @@ import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
-import java.util.stream.LongStream;
 import org.junit.After;
 import org.junit.Test;
 
@@ -164,31 +166,25 @@ public class BLinkConcurrentMaintenanceTest {
     }
 
     /**
-     * Waits until the thread is either finished or retrying a maintenance task that failed: retries are the only
-     * place where the tree sleeps (a timed wait). Any other timed wait added to the tree would make this check pass
-     * too early.
+     * Signals when a given thread is about to retry adding or removing a link in the level above, never blocking it.
      */
-    private static void awaitFinishedOrRetrying(Thread thread) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
-        while (true) {
-            Thread.State state = thread.getState();
-            if (state == Thread.State.TERMINATED || state == Thread.State.TIMED_WAITING) {
-                return;
-            }
-            if (System.nanoTime() > deadline) {
-                AssertionError error = new AssertionError(thread.getName() + " neither finished nor retrying, " + state);
-                error.setStackTrace(thread.getStackTrace());
-                throw error;
-            }
-            Thread.sleep(1);
-        }
-    }
+    private static final class RetryWatch extends SystemInstrumentation.SingleInstrumentationPointListener {
 
-    /**
-     * Values from {@code from} to {@code to}, both inclusive, {@code step} apart.
-     */
-    private static List<Long> range(long from, long to, long step) {
-        return LongStream.rangeClosed(0, (to - from) / step).map(i -> from + step * i).boxed().collect(Collectors.toList());
+        private final Thread watched;
+
+        final CountDownLatch retrying = new CountDownLatch(1);
+
+        RetryWatch(Thread watched) {
+            super(BLink.ASCEND_RETRY_INSTRUMENTATION_POINT);
+            this.watched = watched;
+        }
+
+        @Override
+        public void acceptSingle(Object... args) {
+            if (Thread.currentThread() == watched) {
+                retrying.countDown();
+            }
+        }
     }
 
     private static BLink<Sized<Long>, Long> newTree() {
@@ -288,6 +284,8 @@ public class BLinkConcurrentMaintenanceTest {
             Thread b = worker("B", error, () -> insert(blink, 365));
             MaintenanceGate gate = new MaintenanceGate(a, 1, null);
             install(gate);
+            RetryWatch bRetry = new RetryWatch(b);
+            SystemInstrumentation.addListener(bRetry);
 
             a.start();
             await(gate.heldReached, "A merged L and R");
@@ -299,8 +297,16 @@ public class BLinkConcurrentMaintenanceTest {
             }
 
             b.start();
-            awaitFinishedOrRetrying(b);
-            final boolean bWaitedForA = b.isAlive();
+            try {
+                waitForCondition(() -> bRetry.retrying.getCount() == 0 || !b.isAlive(), NOOP, (int) TIMEOUT_SECONDS,
+                        "B finished or retrying its add-link");
+            } catch (AssertionError timeout) {
+                /* Show where B is stuck */
+                AssertionError stuck = new AssertionError(b.getName() + " neither finished nor retrying its add-link, " + b.getState(), timeout);
+                stuck.setStackTrace(b.getStackTrace());
+                throw stuck;
+            }
+            final boolean bWaitedForA = bRetry.retrying.getCount() == 0;
             expected.add(365L);
 
             gate.release.countDown();
@@ -681,13 +687,13 @@ public class BLinkConcurrentMaintenanceTest {
         }
 
         /* Every split has had its link added (a node emptied before it was linked is cancelled instead) */
-        Integer linked = linkState(blink, "LINKED");
+        Integer linked = linkState("LINKED");
         for (Object node : nodes.values()) {
             if (field(node, "outlink") == null) {
                 if (!walked.contains(node)) {
                     return "node " + field(node, "pageId") + " is not empty but not reachable on its level";
                 }
-                if (linked != null && !linked.equals(field(node, "linkState"))) {
+                if (!linked.equals(field(node, "linkState"))) {
                     return "node " + field(node, "pageId") + " has link state " + field(node, "linkState");
                 }
             }
@@ -697,9 +703,9 @@ public class BLinkConcurrentMaintenanceTest {
     }
 
     /**
-     * A link state constant of the tree nodes, {@code null} if nodes have no link state.
+     * A link state constant of the tree nodes.
      */
-    private static Integer linkState(BLink<?, ?> blink, String name) throws ReflectiveOperationException {
+    private static Integer linkState(String name) throws ReflectiveOperationException {
         for (Class<?> c : BLink.class.getDeclaredClasses()) {
             if (c.getSimpleName().equals("Node")) {
                 try {
@@ -707,7 +713,7 @@ public class BLinkConcurrentMaintenanceTest {
                     f.setAccessible(true);
                     return (Integer) f.get(null);
                 } catch (NoSuchFieldException e) {
-                    return null;
+                    throw new AssertionError("Node has no field " + name, e);
                 }
             }
         }

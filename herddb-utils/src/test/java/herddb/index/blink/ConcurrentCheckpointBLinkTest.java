@@ -545,12 +545,15 @@ public class ConcurrentCheckpointBLinkTest {
      * A page replacement policy that lets a test simulate evictions whose unload has been decided but not yet
      * performed: {@link #evictAll()} removes every known page from the policy, exactly as the policy does when it
      * picks a victim, and keeps the victims' metadata instead of unloading them. The test then performs those
-     * unloads later, the same way a thread that received the victims would.
+     * unloads later, the same way a thread that received the victims would, or hands a victim to the next page
+     * added with {@link #victimOnNextAdd(Page.Metadata)}, as the policy does when it picks a victim to make room for
+     * a page being loaded.
      */
     private static final class DeferredEvictionPolicy implements PageReplacementPolicy {
 
         private final PageReplacementPolicy delegate;
         private final Map<Long, Page<?>> pages = new LinkedHashMap<>();
+        private Page.Metadata nextVictim;
 
         DeferredEvictionPolicy(PageReplacementPolicy delegate) {
             this.delegate = delegate;
@@ -582,10 +585,24 @@ public class ConcurrentCheckpointBLinkTest {
             delegate.pageHit(page);
         }
 
+        /**
+         * Makes the next {@link #add(Page)} return the given victim, whose unload is then left to the thread adding
+         * the page.
+         */
+        void victimOnNextAdd(Page.Metadata victim) {
+            nextVictim = victim;
+        }
+
         @Override
         public Page.Metadata add(Page<?> page) {
             pages.put(page.pageId, page);
-            return delegate.add(page);
+            Page.Metadata victim = delegate.add(page);
+            if (nextVictim != null) {
+                Assert.assertNull("the policy picked a victim of its own", victim);
+                victim = nextVictim;
+                nextVictim = null;
+            }
+            return victim;
         }
 
         @Override
@@ -615,9 +632,9 @@ public class ConcurrentCheckpointBLinkTest {
     }
 
     /**
-     * A node chosen as eviction victim can become empty, and then be dropped by a checkpoint, before the thread
-     * that received it as a victim gets to unload it: that late unload must not fail and the node memory must
-     * still be released.
+     * A deferred unload of a node that a checkpoint has already dropped, received as an eviction victim before the
+     * node became empty, is ignored by {@link BLink#unload(long)}, which no longer finds the node; once the tree is
+     * closed no memory is left accounted.
      */
     @Test
     public void unloadOfEvictedNodeDroppedByCheckpoint() throws Exception {
@@ -677,6 +694,66 @@ public class ConcurrentCheckpointBLinkTest {
         }
 
         return blink.getUsedMemory();
+    }
+
+    /**
+     * A load of a node can receive from the policy, as the victim to unload in its place, a node that a checkpoint
+     * has already dropped: the policy had picked it before it became empty, but the deferred eviction is handed out
+     * only now. The load must ignore it, as the node has already been unloaded when it was emptied, instead of
+     * failing on a node no longer known to the tree.
+     * <p>
+     * Every entry takes 58 bytes and a node 408 bytes more: with 1024 bytes pages the root leaf splits when it gets
+     * its eleventh entry, keeping six of them, and merges with its right sibling when it is left with just one.
+     * </p>
+     */
+    @Test
+    public void loadReceivingAVictimDroppedByCheckpoint() throws Exception {
+
+        BLinkTest.DummyBLinkIndexDataStorage<Long, Long> storage = new BLinkTest.DummyBLinkIndexDataStorage<>();
+        DeferredEvictionPolicy policy = new DeferredEvictionPolicy(new ClockProPolicy(10_000));
+
+        /*
+         * Not closed in a finally block: a load failing on the victim would leave its node load lock held, and close
+         * would then wait for it forever instead of letting the test fail.
+         */
+        BLink<Long, Long> blink = new BLink<>(1024L, LongSizeEvaluator.INSTANCE, policy, storage);
+
+        /* The root leaf is node 1, its split allocates node 2 as its right sibling: 1..6 and 7..11 */
+        for (long key = 1; key <= 11; ++key) {
+            blink.insert(key, key);
+        }
+        final long leftNodeId = 1L;
+        final long rightNodeId = 2L;
+
+        Page.Metadata victim = policy.evict(rightNodeId);
+
+        /* The left leaf, left with 6 only, absorbs its right sibling */
+        for (long key = 1; key <= 5; ++key) {
+            Assert.assertEquals(Long.valueOf(key), blink.delete(key));
+        }
+
+        /* The checkpoint drops the emptied right sibling */
+        int nodesBeforeCheckpoint = blink.nodes();
+        BLinkMetadata<Long> metadata = blink.checkpoint();
+        Assert.assertEquals(nodesBeforeCheckpoint - 1, blink.nodes());
+
+        /* The victim must be the dropped node, or the load below would not exercise a victim unknown to the tree */
+        Assert.assertEquals(rightNodeId, victim.pageId);
+        Assert.assertTrue("the left leaf is still in the tree", metadata.nodes.stream().anyMatch(n -> n.id == leftNodeId));
+        Assert.assertTrue("the victim is no longer in the tree", metadata.nodes.stream().noneMatch(n -> n.id == victim.pageId));
+
+        /* The left leaf is evicted and unloaded, so that the next search loads it again */
+        Page.Metadata left = policy.evict(leftNodeId);
+        left.owner.unload(left.pageId);
+
+        /* Loading the left leaf, the policy hands out the old victim to unload in its place */
+        policy.victimOnNextAdd(victim);
+        for (long key = 1; key <= 11; ++key) {
+            Assert.assertEquals(key <= 5 ? null : Long.valueOf(key), blink.search(key));
+        }
+
+        blink.close();
+        Assert.assertEquals("memory accounted once the tree is closed", 0, blink.getUsedMemory());
     }
 
     /**
