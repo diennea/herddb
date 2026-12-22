@@ -61,11 +61,13 @@ public final class ZookeeperClientSideMetadataProvider implements ClientSideMeta
         private final String zkAddress;
         private final int zkSessionTimeout;
         private final ReentrantLock makeLock = new ReentrantLock();
+        private volatile boolean closed;
 
         private ZooKeeper makeZooKeeper() {
-             try {
+            ZooKeeper z = null;
+            try {
                 CountDownLatch waitForConnection = new CountDownLatch(1);
-                final ZooKeeper z =  new ZooKeeper(zkAddress, zkSessionTimeout, new WatcherImpl(waitForConnection), true);
+                z = new ZooKeeper(zkAddress, zkSessionTimeout, new WatcherImpl(waitForConnection), true);
                 boolean waitResult = waitForConnection.await(zkSessionTimeout * 2L, TimeUnit.MILLISECONDS);
                 if (!waitResult) {
                     LOG.log(Level.SEVERE, "ZK session to ZK " + zkAddress + " did not establish within "
@@ -76,20 +78,40 @@ public final class ZookeeperClientSideMetadataProvider implements ClientSideMeta
                 LOG.log(Level.SEVERE, "zk client error " + err, err);
             } catch (InterruptedException err) {
                 LOG.log(Level.SEVERE, "zk client error " + err, err);
+                // nobody else holds the handle created above, so it must be closed here or it leaks
+                closeAfterInterrupt(z);
                 Thread.currentThread().interrupt();
             }
-             return null;
-
+            return null;
         }
+
+        private static void closeAfterInterrupt(ZooKeeper handle) {
+            if (handle == null) {
+                return;
+            }
+            try {
+                handle.close(1000);
+            } catch (InterruptedException err) {
+                // close() stops the client threads even when it is interrupted, the caller
+                // restores the interrupt flag
+                LOG.log(Level.FINE, "interrupted while closing a ZooKeeper handle", err);
+            }
+        }
+
         private ZookKeeperHolder(String zkAddress, int zkSessionTimeout) {
             this.zkAddress = zkAddress;
             this.zkSessionTimeout = zkSessionTimeout;
-            makeZooKeeper();
+            // a null value is legal here, get() creates a new handle on demand
+            this.zk.set(makeZooKeeper());
         }
 
         private ZooKeeper get() throws InterruptedException {
             makeLock.lockInterruptibly(); // we don't want to race creating ZK handles
             try {
+                if (closed) {
+                    // a closed provider must not open a session that nobody would ever close
+                    return null;
+                }
                 ZooKeeper current = zk.get();
                 if (current != null
                         && current.getState() != ZooKeeper.States.CLOSED) {
@@ -97,27 +119,36 @@ public final class ZookeeperClientSideMetadataProvider implements ClientSideMeta
                 }
 
                 ZooKeeper newHandle = makeZooKeeper();
-                boolean ok = zk.compareAndSet(current, newHandle);
-                if (ok) {
-                    return newHandle;
-                } else {
-                    newHandle.close();
-                    return current;
+                zk.set(newHandle);
+                if (closed) {
+                    // close() ran while the new session was connecting and may not have seen it
+                    close();
+                    return null;
                 }
+                return newHandle;
             } finally {
                 makeLock.unlock();
             }
         }
 
+        private boolean isClosed() {
+            return closed;
+        }
+
+        /**
+         * Does not take {@code makeLock}: a concurrent {@link #get()} may hold it for as long as
+         * a connection attempt lasts, and get() itself closes the handle it publishes after this
+         * method has run.
+         */
         private void close() {
-            try {
-                ZooKeeper current = zk.get();
-                zk.compareAndSet(current, null);
-                if (current != null) {
+            closed = true;
+            ZooKeeper current = zk.getAndSet(null);
+            if (current != null) {
+                try {
                     current.close(1000);
+                } catch (InterruptedException err) {
+                    Thread.currentThread().interrupt();
                 }
-            } catch (InterruptedException err) {
-                Thread.currentThread().interrupt();
             }
         }
 
@@ -270,7 +301,10 @@ public final class ZookeeperClientSideMetadataProvider implements ClientSideMeta
         try {
             ZooKeeper zooKeeper = zookeeperSupplier.get();
             if (zooKeeper == null) {
-                throw new ClientSideMetadataProviderException(new Exception("ZooKeeper client is not available"));
+                String reason = zookeeperSupplier.isClosed()
+                        ? "the metadata provider is closed"
+                        : "ZooKeeper client is not available";
+                throw new ClientSideMetadataProviderException(new Exception(reason));
             }
             return zooKeeper;
         } catch (InterruptedException ex) {
