@@ -25,7 +25,6 @@ import herddb.network.SendResultCallback;
 import herddb.proto.Pdu;
 import herddb.proto.PduCodec;
 import io.netty.buffer.ByteBuf;
-import io.netty.util.ReferenceCountUtil;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
@@ -53,21 +52,30 @@ public class LocalVMChannel extends AbstractChannel implements Comparable<LocalV
     }
 
     @Override
-    public void sendOneWayMessage(ByteBuf message, SendResultCallback callback) {
-        if (isClosed()) {
-            ReferenceCountUtil.safeRelease(message);
-            callback.messageSent(new IOException("channel closed"));
+    protected boolean canSend() {
+        return !isClosed();
+    }
+
+    @Override
+    protected void doSendOneWayMessage(ByteBuf message, SendResultCallback callback) {
+        deliver(message, callback, serverSideChannel);
+    }
+
+    /**
+     * Hands a message straight to the other end of the pair, which processes it in this thread. The decoded
+     * {@link Pdu} takes the buffer over, and whoever processes it releases it; a message that cannot be decoded is
+     * released here.
+     */
+    private static void deliver(ByteBuf message, SendResultCallback callback, AbstractChannel receiver) {
+        Pdu pdu;
+        try {
+            pdu = PduCodec.decodePdu(message);
+        } catch (IOException | RuntimeException ex) {
+            failSend(message, callback, ex);
             return;
         }
-        try {
-            Pdu pdu = PduCodec.decodePdu(message);
-            // execute server side code in this thread
-            serverSideChannel.directProcessPdu(pdu);
-
-        } catch (IOException ex) {
-            ReferenceCountUtil.safeRelease(message);
-            callback.messageSent(ex);
-        }
+        receiver.directProcessPdu(pdu);
+        callback.messageSent(null);
     }
 
     @Override
@@ -85,7 +93,7 @@ public class LocalVMChannel extends AbstractChannel implements Comparable<LocalV
 
     @Override
     public boolean isValid() {
-        return !ioErrors;
+        return !ioErrors && !isClosed();
     }
 
     @Override
@@ -130,19 +138,13 @@ public class LocalVMChannel extends AbstractChannel implements Comparable<LocalV
         }
 
         @Override
-        public void sendOneWayMessage(ByteBuf message, SendResultCallback callback) {
-            if (isClosed()) {
-                ReferenceCountUtil.safeRelease(message);
-                callback.messageSent(new IOException("channel closed"));
-                return;
-            }
-            try {
-                Pdu pdu = PduCodec.decodePdu(message);
-                LocalVMChannel.this.directProcessPdu(pdu);
-            } catch (IOException ex) {
-                ReferenceCountUtil.safeRelease(message);
-                callback.messageSent(ex);
-            }
+        protected boolean canSend() {
+            return !isClosed();
+        }
+
+        @Override
+        protected void doSendOneWayMessage(ByteBuf message, SendResultCallback callback) {
+            deliver(message, callback, LocalVMChannel.this);
         }
 
         @Override
@@ -159,7 +161,8 @@ public class LocalVMChannel extends AbstractChannel implements Comparable<LocalV
 
         @Override
         public boolean isValid() {
-            return LocalVMChannel.this.isValid();
+            // closing either end closes the other one too, but not in the same instant
+            return !isClosed() && LocalVMChannel.this.isValid();
         }
 
         @Override

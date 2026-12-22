@@ -25,6 +25,7 @@ import io.netty.buffer.ByteBufUtil;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.GenericFutureListener;
+import java.io.IOException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
@@ -55,13 +56,22 @@ public class NettyChannel extends AbstractChannel {
     }
 
     @Override
-    public void sendOneWayMessage(ByteBuf message, SendResultCallback callback) {
+    protected boolean canSend() {
+        io.netty.channel.Channel _socket = this.socket;
+        return _socket != null && _socket.isOpen();
+    }
+
+    @Override
+    protected void doSendOneWayMessage(ByteBuf message, SendResultCallback callback) {
 
         io.netty.channel.Channel _socket = this.socket;
-        if (_socket == null || !_socket.isOpen()) {
-            callback.messageSent(new Exception(this + " connection is closed"));
+        if (_socket == null) {
+            // closed after canSend(): there is no socket left to hand the message to
+            failSend(message, callback, new IOException(this + " connection is closed"));
             return;
         }
+        // from here on Netty owns the message: it releases it once written, and also when the write fails, for
+        // instance because the socket has been closed in the meantime
         if (LOGGER.isLoggable(Level.FINEST)) {
             StringBuilder dumper = new StringBuilder();
             ByteBufUtil.appendPrettyHexDump(dumper, message);
