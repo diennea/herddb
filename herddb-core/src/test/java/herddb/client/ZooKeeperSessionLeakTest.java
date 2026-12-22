@@ -19,10 +19,15 @@
  */
 package herddb.client;
 
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
+import herddb.network.netty.NetworkUtils;
 import herddb.server.StaticClientSideMetadataProvider;
+import herddb.utils.TestUtils;
 import herddb.utils.ZKTestEnv;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -40,11 +45,6 @@ public class ZooKeeperSessionLeakTest {
      * Name fragment of the thread ZooKeeper dedicates to a single client session.
      */
     private static final String ZOOKEEPER_SEND_THREAD_MARKER = "-SendThread(";
-
-    /**
-     * Upper bound for the wait on an asynchronous session shutdown.
-     */
-    private static final long SESSION_SHUTDOWN_TIMEOUT_MS = 30000L;
 
     @Rule
     public TemporaryFolder folder = new TemporaryFolder();
@@ -76,7 +76,42 @@ public class ZooKeeperSessionLeakTest {
             provider.close();
         }
 
+        // a lookup on a closed provider must fail instead of opening a new session
+        TestUtils.expectThrows(ClientSideMetadataProviderException.class,
+                () -> provider.getTableSpaceLeader("whatever"));
+
         awaitZooKeeperSessions(sessionsBefore, "the provider left a ZooKeeper session behind");
+    }
+
+    @Test
+    public void anInterruptedConnectionAttemptLeavesNoSessionBehind() throws Exception {
+        int sessionsBefore = stableZooKeeperSessions();
+
+        // nothing listens on this port, so the provider keeps waiting for its session to connect
+        String unreachable = "localhost:" + NetworkUtils.assignFirstFreePort();
+        AtomicReference<ZookeeperClientSideMetadataProvider> provider = new AtomicReference<>();
+        AtomicBoolean interruptPreserved = new AtomicBoolean();
+        Thread connecting = new Thread(() -> {
+            provider.set(new ZookeeperClientSideMetadataProvider(unreachable, 30000, "/herddb"));
+            interruptPreserved.set(Thread.currentThread().isInterrupted());
+        }, "connecting-provider");
+        connecting.start();
+        try {
+            TestUtils.waitForCondition(() -> countZooKeeperSessions() > sessionsBefore, TestUtils.NOOP, 30,
+                    "the provider did not start connecting");
+            connecting.interrupt();
+            connecting.join(30000);
+            assertFalse("the connection attempt did not stop on interrupt", connecting.isAlive());
+            assertTrue("the interrupt must be preserved", interruptPreserved.get());
+
+            awaitZooKeeperSessions(sessionsBefore, "an interrupted connection attempt left a ZooKeeper session behind");
+        } finally {
+            connecting.interrupt();
+            connecting.join(30000);
+            if (provider.get() != null) {
+                provider.get().close();
+            }
+        }
     }
 
     @Test
@@ -166,14 +201,8 @@ public class ZooKeeperSessionLeakTest {
         return previous;
     }
 
-    private static void awaitZooKeeperSessions(int expected, String message) throws InterruptedException {
-        long deadline = System.currentTimeMillis() + SESSION_SHUTDOWN_TIMEOUT_MS;
-        int current = countZooKeeperSessions();
-        while (current > expected && System.currentTimeMillis() < deadline) {
-            Thread.sleep(100);
-            current = countZooKeeperSessions();
-        }
-        assertTrue(message + ", expected at most " + expected + " live ZooKeeper sessions, found " + current, current <= expected);
+    private static void awaitZooKeeperSessions(int expected, String message) throws Exception {
+        TestUtils.waitForCondition(() -> countZooKeeperSessions() <= expected, TestUtils.NOOP, 30, message);
     }
 
 }
