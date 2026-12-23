@@ -21,6 +21,7 @@
 package herddb.client;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -46,6 +47,19 @@ public class HerdDBJdbcUrlTest {
         assertEquals("db1", named.getLocalDatabaseId());
 
         assertEquals("x", HerdDBJdbcUrl.parse("jdbc:herddb:local:x").getLocalDatabaseId());
+    }
+
+    @Test
+    public void testLocalDatabaseIdsDifferingOnlyInTheFirstCharacterStayDistinct() {
+        assertEquals("ab", HerdDBJdbcUrl.parse("jdbc:herddb:local:ab").getLocalDatabaseId());
+        assertEquals("cb", HerdDBJdbcUrl.parse("jdbc:herddb:local:cb").getLocalDatabaseId());
+    }
+
+    @Test
+    public void testLocalDatabaseIdIsTrimmedAndLowerCased() {
+        assertEquals("mydb", HerdDBJdbcUrl.parse("jdbc:herddb:local:MyDb ").getLocalDatabaseId());
+        assertEquals("mydb", HerdDBJdbcUrl.parse("jdbc:herddb:local: mydb ").getLocalDatabaseId());
+        assertEquals("mydb", HerdDBJdbcUrl.parse("jdbc:herddb:local:MYDB").getLocalDatabaseId());
         assertEquals("mydb", HerdDBJdbcUrl.parse("jdbc:herddb:local: MyDb ?a=b").getLocalDatabaseId());
     }
 
@@ -54,15 +68,24 @@ public class HerdDBJdbcUrlTest {
         assertThrows(IllegalArgumentException.class, () -> HerdDBJdbcUrl.parse("jdbc:herddb:local:"));
         assertThrows(IllegalArgumentException.class, () -> HerdDBJdbcUrl.parse("jdbc:herddb:local:   "));
         assertThrows(IllegalArgumentException.class, () -> HerdDBJdbcUrl.parse("jdbc:herddb:local:?a=b"));
+        assertThrows(IllegalArgumentException.class, () -> HerdDBJdbcUrl.parse("jdbc:herddb:local:  ?a=b"));
     }
 
     @Test
     public void testLocalPrefixOfAnotherWordIsRejected() {
-        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
-                () -> HerdDBJdbcUrl.parse("jdbc:herddb:localhost:7000"));
-        assertTrue(error.getMessage(), error.getMessage().contains("jdbc:herddb:server:"));
+        String serverHint = "to connect to a server use jdbc:herddb:server:";
 
-        assertThrows(IllegalArgumentException.class, () -> HerdDBJdbcUrl.parse("jdbc:herddb:localdb"));
+        IllegalArgumentException localhost = assertThrows(IllegalArgumentException.class,
+                () -> HerdDBJdbcUrl.parse("jdbc:herddb:localhost:7000"));
+        assertTrue(localhost.getMessage(), localhost.getMessage().contains(serverHint));
+
+        IllegalArgumentException localdb = assertThrows(IllegalArgumentException.class,
+                () -> HerdDBJdbcUrl.parse("jdbc:herddb:localdb"));
+        assertFalse(localdb.getMessage(), localdb.getMessage().contains(serverHint));
+
+        IllegalArgumentException localSpace = assertThrows(IllegalArgumentException.class,
+                () -> HerdDBJdbcUrl.parse("jdbc:herddb:local :x"));
+        assertFalse(localSpace.getMessage(), localSpace.getMessage().contains(serverHint));
     }
 
     @Test
@@ -76,7 +99,10 @@ public class HerdDBJdbcUrlTest {
         assertEquals("myhost", withoutPort.getHost());
         assertNull(withoutPort.getPort());
 
-        assertThrows(NumberFormatException.class, () -> HerdDBJdbcUrl.parse("jdbc:herddb:server:myhost:abc"));
+        IllegalArgumentException badPort = assertThrows(IllegalArgumentException.class,
+                () -> HerdDBJdbcUrl.parse("jdbc:herddb:server:myhost:abc"));
+        assertTrue(badPort.getMessage(), badPort.getMessage().contains("invalid url jdbc:herddb:server:myhost:abc"));
+        assertThrows(IllegalArgumentException.class, () -> HerdDBJdbcUrl.parse("jdbc:herddb:server:myhost:"));
     }
 
     @Test
@@ -98,5 +124,24 @@ public class HerdDBJdbcUrlTest {
         assertThrows(IllegalArgumentException.class, () -> HerdDBJdbcUrl.parse("jdbc:herddb:server"));
         assertThrows(IllegalArgumentException.class, () -> HerdDBJdbcUrl.parse("jdbc:herddb:zookeeper"));
         assertThrows(IllegalArgumentException.class, () -> HerdDBJdbcUrl.parse("jdbc:herddb:standalone:myhost:7000"));
+        assertThrows(IllegalArgumentException.class, () -> HerdDBJdbcUrl.parse("jdbc:herddb:foo:bar?a=b"));
+    }
+
+    @Test
+    public void testErrorMessageLeavesOutTheQueryString() {
+        // the query string can carry credentials
+        String[] urls = {
+            "jdbc:mysql://localhost/db?user=u&password=secret",
+            "jdbc:herddb:foo:bar?user=u&password=secret",
+            "jdbc:herddb:localhost:7000?user=u&password=secret",
+            "jdbc:herddb:local:?user=u&password=secret",
+            "jdbc:herddb:server:myhost:abc?user=u&password=secret",
+            "?user=u&password=secret"
+        };
+        for (String url : urls) {
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> HerdDBJdbcUrl.parse(url));
+            assertTrue(error.getMessage(), error.getMessage().contains(url.substring(0, url.indexOf('?'))));
+            assertFalse(error.getMessage(), error.getMessage().contains("secret"));
+        }
     }
 }

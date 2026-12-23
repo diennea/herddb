@@ -84,50 +84,69 @@ public final class HerdDBJdbcUrl {
      */
     public static HerdDBJdbcUrl parse(String url) {
         int questionMark = url.indexOf('?');
-        if (questionMark <= 0) {
+        if (questionMark < 0) {
             questionMark = url.length();
         }
         String before = url.substring(0, questionMark);
         if (!before.startsWith(PREFIX)) {
-            throw new IllegalArgumentException("invalid url " + url);
+            throw new IllegalArgumentException("invalid url " + before);
         }
         if (before.startsWith(ZOOKEEPER_PREFIX)) {
             String address = before.substring(ZOOKEEPER_PREFIX.length());
             int slash = address.indexOf('/');
             if (slash <= 0) {
-                return new HerdDBJdbcUrl(Mode.ZOOKEEPER, null, null, null, address, null);
+                return zookeeper(address, null);
             }
-            return new HerdDBJdbcUrl(Mode.ZOOKEEPER, null, null, null,
-                    address.substring(0, slash), address.substring(slash));
+            return zookeeper(address.substring(0, slash), address.substring(slash));
         }
         if (before.startsWith(SERVER_PREFIX)) {
             String hostAndPort = before.substring(SERVER_PREFIX.length());
             int colon = hostAndPort.indexOf(':');
             if (colon <= 0) {
-                return new HerdDBJdbcUrl(Mode.SERVER, null, hostAndPort, null, null, null);
+                return server(hostAndPort, null);
             }
-            return new HerdDBJdbcUrl(Mode.SERVER, null, hostAndPort.substring(0, colon),
-                    Integer.parseInt(hostAndPort.substring(colon + 1)), null, null);
+            int port;
+            try {
+                port = Integer.parseInt(hostAndPort.substring(colon + 1));
+            } catch (NumberFormatException err) {
+                throw new IllegalArgumentException("invalid url " + before + ": the port is not a number", err);
+            }
+            return server(hostAndPort.substring(0, colon), port);
         }
         if (before.startsWith(LOCAL_PREFIX)) {
             String rest = before.substring(LOCAL_PREFIX.length());
             if (rest.trim().isEmpty()) {
-                return new HerdDBJdbcUrl(Mode.LOCAL, null, null, null, null, null);
+                return local(null);
             }
             if (rest.charAt(0) != ':') {
-                // for instance jdbc:herddb:localhost:7000, which would otherwise open an empty
-                // in-memory database instead of connecting to the server the user meant
-                throw new IllegalArgumentException("invalid url " + before + ": " + ACCEPTED_FORMS
-                        + "; to connect to a server use jdbc:herddb:server:<host>:<port>");
+                String message = "invalid url " + before + ": " + ACCEPTED_FORMS;
+                if (rest.startsWith("host")) {
+                    // jdbc:herddb:localhost:7000 would otherwise open an empty in-memory database
+                    // instead of connecting to the server the user meant
+                    message += "; to connect to a server use jdbc:herddb:server:<host>:<port>";
+                }
+                throw new IllegalArgumentException(message);
             }
             String databaseId = rest.substring(1).trim().toLowerCase();
             if (databaseId.isEmpty()) {
                 throw new IllegalArgumentException("invalid url " + before + ": the database id is empty; "
                         + "use jdbc:herddb:local for the default database or jdbc:herddb:local:<databaseId>");
             }
-            return new HerdDBJdbcUrl(Mode.LOCAL, databaseId, null, null, null, null);
+            return local(databaseId);
         }
         throw new IllegalArgumentException("invalid url " + before + ": " + ACCEPTED_FORMS);
+    }
+
+    private static HerdDBJdbcUrl local(String databaseId) {
+        return new HerdDBJdbcUrl(Mode.LOCAL, databaseId, null, null, null, null);
+    }
+
+    private static HerdDBJdbcUrl server(String host, Integer port) {
+        return new HerdDBJdbcUrl(Mode.SERVER, null, host, port, null, null);
+    }
+
+    private static HerdDBJdbcUrl zookeeper(String address, String path) {
+        return new HerdDBJdbcUrl(Mode.ZOOKEEPER, null, null, null, address, path);
     }
 
     public Mode getMode() {

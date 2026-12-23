@@ -21,11 +21,14 @@
 package herddb.jdbc;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import herddb.server.ServerConfiguration;
+import herddb.utils.TestUtils;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Enumeration;
 import java.util.Properties;
@@ -123,6 +126,17 @@ public class JdbcDriverLocalTest {
             statement2.execute("CREATE TABLE tt(k1 string primary key)");
         }
 
+    }
+
+    @Test
+    public void testMalformedUrlLeavesNoDatasource() throws Exception {
+        String url = "jdbc:herddb:localhost:7000";
+        Properties props = new Properties();
+        props.put(ServerConfiguration.PROPERTY_BASEDIR, folder.newFolder().toPath().toString());
+
+        SQLException error = TestUtils.expectThrows(SQLException.class, () -> DriverManager.getConnection(url, props));
+        assertTrue(error.getMessage(), error.getMessage().contains("invalid url " + url));
+        assertFalse(Driver.hasDatasource(url));
     }
 
     @After

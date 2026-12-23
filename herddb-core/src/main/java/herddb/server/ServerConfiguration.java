@@ -21,6 +21,7 @@
 package herddb.server;
 
 import herddb.client.HerdDBJdbcUrl;
+import herddb.utils.QueryParser;
 import herddb.utils.SystemProperties;
 import java.io.File;
 import java.io.FileInputStream;
@@ -413,10 +414,6 @@ public final class ServerConfiguration {
         if (url == null || url.isEmpty()) {
             return;
         }
-        int questionMark = url.indexOf('?');
-        if (questionMark <= 0) {
-            questionMark = url.length();
-        }
         HerdDBJdbcUrl parsed = HerdDBJdbcUrl.parse(url);
         switch (parsed.getMode()) {
             case ZOOKEEPER:
@@ -448,21 +445,7 @@ public final class ServerConfiguration {
             default:
                 throw new IllegalStateException("unexpected mode " + parsed.getMode());
         }
-        if (questionMark < url.length()) {
-            String qs = url.substring(questionMark + 1);
-            String[] params = qs.split("&");
-            for (String param : params) {
-                // TODO: URLDecoder??
-                int pos = param.indexOf('=');
-                if (pos > 0) {
-                    String key = param.substring(0, pos);
-                    String value = param.substring(pos + 1);
-                    set(key, value);
-                } else {
-                    set(param, "");
-                }
-            }
-        }
+        QueryParser.parseQueryKeyPairs(url).forEach(kv -> set(kv[0], kv[1]));
         readAdditionalProperties();
 
     }

@@ -26,9 +26,9 @@ import static org.junit.Assert.assertTrue;
 import org.junit.Test;
 
 /**
- * Tests the JDBC url parser of {@link ServerConfiguration}, in particular the database id of the
- * {@code jdbc:herddb:local:<databaseId>} form: the id identifies the in-JVM database, so two urls
- * carrying different ids must never resolve to the same database.
+ * Tests how {@link ServerConfiguration#readJdbcUrl(String)} maps each form of JDBC url onto the
+ * server properties: mode, host and port, node id, ZooKeeper address and path, and the query
+ * string. Parsing the url itself is covered by {@link herddb.client.HerdDBJdbcUrlTest}.
  *
  * @author diego.salvi
  */
@@ -52,29 +52,12 @@ public class ServerConfigurationJdbcUrlTest {
     }
 
     @Test
-    public void testLocalDatabaseIdIsResolvedVerbatim() {
+    public void testLocalDatabaseId() {
         assertEquals("db1", localDatabaseId("jdbc:herddb:local:db1"));
-        assertEquals("mydatabase", localDatabaseId("jdbc:herddb:local:mydatabase"));
 
         ServerConfiguration configuration = parse("jdbc:herddb:local:db1");
         assertEquals(0, configuration.getInt(ServerConfiguration.PROPERTY_PORT, -1));
         assertEquals("db1", configuration.getString(ServerConfiguration.PROPERTY_NODEID, ""));
-    }
-
-    @Test
-    public void testLocalDatabaseIdsDifferingOnlyInTheFirstCharacterStayDistinct() {
-        assertEquals("ab", localDatabaseId("jdbc:herddb:local:ab"));
-        assertEquals("cb", localDatabaseId("jdbc:herddb:local:cb"));
-        assertEquals("cb", parse("jdbc:herddb:local:cb").getString(ServerConfiguration.PROPERTY_NODEID, ""));
-    }
-
-    @Test
-    public void testSingleCharacterLocalDatabaseId() {
-        assertEquals("x", localDatabaseId("jdbc:herddb:local:x"));
-
-        ServerConfiguration configuration = parse("jdbc:herddb:local:x");
-        assertEquals(0, configuration.getInt(ServerConfiguration.PROPERTY_PORT, -1));
-        assertEquals("x", configuration.getString(ServerConfiguration.PROPERTY_NODEID, ""));
     }
 
     @Test
@@ -88,30 +71,10 @@ public class ServerConfigurationJdbcUrlTest {
     }
 
     @Test
-    public void testLocalWithEmptyDatabaseIdIsRejected() {
-        assertThrows(IllegalArgumentException.class, () -> parse("jdbc:herddb:local:"));
-        assertThrows(IllegalArgumentException.class, () -> parse("jdbc:herddb:local:  ?server.start=true"));
-    }
-
-    @Test
-    public void testLocalPrefixOfAnotherWordIsRejected() {
+    public void testMalformedUrlIsRejected() {
         IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
                 () -> parse("jdbc:herddb:localhost:7000"));
         assertTrue(error.getMessage(), error.getMessage().contains("jdbc:herddb:server:"));
-    }
-
-    @Test
-    public void testUnknownFormIsRejected() {
-        assertThrows(IllegalArgumentException.class, () -> parse("jdbc:herddb:"));
-        assertThrows(IllegalArgumentException.class, () -> parse("jdbc:herddb:server"));
-        assertThrows(IllegalArgumentException.class, () -> parse("jdbc:herddb:foo:bar?server.start=true"));
-    }
-
-    @Test
-    public void testLocalDatabaseIdIsTrimmedAndLowerCased() {
-        assertEquals("mydb", localDatabaseId("jdbc:herddb:local:MyDb "));
-        assertEquals("mydb", localDatabaseId("jdbc:herddb:local: mydb "));
-        assertEquals("mydb", localDatabaseId("jdbc:herddb:local:MYDB"));
     }
 
     @Test
