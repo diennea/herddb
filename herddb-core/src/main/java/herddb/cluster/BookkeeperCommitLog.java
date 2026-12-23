@@ -926,7 +926,7 @@ public class BookkeeperCommitLog extends CommitLog {
             long nextLedger = -1;
             for (long lId : actualList) {
                 if (lId > ledgerToTail) {
-                    ledgerToTail = lId;
+                    nextLedger = lId;
                     break;
                 }
             }
@@ -935,7 +935,12 @@ public class BookkeeperCommitLog extends CommitLog {
                 if (LOGGER.isLoggable(Level.FINER)) {
                     LOGGER.finer(tableSpaceDescription() + " no more ledgers after " + ledgerToTail);
                 }
-                currentLedger = null;
+                // the next call reopens the same ledger, from the position it is given
+                try {
+                    currentLedger.close();
+                } finally {
+                    currentLedger = null;
+                }
                 return;
             }
 
