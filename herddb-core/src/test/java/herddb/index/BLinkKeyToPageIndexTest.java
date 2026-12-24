@@ -53,6 +53,17 @@ public class BLinkKeyToPageIndexTest extends KeyToPageIndexTest {
 
     }
 
+    @Override
+    long expectedEmptyUsedMemory() {
+
+        /*
+         * An empty tree is just its root, an empty leaf accounting only the node constant size: the value of
+         * BLink.Node.NODE_CONSTANT_SIZE in herddb-utils, not reachable from here because Node is a private class.
+         */
+        return 408L;
+
+    }
+
     private final class ResourceCloseKeyToPageIndex implements KeyToPageIndex {
 
         KeyToPageIndex delegate;

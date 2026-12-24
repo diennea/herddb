@@ -26,6 +26,7 @@ import herddb.core.PageReplacementPolicy;
 import herddb.index.blink.BLinkMetadata.BLinkNodeMetadata;
 import herddb.utils.BooleanHolder;
 import herddb.utils.Holder;
+import herddb.utils.SystemInstrumentation;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.AbstractMap.SimpleImmutableEntry;
@@ -50,6 +51,7 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Lock;
@@ -116,6 +118,32 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
      * </p>
      */
     private static final int CRITIC_MIN_CHILDREN = 2;
+
+    /**
+     * {@link SystemInstrumentation} point reached by a scan moving right along the leaves when it has released the
+     * lock of a leaf and has not yet locked the next one: at this point the scan holds no lock at all.
+     */
+    static final String JUMP_RIGHT_UNLOCKED_INSTRUMENTATION_POINT = "blink.scan.jumpRight.unlocked";
+
+    /**
+     * {@link SystemInstrumentation} point reached by an insert or delete right before running each maintenance task
+     * it has queued (adding or removing a link in the level above a split or merged node, or running the critic):
+     * at this point the thread holds no lock at all.
+     */
+    static final String MAINTENANCE_TASK_INSTRUMENTATION_POINT = "blink.maintenance.task";
+
+    /**
+     * {@link SystemInstrumentation} point reached by an add or remove of a link in the level above that could not
+     * be done yet and is about to be retried after a short delay: at this point the thread holds no tree lock.
+     */
+    static final String ASCEND_RETRY_INSTRUMENTATION_POINT = "blink.maintenance.retry";
+
+    /**
+     * {@link SystemInstrumentation} point reached by the critic, descending from the root towards the highest level
+     * with more than one downlink, right before getting the leftmost child of a node: at this point the thread holds
+     * the read lock of that node.
+     */
+    static final String CRITIC_DESCENT_INSTRUMENTATION_POINT = "blink.critic.descent";
 
     /**
      * Size value for {@link #constantKeySize} {@link #constantValueSize} and {@link #constantFullSize}
@@ -463,7 +491,34 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
     /* ******************** */
     @Override
     public void unload(long pageId) {
-        nodes.get(pageId).unload(true, false);
+        final Node<K, V> node = nodes.get(pageId);
+
+        /*
+         * A deferred eviction may name a node already dropped from nodes (by checkpoint, close or truncate); whoever
+         * dropped it has already unloaded it.
+         */
+        if (node != null) {
+            node.unload(true, false);
+        } else {
+            logUnloadOfUnknownNode(pageId);
+        }
+    }
+
+    /**
+     * Logs a request to unload a node that is not in nodes knowledge.
+     * <p>
+     * It is expected when a deferred unload runs after the node has been dropped, and the request is then
+     * correctly ignored, as node ids are never reused. It is logged anyway because the same branch would hide a
+     * request for a node id this tree never allocated, which would be a bug in the caller.
+     * </p>
+     *
+     * @param pageId id of the node to unload
+     */
+    private void logUnloadOfUnknownNode(long pageId) {
+        if (LOGGER.isLoggable(Level.FINE)) {
+            LOGGER.log(Level.FINE, "ignoring unload of node {0}, not known to the tree (already dropped, or never "
+                    + "allocated if not lower than the next node id {1})", new Object[]{Long.toString(pageId), Long.toString(nextID.get())});
+        }
     }
 
     /**
@@ -483,8 +538,16 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
              * the page later after releasing his load lock
              */
 
+            final Node<K, V> node = nodes.get(unload.pageId);
+
+            /* Node already dropped from nodes knowledge, and unloaded by whoever dropped it */
+            if (node == null) {
+                logUnloadOfUnknownNode(unload.pageId);
+                return true;
+            }
+
             /* Attempt to unload metadata if a lock can be acquired */
-            return nodes.get(unload.pageId).unload(true, true);
+            return node.unload(true, true);
 
         } else {
 
@@ -509,6 +572,7 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
     public BLinkMetadata<K> checkpoint() throws IOException {
 
         final List<BLinkNodeMetadata<K>> metadatas = new LinkedList<>();
+        int unlinked = 0;
         for (Node<K, V> node : nodes.values()) {
 
             /*
@@ -524,10 +588,13 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                  */
                 if (node.empty()) {
 
-                    /* If the node existed in policy remove it and unload */
-                    if (policy.remove(node)) {
-                        node.unload(false, false);
-                    }
+                    /*
+                     * half_merge has already removed the node from the policy and unloaded it. Repeated
+                     * unconditionally so that a node dropped from nodes is never left loaded: a deferred unload looks
+                     * nodes up by id and won't find it. Both calls are no-ops on a node already removed and unloaded.
+                     */
+                    policy.remove(node);
+                    node.unload(false, false);
 
                     /*
                      * Remove the node from nodes knowledge: it is a safe operation, if a node is empty it will not be
@@ -544,6 +611,10 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 unlock(node, READ_LOCK);
             }
 
+            if (node.link_pending()) {
+                ++unlinked;
+            }
+
             BLinkNodeMetadata<K> metadata = node.checkpoint();
 
             metadatas.add(metadata);
@@ -551,6 +622,16 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
             if (LOGGER.isLoggable(Level.FINER)) {
                 LOGGER.log(Level.FINER, "node {0} has {1} keys at checkpoint", new Object[]{metadata.id, metadata.keys});
             }
+        }
+
+        if (unlinked > 0) {
+            /*
+             * A split whose link in the level above has not been added: some update is still running, or its
+             * maintenance was interrupted by an error. The node is reachable through the rightlink of its left
+             * sibling, but once restored from this checkpoint it would be believed linked.
+             */
+            LOGGER.log(Level.WARNING, "checkpoint found {0} nodes still waiting for the link from the level above: "
+                    + "checkpoint requires that no update is running", unlinked);
         }
 
         lock_anchor(READ_LOCK);
@@ -934,6 +1015,13 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
      * node into whose coverset v falls (trivially, n itself). It assumes that
      * no lock is held on n initially, and leaves a lock of the kind specified
      * in rw on the final node.
+     * <p>
+     * A {@code null} v stands for a value lower than any key, so it is never
+     * compared with a right separator: starting from n, only empty nodes are
+     * moved past and the first non empty one is locked and returned. A scan
+     * without lower bound passes it when it has read nothing yet, having no
+     * key to compare.
+     * </p>
      *
      * @param v
      * @param n
@@ -945,10 +1033,10 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
         Node<K, V> m;
 
-        // assume v > leftsep (n)
+        // assume v == null (lower than any key) or v > leftsep (n)
         lock(n, rw);
 
-        while (n.empty() || n.rightsep().compareTo(v) < 0) { // v > leftsep (n)
+        while (n.empty() || (v != null && n.rightsep().compareTo(v) < 0)) { // v == null (lower than any key) or v > leftsep (n)
 
             if (n.empty()) {
                 m = n.outlink(); // v > leftsep (n) = leftsep (m)
@@ -1006,14 +1094,12 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
             sib = n.rightlink();
 
-            lock(sib, WRITE_LOCK);
-            try {
-                sep = n.half_merge(sib);
-            } finally {
-                unlock(sib, WRITE_LOCK);
-            }
+            sep = merge_right(n, sib);
 
-            spawn(() -> ascend(REMOVE_TASK, sep, sib, atheight + 1, clone(descent), maintenance), maintenance);
+            /* A link never added (and now never to be added) has nothing to remove */
+            if (sep != null) {
+                spawn(() -> ascend(REMOVE_TASK, sep, sib, atheight + 1, clone(descent), maintenance), maintenance);
+            }
 
             /* Having merged a node we could potentially lower the root or shrink it too much to be effective, run a
              * critic check */
@@ -1076,22 +1162,33 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
         n = locate_internal.node;
         ubleftsep = locate_internal.ubleftsep;
 
+        /*
+         * Whether n is write locked: it is not while waiting to retry, so the finally must not unlock it then.
+         * move_right releases nothing if it fails, which only an Error can make it do: the node it holds stays locked.
+         */
+        boolean locked = true;
+
         try {
 
             while (!add_or_remove_link(t, sep, child, n, toheight, descent, maintenance)) {
                 // wait and try again, very rare
                 unlock(n, WRITE_LOCK);
+                locked = false;
+                SystemInstrumentation.instrumentationPoint(ASCEND_RETRY_INSTRUMENTATION_POINT);
                 delay(1L); // sep > teftsep(n)
                 ResultCouple<K, V> move_right = move_right(sep, n, ubleftsep, WRITE_LOCK); // sep € coverset(n)
                 n = move_right.node;
                 ubleftsep = move_right.ubleftsep;
+                locked = true;
             }
 
             normalize(n, descent, toheight, maintenance);
 
         } finally {
 
-            unlock(n, WRITE_LOCK);
+            if (locked) {
+                unlock(n, WRITE_LOCK);
+            }
 
         }
     }
@@ -1144,20 +1241,52 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
         if (t == ADD_TASK) {
             return n.add_link(sep, child);
         } else {
+            if (child.link_cancelled()) {
+                /*
+                 * Defensive: a removal is never queued for a node whose link has been cancelled, since the
+                 * cancellation happens when it is emptied by the merge that would have queued the removal. Its link
+                 * was never added and never will be: there is nothing to remove.
+                 */
+                return true;
+            }
             if (n.rightsep().equals(sep)) {
                 // the downlink to be removed is in n's right neighbor.
                 sib = n.rightlink(); // rightsep(n) = sep < +inf, thus rightlink(n)<>nil
-                lock(sib, WRITE_LOCK);
                 try {
-                    newsep = n.half_merge(sib); // newsep = sep
+                    newsep = merge_right(n, sib); // newsep = sep
                 } catch (IOException ex) {
                     throw new UncheckedIOException("failed to remove link from " + n.pageId + " to " + sib.pageId, ex);
-                } finally {
-                    unlock(sib, WRITE_LOCK);
                 }
-                spawn(() -> ascend(REMOVE_TASK, newsep, sib, atheight + 1, clone(descent), maintenance), maintenance);
+                /* A link never added (and now never to be added) has nothing to remove */
+                if (newsep != null) {
+                    spawn(() -> ascend(REMOVE_TASK, newsep, sib, atheight + 1, clone(descent), maintenance), maintenance);
+                }
             }
             return n.remove_link(sep, child);
+        }
+    }
+
+    /**
+     * Merges sib, the right sibling of the write locked node n, into n: the paper's "lock(sib, writelock);
+     * sep := half-merge(n, sib); unlock(sib, writelock)" of both normalize and add-or-remove-link, plus the
+     * cancellation of a link to sib not added yet. The caller spawns the paper's "ascend(remove, sep, sib, ...)"
+     * only if a separator is returned.
+     * <p>
+     * The link is cancelled while still holding the sib write lock, right after the merge that emptied it.
+     * </p>
+     *
+     * @param n   write locked node absorbing sib
+     * @param sib right sibling of n, emptied by the merge
+     * @return the separator whose link must be removed, {@code null} if the link to sib was cancelled
+     * @throws IOException if the merge fails to load a node
+     */
+    private K merge_right(Node<K, V> n, Node<K, V> sib) throws IOException {
+        lock(sib, WRITE_LOCK);
+        try {
+            final K sep = n.half_merge(sib);
+            return sib.cancel_link() ? null : sep;
+        } finally {
+            unlock(sib, WRITE_LOCK);
         }
     }
 
@@ -1225,7 +1354,7 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
             /*
              * Just to avoid "The local variable n may not have been initialized" at last move_right.
              *
-             * If there isn't descent ubleftsep is +inf then the check ubleftsep.comparteTo(v) > 0 will always
+             * If there isn't descent ubleftsep is +inf then the check ubleftsep.compareTo(v) >= 0 will always
              * be true and a root will be retrieved
              */
             n = null;
@@ -1237,7 +1366,14 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
             ubleftsep = pop.ubleftsep;
         }
 
-        if (ubleftsep.compareTo(v) > 0) { // invert the check ubleftsep isn't always a K
+        /*
+         * The paper's test is "v <= ubleftsep", written inverted because ubleftsep isn't always a K. Equality must
+         * force a new descent too: ubleftsep is just an upper bound on leftsep(n), so with v = ubleftsep v could be
+         * equal to leftsep(n) and then fall in the coverset of the left neighbor of n, not in the coverset of n
+         * (coversets are left open). Moving right from n would never get back there, and adding the separator v in
+         * n would repeat in n the separator its left neighbor ends with.
+         */
+        if (ubleftsep.compareTo(v) >= 0) {
             // a new descent from the top must be made
             lock_anchor(READ_LOCK);
             if (anchor.topheight < toheight) {
@@ -1346,59 +1482,64 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
             return;
         }
 
-        Node<K, V> n, m;
-        int h;
-
-        lock_anchor(READ_LOCK);
-        n = anchor.top;
-        h = anchor.topheight;
-        unlock_anchor(READ_LOCK);
-        lock(n, READ_LOCK);
-
+        /* Whatever happens the flag must be cleared, or no critic would ever run again on this tree */
         try {
 
-            while (n.number_of_children() < CRITIC_MIN_CHILDREN && n.rightlink() == null && h > 1) {
+            Node<K, V> n, m;
+            int h;
 
-                try {
+            lock_anchor(READ_LOCK);
+            n = anchor.top;
+            h = anchor.topheight;
+            unlock_anchor(READ_LOCK);
+            lock(n, READ_LOCK);
 
-                    m = n.leftmost_child();
+            try {
 
-                } catch (IOException e) {
+                while (n.number_of_children() < CRITIC_MIN_CHILDREN && n.rightlink() == null && h > 1) {
 
-                    throw new IOException("failed to find leftmost child on node " + n.pageId, e);
+                    /* n stays locked if this fails: the outer finally unlocks it, once */
+                    try {
 
-                } finally {
+                        SystemInstrumentation.instrumentationPoint(CRITIC_DESCENT_INSTRUMENTATION_POINT);
+                        m = n.leftmost_child();
+
+                    } catch (IOException e) {
+
+                        throw new IOException("failed to find leftmost child on node " + n.pageId, e);
+                    }
 
                     unlock(n, READ_LOCK);
+                    n = m;
+                    lock(n, READ_LOCK);
+                    --h;
                 }
 
-                n = m;
-                lock(n, READ_LOCK);
-                --h;
+            } catch (IOException e) {
+
+                throw new IOException("failed to evaluate anchor fast height", e);
+
+            } finally {
+
+                unlock(n, READ_LOCK);
             }
 
-        } catch (IOException e) {
+            lock_anchor(READ_LOCK);
 
-            throw new IOException("failed to evaluate anchor fast height", e);
+            if (anchor.fastheight == h) {
+                unlock_anchor(READ_LOCK);
+            } else {
+                unlock_anchor(READ_LOCK);
+                lock_anchor(WRITE_LOCK);
+                anchor.fastheight = h;
+                anchor.fast = n;
+                unlock_anchor(WRITE_LOCK);
+            }
 
         } finally {
 
-            unlock(n, READ_LOCK);
+            criticRunning.set(false);
         }
-
-        lock_anchor(READ_LOCK);
-
-        if (anchor.fastheight == h) {
-            unlock_anchor(READ_LOCK);
-        } else {
-            unlock_anchor(READ_LOCK);
-            lock_anchor(WRITE_LOCK);
-            anchor.fastheight = h;
-            anchor.fast = n;
-            unlock_anchor(WRITE_LOCK);
-        }
-
-        criticRunning.set(false);
     }
 
     /**
@@ -1412,6 +1553,7 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
     private void handleMainenance(Queue<CriticJob> maintenance) {
         try {
             while (!maintenance.isEmpty()) {
+                SystemInstrumentation.instrumentationPoint(MAINTENANCE_TASK_INSTRUMENTATION_POINT);
                 maintenance.poll().execute();
             }
         } catch (IOException ex) {
@@ -1430,6 +1572,13 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
     private Node<K, V> allocate_node(boolean leaf) {
         final Long nodeID = nextID.getAndIncrement();
         final Node<K, V> node = new Node<>(nodeID, leaf, this, positiveInfinity);
+
+        /*
+         * A new node is born loaded, so its size (just the node constant size, it has no entries yet) must be
+         * accounted as used memory right away: unloading the node will release its whole size.
+         */
+        usedMemory.add(node.size);
+
         nodes.put(nodeID, node);
 
         return node;
@@ -1826,6 +1975,52 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
         Node<X, Y> rightlink;
 
+        /**
+         * {@link #linkState}: the node has a downlink in the level above, or doesn't need one. Every node not created
+         * by a split starts in this state: roots (a node that stops being the root through a grow gets its downlink
+         * from the new root at once) and nodes restored from checkpoint metadata, which is taken while no update is
+         * running, so that every split has had its link added.
+         */
+        static final int LINKED = 0;
+
+        /**
+         * {@link #linkState}: the node has been created by a split and the link to it in the level above has not been
+         * added yet.
+         */
+        static final int UNLINKED = 1;
+
+        /**
+         * {@link #linkState}: the node has been emptied by a merge while its link was still to be added. The pending
+         * add of its link adds nothing, and no removal of the link is queued for it.
+         */
+        static final int CANCELLED = 2;
+
+        @SuppressWarnings("rawtypes")
+        private static final AtomicIntegerFieldUpdater<Node> LINK_STATE =
+                AtomicIntegerFieldUpdater.newUpdater(Node.class, "linkState");
+
+        /**
+         * State of the downlink to this node in the level above: {@link #LINKED}, {@link #UNLINKED} or
+         * {@link #CANCELLED}.
+         * <p>
+         * Needed because the paper's footnote 4 (p. 7) does not cover a split node merged back before its add-link:
+         * its add-link and the remove-link the merge would queue could wait for each other forever (see
+         * BLinkConcurrentMaintenanceTest#testLinkOfASplitMergedBackIsNotAdded).
+         * </p>
+         * <p>
+         * A node created by a split is {@link #UNLINKED} until its add-link adds the link. If a merge empties it
+         * first, the merge (still holding the node write lock) turns it {@link #CANCELLED} and queues no
+         * remove-link, and the add-link adds nothing. Either the add-link or the merge wins, atomically: the
+         * add-link links the node only moving it from {@link #UNLINKED} to {@link #LINKED}. So a remove-link is only
+         * ever queued for a node whose link has already been added, and an add-link that finds its separator
+         * present waits only for the remove-link of an older node, queued before it: no wait can close a cycle.
+         * </p>
+         * <p>
+         * Kept in memory only: it is not part of the checkpoint metadata, which is taken while no update is running.
+         * </p>
+         */
+        volatile int linkState = LINKED;
+
         boolean loaded;
 
         volatile boolean dirty;
@@ -1921,6 +2116,67 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
         Node<X, Y> rightlink() {
             return rightlink;
+        }
+
+        /**
+         * Cancels the link to this node, just emptied by a merge, if it has not been added yet. Must be invoked while
+         * holding the node write lock, right after the merge.
+         *
+         * @return {@code true} if the link was still to be added: it will never be, and there is nothing to remove
+         */
+        boolean cancel_link() {
+            return LINK_STATE.compareAndSet(this, UNLINKED, CANCELLED);
+        }
+
+        /**
+         * Marks this node, just created by a split, as waiting for the link in the level above. A plain write is
+         * enough: the node is already in nodes knowledge, but it is neither reachable through tree links nor known
+         * to the policy yet, so no add-link and no merge can see it before it becomes reachable.
+         */
+        void mark_unlinked() {
+            linkState = UNLINKED;
+        }
+
+        /**
+         * Marks the link to this node as added, if it is still waiting to be added. Must be invoked by the add-link
+         * holding the write lock of the node in the level above that gets the link.
+         *
+         * @return {@code false} if the link was not waiting to be added: either cancelled meanwhile by a merge, or
+         *         already added, which is a bug the caller reports
+         */
+        boolean mark_linked() {
+            return LINK_STATE.compareAndSet(this, UNLINKED, LINKED);
+        }
+
+        /**
+         * @return {@code true} if the link to this node has been cancelled by a merge before being added
+         */
+        boolean link_cancelled() {
+            return linkState == CANCELLED;
+        }
+
+        /**
+         * @return {@code true} if this node has been created by a split and the link to it has not been added yet
+         */
+        boolean link_pending() {
+            return linkState == UNLINKED;
+        }
+
+        /**
+         * @return name of the current link state, for diagnostics
+         */
+        String linkStateName() {
+            final int state = linkState;
+            switch (state) {
+                case LINKED:
+                    return "LINKED";
+                case UNLINKED:
+                    return "UNLINKED";
+                case CANCELLED:
+                    return "CANCELLED";
+                default:
+                    return Integer.toString(state);
+            }
         }
 
         /**
@@ -2020,16 +2276,12 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
             rightsep = right.rightsep;
 
             /*
-             * Right data page not needed anymore, unload it NOW. Removing from policy now has 2 benefits:
-             *
-             * 1) open space for real data pages on policy as soon as possible
-             *
-             * 2) avoid an unloading racing condition while checkpointing (concurrent unload attempt on pages
-             * unfortunately already removed from nodes knowledge)
+             * Removed from the policy and unloaded without flushing even if the policy no longer knows it (a pending
+             * eviction may still refer to it): an empty node must neither stay loaded and accounted nor be flushed.
+             * A pending unload then finds it not loaded. Lock order: right's load lock after its tree lock.
              */
-            if (owner.policy.remove(right)) {
-                right.unload(false, false);
-            }
+            owner.policy.remove(right);
+            right.unload(false, false);
 
             // the previous value of the rightmost separator in l is returned.
             return half_merge;
@@ -2045,6 +2297,9 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
          */
         @SuppressWarnings("unchecked")
         X half_split(Node<X, Y> right) throws IOException {
+
+            /* The new node will have no downlink until its add-link: mark it before making it reachable */
+            right.mark_unlinked();
 
             // the rightlink of new is directed to the target of the rightlink of n
             right.rightlink = rightlink;
@@ -2063,6 +2318,15 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
              * to unload itself.
              */
             final LockAndUnload<X, Y> loadLock = loadAndLock(true);
+
+            /*
+             * The right node is new: it is already loaded and isn't known to the page policy yet, so nobody can be
+             * unloading it and its load lock is taken without waiting. It is taken anyway because, like for any
+             * other node, its entries and size must change only while it can't be unloaded. Load locks of two
+             * sibling nodes are always taken left to right, as when merging them.
+             */
+            final Lock rightLoadLock = right.loadLock.readLock();
+            rightLoadLock.lock();
             try {
 
                 boolean toright = false;
@@ -2092,22 +2356,27 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
                 dirty = true;
 
+                right.keys = keys - count;
+                keys = count;
+
+                /*
+                 * Entries are just moved between the two nodes: used memory doesn't change. The right node constant
+                 * size has already been accounted when the right node was allocated.
+                 *
+                 * Sizes must be updated while still holding the load locks: an unload releases the whole size of
+                 * the node, so a node unloaded before its size is updated would release a stale size.
+                 */
+                right.size = size - keeping;
+                size = keeping + NODE_CONSTANT_SIZE;
+
             } finally {
+                rightLoadLock.unlock();
                 loadLock.unlock();
             }
 
             if (loadLock.unload != null) {
                 loadLock.unload();
             }
-
-            right.keys = keys - count;
-            keys = count;
-
-            right.size = size - keeping;
-            size = keeping + NODE_CONSTANT_SIZE;
-
-            /* We need to count the added node constant size into used memory */
-            owner.usedMemory.add(NODE_CONSTANT_SIZE);
 
             // if n and new are leaves, their separators are set equal to the largest keys in them
             right.rightsep = rightsep;
@@ -2234,28 +2503,14 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 old = (Y) map.put(key, value);
 
                 dirty = true;
+
+                /* Size must change while holding the load lock: the node can't be unloaded meanwhile */
+                accountPut(key, value, old);
             } finally {
                 loadLock.unlock();
 
                 if (loadLock.unload != null) {
                     loadLock.unload();
-                }
-            }
-
-            if (old == null) {
-                ++keys;
-                final long added = owner.constantFullSize == VARIABLE_SIZE
-                        ? owner.evaluator.evaluateAll(key, value) + ENTRY_CONSTANT_SIZE
-                        : owner.constantFullSize + ENTRY_CONSTANT_SIZE;
-                size += added;
-                /* Increase traced tree used memory */
-                owner.usedMemory.add(added);
-            } else {
-                if (owner.constantValueSize == VARIABLE_SIZE) {
-                    final long added = owner.evaluator.evaluateValue(value) - owner.evaluator.evaluateValue(old);
-                    size += added;
-                    /* Increase traced tree used memory */
-                    owner.usedMemory.add(added);
                 }
             }
 
@@ -2308,6 +2563,9 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 }
 
                 dirty = true;
+
+                /* Size must change while holding the load lock: the node can't be unloaded meanwhile */
+                accountPut(key, value, old);
             } finally {
                 loadLock.unlock();
 
@@ -2316,6 +2574,21 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 }
             }
 
+            return true;
+        }
+
+        /**
+         * Updates keys count, node size and tree used memory after a value has been put in the leaf.
+         * <p>
+         * <b>Must</b> be invoked while holding the node {@link #loadLock}: an unload releases the whole node size,
+         * so the size must never change while the node can be unloaded.
+         * </p>
+         *
+         * @param key   key put in the leaf
+         * @param value value put in the leaf
+         * @param old   value previously mapped to the key, {@code null} if the key is new
+         */
+        private void accountPut(X key, Y value, Y old) {
             if (old == null) {
                 ++keys;
                 final long added = owner.constantFullSize == VARIABLE_SIZE
@@ -2332,8 +2605,6 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                     owner.usedMemory.add(added);
                 }
             }
-
-            return true;
         }
 
         /**
@@ -2352,6 +2623,15 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
                 if (old != null) {
                     dirty = true;
+
+                    /* Size must change while holding the load lock: the node can't be unloaded meanwhile */
+                    --keys;
+                    final long removed = owner.constantFullSize == VARIABLE_SIZE
+                            ? owner.evaluator.evaluateAll(key, old) + ENTRY_CONSTANT_SIZE
+                            : owner.constantFullSize + ENTRY_CONSTANT_SIZE;
+                    size -= removed;
+                    /* Decrease traced tree used memory */
+                    owner.usedMemory.add(-removed);
                 }
 
             } finally {
@@ -2362,19 +2642,7 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 }
             }
 
-            if (old == null) {
-                return null;
-            } else {
-                --keys;
-                final long removed = owner.constantFullSize == VARIABLE_SIZE
-                        ? owner.evaluator.evaluateAll(key, old) + ENTRY_CONSTANT_SIZE
-                        : owner.constantFullSize + ENTRY_CONSTANT_SIZE;
-                size -= removed;
-                /* Decrease traced tree used memory */
-                owner.usedMemory.add(-removed);
-
-                return old;
-            }
+            return old;
         }
 
         /* ***************** */
@@ -2459,16 +2727,38 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
          * The smallest index = i such that si >= s identified. If si = s, the
          * operation returns false. Otherwise, it changes the sequence in parent
          * to (.., pi,s,child,si,...) and returns true.
+         * <p>
+         * If the link to child has been cancelled (child emptied by a merge
+         * before its link was added) nothing is added and true is returned.
+         * </p>
          */
         boolean add_link(X s, Node<X, Y> child) throws IOException {
 
             /* No other nodes currently loaded and can't require to unload itself */
             final LockAndUnload<X, Y> loadLock = loadAndLock(true);
             try {
+                /*
+                 * Checked before looking for s: a cancelled link must not wait for s, which may now belong to a later
+                 * node and never go away.
+                 */
+                if (child.link_cancelled()) {
+                    return true;
+                }
+
                 final Entry<X, Object> ceiling = map.ceilingEntry(s);
 
                 if (ceiling.getKey().compareTo(s) == 0) {
                     return false;
+                }
+
+                if (!child.mark_linked()) {
+                    /* Cancelled meanwhile by a merge, which doesn't hold this node lock */
+                    if (child.link_cancelled()) {
+                        return true;
+                    }
+                    throw new IllegalStateException("adding the link with separator " + s + " to node " + child.pageId
+                            + " in node " + pageId + ", but its link is not waiting to be added (state "
+                            + child.linkStateName() + ")");
                 }
 
                 /* First add new */
@@ -2478,6 +2768,15 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 map.put(ceiling.getKey(), child);
 
                 dirty = true;
+
+                /* Size must change while holding the load lock: the node can't be unloaded meanwhile */
+                ++keys;
+                final long added = owner.constantKeySize == VARIABLE_SIZE
+                        ? owner.evaluator.evaluateKey(s) + ENTRY_CONSTANT_SIZE
+                        : owner.constantKeySize + ENTRY_CONSTANT_SIZE;
+                size += added;
+                /* Increase traced tree used memory */
+                owner.usedMemory.add(added);
             } finally {
                 loadLock.unlock();
 
@@ -2486,13 +2785,6 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 }
             }
 
-            ++keys;
-            final long added = owner.constantKeySize == VARIABLE_SIZE
-                    ? owner.evaluator.evaluateKey(s) + ENTRY_CONSTANT_SIZE
-                    : owner.constantKeySize + ENTRY_CONSTANT_SIZE;
-            size += added;
-            /* Increase traced tree used memory */
-            owner.usedMemory.add(added);
             return true;
         }
 
@@ -3283,7 +3575,11 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
                     if (rightsep != positiveInfinity) {
 
-                        /* Check if new data was added to the node due to merge operations */
+                        /*
+                         * Check if new data was added to the node due to merge operations. With lastRead null
+                         * (nothing returned yet) move_right only skips empty nodes, and the copy below restarts from
+                         * the node's first entry: nothing is skipped or repeated.
+                         */
                         ResultCouple<K, V> move_right = move_right(lastRead, node, rightsep, READ_LOCK);
                         node = move_right.node;
 
@@ -3311,6 +3607,20 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                                 return true;
                             }
 
+                            /*
+                             * Nothing more in range in the node. The node was the last one: nothing at its right to
+                             * look into.
+                             */
+                            if (rightsep == positiveInfinity) {
+                                return exhausted();
+                            }
+
+                            /*
+                             * The node lock has been released after copying, but jump_right requires a locked node,
+                             * as move_right leaves it. The node could have changed meanwhile, but jump_right moves to
+                             * its right as long as needed starting from any state of the node, like move_right does.
+                             */
+                            lock(node, READ_LOCK);
                         }
 
                         node = jump_right(node, rightsep);
@@ -3335,20 +3645,37 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                             return true;
                         }
 
+                        /*
+                         * An empty copy ends the scan only if the range ends within the node coverset: jump_right
+                         * may have come back through an outlink to a node holding only keys already read while its
+                         * right separator has grown. Otherwise go on to the right; each round passes a greater right
+                         * separator, so this ends.
+                         */
+                        if (end == null || rightsep.compareTo(end) < 0) {
+                            continue;
+                        }
+
                     }
 
                     /* We couln't get any more data do cleanup */
-
-                    /* Cleanup: there is no interesting data at right */
-                    rightsep = null;
-                    lastRead = null;
-                    node = null;
-                    current = null;
-
-                    return false;
+                    return exhausted();
 
                 }
             }
+
+            return false;
+        }
+
+        /**
+         * Cleanup when there is no interesting data at right.
+         *
+         * @return {@code false}, there is no next entry
+         */
+        private boolean exhausted() {
+            rightsep = null;
+            lastRead = null;
+            node = null;
+            current = null;
 
             return false;
         }
@@ -3393,6 +3720,10 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 }
 
                 unlock(n, READ_LOCK);
+
+                /* No node locked here: the tree can change in any way before m gets locked */
+                SystemInstrumentation.instrumentationPoint(JUMP_RIGHT_UNLOCKED_INSTRUMENTATION_POINT);
+
                 lock(m, READ_LOCK);
                 n = m;
             }
