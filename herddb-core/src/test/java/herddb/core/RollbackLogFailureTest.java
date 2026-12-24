@@ -42,12 +42,16 @@ import herddb.log.LogEntryType;
 import herddb.log.LogNotAvailableException;
 import herddb.log.LogSequenceNumber;
 import herddb.model.DataScanner;
+import herddb.model.NotLeaderException;
+import herddb.model.OutcomeUnknownException;
 import herddb.model.StatementEvaluationContext;
 import herddb.model.StatementExecutionException;
+import herddb.model.TableSpaceFailedException;
 import herddb.model.TransactionContext;
 import herddb.model.commands.CreateTableSpaceStatement;
 import herddb.server.ServerConfiguration;
 import herddb.utils.DataAccessor;
+import herddb.utils.SystemInstrumentation;
 import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -55,10 +59,13 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.StampedLock;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
+import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -91,6 +98,15 @@ public class RollbackLogFailureTest {
 
         private final CommitLogManager delegate;
         volatile Predicate<LogEntry> failAsyncOn = (entry) -> false;
+        /**
+         * Entries written to the log, and then reported as failed.
+         */
+        volatile Predicate<LogEntry> writeAndFailOn = (entry) -> false;
+        /**
+         * Called after each entry has been written.
+         */
+        volatile Consumer<LogEntry> afterWrite = (entry) -> {
+        };
 
         InjectingCommitLogManager(CommitLogManager delegate) {
             this.delegate = delegate;
@@ -117,7 +133,15 @@ public class RollbackLogFailureTest {
                         failed.completeExceptionally(new LogNotAvailableException(new Exception("simulated asynchronous failure of the log")));
                         return new CommitLogResult(failed, false, true);
                     }
-                    return log.log(entry, synch);
+                    if (writeAndFailOn.test(entry)) {
+                        log.log(entry, true).getLogSequenceNumber();
+                        CompletableFuture<LogSequenceNumber> failed = new CompletableFuture<>();
+                        failed.completeExceptionally(new LogNotAvailableException(new Exception("simulated failure of the log after the write")));
+                        return new CommitLogResult(failed, false, true);
+                    }
+                    CommitLogResult result = log.log(entry, synch);
+                    afterWrite.accept(entry);
+                    return result;
                 }
 
                 @Override
@@ -164,6 +188,11 @@ public class RollbackLogFailureTest {
     }
 
     private InjectingCommitLogManager commitLogManager;
+
+    @After
+    public void clearInstrumentation() {
+        SystemInstrumentation.clear();
+    }
 
     private DBManager startManager() throws Exception {
         ServerConfiguration configuration = new ServerConfiguration();
@@ -229,6 +258,8 @@ public class RollbackLogFailureTest {
     @Test
     public void clientRollbackFailingInTheLogReleasesTheTransaction() throws Exception {
         try (DBManager manager = startNewTableSpace()) {
+            // taken before the failure: the activator may stop the failed instance as soon as the log fails
+            TableSpaceManager failed = manager.getTableSpaceManager("tblspace1");
             long tx = beginTransaction(manager, "tblspace1");
             executeUpdate(manager, "UPDATE tblspace1.t set v=2 where k=1", Collections.emptyList(), new TransactionContext(tx));
 
@@ -241,7 +272,6 @@ public class RollbackLogFailureTest {
             }
             commitLogManager.failAsyncOn = (entry) -> false;
 
-            TableSpaceManager failed = manager.getTableSpaceManager("tblspace1");
             assertNull("the transaction must be gone", failed.getTransaction(tx));
             awaitRestartedFromTheLog(manager, failed);
             try {
@@ -375,6 +405,8 @@ public class RollbackLogFailureTest {
     @Test
     public void clientCommitOfACreatedIndexFailingInTheLogDisposesOfTheIndex() throws Exception {
         try (DBManager manager = startNewTableSpace()) {
+            // taken before the failure: the activator may stop the failed instance as soon as the log fails
+            TableSpaceManager failed = manager.getTableSpaceManager("tblspace1");
             long tx = beginTransaction(manager, "tblspace1");
             execute(manager, "CREATE BRIN INDEX iv ON tblspace1.t(v)", Collections.emptyList(), new TransactionContext(tx));
 
@@ -387,7 +419,6 @@ public class RollbackLogFailureTest {
             }
             commitLogManager.failAsyncOn = (entry) -> false;
 
-            TableSpaceManager failed = manager.getTableSpaceManager("tblspace1");
             assertNull("the transaction must be gone", failed.getTransaction(tx));
             assertFalse("the index must be gone", hasIndex(failed, "t", "iv"));
             TableSpaceManager restarted = awaitRestartedFromTheLog(manager, failed);
@@ -471,6 +502,176 @@ public class RollbackLogFailureTest {
         }
         try (DBManager manager = restart()) {
             assertEquals(Arrays.asList("1=1"), rows(manager));
+            assertTrue(manager.getTableSpaceManager("tblspace1").getTransactions().isEmpty());
+        }
+    }
+
+    /**
+     * Records whether the tablespace has been marked as failed when the in-memory rollback of the
+     * given transaction starts, before it releases the locks of the transaction.
+     */
+    private static AtomicReference<Boolean> failedAtInMemoryRollback(TableSpaceManager tableSpaceManager, long tx) {
+        AtomicReference<Boolean> failedAtRollback = new AtomicReference<>();
+        SystemInstrumentation.addListener(new SystemInstrumentation.SingleInstrumentationPointListener("tableSpaceApplyEntry") {
+            @Override
+            public void acceptSingle(Object... args) {
+                LogEntry entry = (LogEntry) args[1];
+                if (args[0] == tableSpaceManager && entry.type == LogEntryType.ROLLBACKTRANSACTION && entry.transactionId == tx) {
+                    failedAtRollback.compareAndSet(null, tableSpaceManager.isFailed());
+                }
+            }
+        });
+        return failedAtRollback;
+    }
+
+    /**
+     * A COMMIT reported as failed by the log may still be in it: the tablespace must be marked as
+     * failed before the in-memory rollback releases the locks of the transaction, otherwise another
+     * statement could validate against the rolled back memory and reach the log, and a replay would
+     * apply both. This COMMIT, of a transaction changing only records, is applied on callbacksExecutor.
+     */
+    @Test
+    public void commitWrittenButReportedAsFailedFailsTheTableSpaceBeforeReleasingTheLocks() throws Exception {
+        commitWrittenButReportedAsFailed(false);
+    }
+
+    /**
+     * As above, for a COMMIT of a transaction that created a table, completed on the calling thread
+     * under the tablespace write lock.
+     */
+    @Test
+    public void commitUnderTheWriteLockWrittenButReportedAsFailedFailsTheTableSpaceBeforeReleasingTheLocks() throws Exception {
+        commitWrittenButReportedAsFailed(true);
+    }
+
+    private void commitWrittenButReportedAsFailed(boolean createTable) throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
+            long tx = beginTransaction(manager, "tblspace1");
+            executeUpdate(manager, "UPDATE tblspace1.t set v=2 where k=1", Collections.emptyList(), new TransactionContext(tx));
+            if (createTable) {
+                execute(manager, "CREATE TABLE tblspace1.t2 (k int primary key)", Collections.emptyList(), new TransactionContext(tx));
+            }
+            AtomicReference<Boolean> failedAtRollback = failedAtInMemoryRollback(tableSpaceManager, tx);
+
+            commitLogManager.writeAndFailOn = (entry) -> entry.type == LogEntryType.COMMITTRANSACTION;
+            try {
+                commitTransaction(manager, "tblspace1", tx);
+                fail("the COMMIT must report the failure of the log");
+            } catch (OutcomeUnknownException expected) {
+                assertTrue(expected.toString(), expected.toString().contains("simulated failure of the log after the write"));
+            }
+            commitLogManager.writeAndFailOn = (entry) -> false;
+
+            assertEquals("the tablespace must be failed before the locks are released", Boolean.TRUE, failedAtRollback.get());
+            assertNull("the transaction must be gone", tableSpaceManager.getTransaction(tx));
+            TableSpaceManager restarted = awaitRestartedFromTheLog(manager, tableSpaceManager);
+            // the COMMIT is in the log: the restart applies it
+            assertEquals(Arrays.asList("1=2"), rows(manager));
+            assertEquals(createTable, restarted.getTableManager("t2") != null);
+            executeUpdate(manager, "UPDATE tblspace1.t set v=3 where k=1", Collections.emptyList());
+        }
+        try (DBManager manager = restart()) {
+            assertEquals(Arrays.asList("1=3"), rows(manager));
+            assertEquals(createTable, manager.getTableSpaceManager("tblspace1").getTableManager("t2") != null);
+            assertTrue(manager.getTableSpaceManager("tblspace1").getTransactions().isEmpty());
+        }
+    }
+
+    /**
+     * The same for a COMMIT that never reached the log: its outcome is unknown to the engine all the
+     * same.
+     */
+    @Test
+    public void commitFailingInTheLogFailsTheTableSpaceBeforeReleasingTheLocks() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
+            long tx = beginTransaction(manager, "tblspace1");
+            executeUpdate(manager, "UPDATE tblspace1.t set v=2 where k=1", Collections.emptyList(), new TransactionContext(tx));
+            AtomicReference<Boolean> failedAtRollback = failedAtInMemoryRollback(tableSpaceManager, tx);
+
+            commitLogManager.failAsyncOn = (entry) -> entry.type == LogEntryType.COMMITTRANSACTION;
+            try {
+                commitTransaction(manager, "tblspace1", tx);
+                fail("the COMMIT must report the failure of the log");
+            } catch (OutcomeUnknownException expected) {
+                assertTrue(expected.toString(), expected.toString().contains("simulated asynchronous failure of the log"));
+            }
+            commitLogManager.failAsyncOn = (entry) -> false;
+
+            assertEquals("the tablespace must be failed before the locks are released", Boolean.TRUE, failedAtRollback.get());
+            awaitRestartedFromTheLog(manager, tableSpaceManager);
+            assertEquals(Arrays.asList("1=1"), rows(manager));
+        }
+        try (DBManager manager = restart()) {
+            assertEquals(Arrays.asList("1=1"), rows(manager));
+            assertTrue(manager.getTableSpaceManager("tblspace1").getTransactions().isEmpty());
+        }
+    }
+
+    /**
+     * The outcome of a BEGIN reported as failed by the log is unknown: it may be in the log. The
+     * transaction is not registered, and the tablespace is restarted from the log.
+     */
+    @Test
+    public void beginFailingInTheLogFailsTheTableSpace() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
+            commitLogManager.failAsyncOn = (entry) -> entry.type == LogEntryType.BEGINTRANSACTION;
+            try {
+                beginTransaction(manager, "tblspace1");
+                fail("the BEGIN must report the failure of the log");
+            } catch (OutcomeUnknownException expected) {
+                assertTrue(expected.toString(), expected.toString().contains("simulated asynchronous failure of the log"));
+            }
+            commitLogManager.failAsyncOn = (entry) -> false;
+
+            assertTrue(tableSpaceManager.getTransactions().isEmpty());
+            awaitRestartedFromTheLog(manager, tableSpaceManager);
+            long tx = beginTransaction(manager, "tblspace1");
+            executeUpdate(manager, "UPDATE tblspace1.t set v=2 where k=1", Collections.emptyList(), new TransactionContext(tx));
+            commitTransaction(manager, "tblspace1", tx);
+            assertEquals(Arrays.asList("1=2"), rows(manager));
+        }
+        try (DBManager manager = restart()) {
+            assertEquals(Arrays.asList("1=2"), rows(manager));
+        }
+    }
+
+    /**
+     * An UPDATE of several records outside of a transaction is written as an internal transaction:
+     * when the tablespace fails after its changes are written, its COMMIT is refused, so the statement
+     * has no effect and can be retried once the tablespace is back.
+     */
+    @Test
+    public void internalTransactionCommitRefusedByAFailedTableSpace() throws Exception {
+        try (DBManager manager = startNewTableSpace()) {
+            executeUpdate(manager, "INSERT INTO tblspace1.t (k,v) values(2,2)", Collections.emptyList());
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
+            AtomicInteger changes = new AtomicInteger();
+            commitLogManager.afterWrite = (entry) -> {
+                if (entry.type == LogEntryType.UPDATE && entry.transactionId > 0 && changes.incrementAndGet() == 2) {
+                    tableSpaceManager.setFailed("simulated failure after the last change of an internal transaction", null);
+                }
+            };
+            try {
+                executeUpdate(manager, "UPDATE tblspace1.t set v=v+10", Collections.emptyList());
+                fail("the COMMIT must be refused");
+            } catch (TableSpaceFailedException expected) {
+                // retried by every client, as for a change of leader
+                assertTrue(expected instanceof NotLeaderException);
+            }
+            commitLogManager.afterWrite = (entry) -> {
+            };
+            assertEquals(2, changes.get());
+
+            awaitRestartedFromTheLog(manager, tableSpaceManager);
+            assertEquals(Arrays.asList("1=1", "2=2"), rows(manager));
+            executeUpdate(manager, "UPDATE tblspace1.t set v=v+10", Collections.emptyList());
+            assertEquals(Arrays.asList("1=11", "2=12"), rows(manager));
+        }
+        try (DBManager manager = restart()) {
+            assertEquals(Arrays.asList("1=11", "2=12"), rows(manager));
             assertTrue(manager.getTableSpaceManager("tblspace1").getTransactions().isEmpty());
         }
     }

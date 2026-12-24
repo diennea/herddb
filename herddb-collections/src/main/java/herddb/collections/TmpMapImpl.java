@@ -135,8 +135,22 @@ class TmpMapImpl<K, V> implements TmpMap<K, V> {
                 .getStats();
     }
 
+    /**
+     * A failed manager refuses every write, which could never be replayed; reads are still allowed and
+     * see the data in memory and on disk. See {@link CollectionsManager#isFailed()}.
+     */
+    private void checkNotFailed() throws CollectionsException {
+        if (tableSpaceManager.isFailed()) {
+            throw new CollectionsException(new IllegalStateException("the CollectionsManager of map " + tmpTableName + " has failed"));
+        }
+    }
+
     @Override
     public void close() {
+        if (tableSpaceManager.isFailed()) {
+            // nothing can be written any more, the data goes away with the manager
+            return;
+        }
         DropTableStatement drop = new DropTableStatement(TableSpace.DEFAULT, tmpTableName, true);
         tableSpaceManager.executeStatement(drop, StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(),
                 herddb.model.TransactionContext.NO_TRANSACTION);
@@ -144,6 +158,7 @@ class TmpMapImpl<K, V> implements TmpMap<K, V> {
 
     @Override
     public void put(K key, V value) throws CollectionsException {
+        checkNotFailed();
         StatementEvaluationContext context = new PutStatementEvaluationContext(key, value);
         // since 0.15 we are using upsert, that is an atomic operation
         try {
@@ -155,6 +170,7 @@ class TmpMapImpl<K, V> implements TmpMap<K, V> {
 
     @Override
     public void remove(K key) throws CollectionsException {
+        checkNotFailed();
         StatementEvaluationContext context = new PutStatementEvaluationContext(key, null);
         try {
             tableSpaceManager.executeStatement(delete, context, TransactionContext.NO_TRANSACTION);
@@ -227,6 +243,7 @@ class TmpMapImpl<K, V> implements TmpMap<K, V> {
 
     @Override
     public void clear() throws CollectionsException {
+        checkNotFailed();
         try {
             tableSpaceManager.executeStatement(new TruncateTableStatement(tmpTableName, tmpTableName),
                     StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), TransactionContext.NO_TRANSACTION);

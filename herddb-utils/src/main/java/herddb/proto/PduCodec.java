@@ -405,28 +405,34 @@ public abstract class PduCodec {
         public static final byte FLAG_NOT_LEADER = 1;
         public static final byte FLAG_MISSING_PREPARED_STATEMENT = 2;
         public static final byte FLAG_DUPLICATEPRIMARY_KEY_ERROR = 4;
+        /**
+         * The statement may or may not have taken effect: it must not be retried blindly. Clients
+         * that do not know this flag ignore it and see a plain error, which they do not retry either.
+         */
+        public static final byte FLAG_OUTCOME_UNKNOWN = 8;
 
         public static ByteBuf write(long messageId, String error) {
-            return write(messageId, error, false, false, false);
+            return write(messageId, error, false, false, false, false);
         }
 
         public static ByteBuf writeNotLeaderError(long messageId, String message) {
-            return write(messageId, message, true, false, false);
+            return write(messageId, message, true, false, false, false);
         }
 
         public static ByteBuf writeMissingPreparedStatementError(long messageId, String message) {
-            return write(messageId, message, false, true, false);
+            return write(messageId, message, false, true, false, false);
         }
 
         public static ByteBuf writeNotLeaderError(long messageId, Throwable message) {
-            return write(messageId, message.toString(), true, false, false);
+            return write(messageId, message.toString(), true, false, false, false);
         }
 
         public static ByteBuf writeSqlIntegrityConstraintsViolation(long messageId, Throwable message) {
-            return write(messageId, message.toString(), false, false, true);
+            return write(messageId, message.toString(), false, false, true, false);
         }
 
-        private static ByteBuf write(long messageId, String error, boolean notLeader, boolean missingPreparedStatement, boolean sqlIntegrityConstraintViolation) {
+        private static ByteBuf write(long messageId, String error, boolean notLeader, boolean missingPreparedStatement,
+                                     boolean sqlIntegrityConstraintViolation, boolean outcomeUnknown) {
             if (error == null) {
                 error = "";
             }
@@ -452,12 +458,20 @@ public abstract class PduCodec {
             if (sqlIntegrityConstraintViolation) {
                 flags = (byte) (flags | FLAG_DUPLICATEPRIMARY_KEY_ERROR);
             }
+            if (outcomeUnknown) {
+                flags = (byte) (flags | FLAG_OUTCOME_UNKNOWN);
+            }
             byteBuf.writeByte(flags);
             ByteBufUtils.writeString(byteBuf, error);
             return byteBuf;
         }
 
         public static ByteBuf write(long messageId, Throwable error, boolean notLeader, boolean missingPreparedStatementError) {
+            return write(messageId, error, notLeader, missingPreparedStatementError, false);
+        }
+
+        public static ByteBuf write(long messageId, Throwable error, boolean notLeader, boolean missingPreparedStatementError,
+                                    boolean outcomeUnknown) {
             String errorMessageForClient;
             if (SEND_FULL_STACKTRACES) {
                 StringWriter writer = new StringWriter();
@@ -467,7 +481,7 @@ public abstract class PduCodec {
                 // no stacktrace
                 errorMessageForClient = error + "";
             }
-            return write(messageId, errorMessageForClient, notLeader, missingPreparedStatementError, false);
+            return write(messageId, errorMessageForClient, notLeader, missingPreparedStatementError, false, outcomeUnknown);
         }
 
         public static ByteBuf write(long messageId, Throwable error) {
@@ -510,6 +524,15 @@ public abstract class PduCodec {
                     + TYPE_SIZE
                     + MSGID_SIZE);
             return (read & FLAG_DUPLICATEPRIMARY_KEY_ERROR) == FLAG_DUPLICATEPRIMARY_KEY_ERROR;
+        }
+
+        public static boolean readIsOutcomeUnknown(Pdu pdu) {
+            ByteBuf buffer = pdu.buffer;
+            byte read = buffer.getByte(VERSION_SIZE
+                    + FLAGS_SIZE
+                    + TYPE_SIZE
+                    + MSGID_SIZE);
+            return (read & FLAG_OUTCOME_UNKNOWN) == FLAG_OUTCOME_UNKNOWN;
         }
     }
 

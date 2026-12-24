@@ -191,16 +191,11 @@ public class FencingTest extends BookkeeperFailuresBase {
                 }
             }
 
-            // transaction will continue and see the failure only the time of the commit
-            server.getManager().executeUpdate(new InsertStatement(TableSpace.DEFAULT, "t1", RecordSerializer.makeRecord(
-                    table, "c", 4)), StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), new TransactionContext(
-                    transactionId));
-            server.getManager().executeUpdate(new InsertStatement(TableSpace.DEFAULT, "t1", RecordSerializer.makeRecord(
-                    table, "c", 5)), StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), new TransactionContext(
-                    transactionId));
-            server.getManager().executeUpdate(new InsertStatement(TableSpace.DEFAULT, "t1", RecordSerializer.makeRecord(
-                    table, "c", 6)), StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), new TransactionContext(
-                    transactionId));
+            // the transaction sees the failure at the latest at COMMIT; its inserts may already be refused,
+            // if one of its appends has already been rejected by the fenced ledger
+            for (int value = 4; value <= 6; value++) {
+                insertInTransactionAfterLogFailure(server, tableSpaceManager, table, value, transactionId);
+            }
 
             try {
                 server.getManager().executeStatement(new CommitTransactionStatement(TableSpace.DEFAULT, transactionId),

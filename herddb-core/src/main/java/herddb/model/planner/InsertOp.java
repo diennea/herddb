@@ -24,7 +24,6 @@ import herddb.core.TableSpaceManager;
 import herddb.model.AutoIncrementPrimaryKeyRecordFunction;
 import herddb.model.Column;
 import herddb.model.DMLStatement;
-import herddb.model.DMLStatementExecutionResult;
 import herddb.model.DataScanner;
 import herddb.model.DataScannerException;
 import herddb.model.RecordFunction;
@@ -40,16 +39,12 @@ import herddb.sql.SQLRecordFunction;
 import herddb.sql.SQLRecordKeyFunction;
 import herddb.sql.expressions.CompiledSQLExpression;
 import herddb.sql.expressions.ConstantExpression;
-import herddb.utils.Bytes;
 import herddb.utils.DataAccessor;
 import herddb.utils.Futures;
 import herddb.utils.Wrapper;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BiConsumer;
 import java.util.logging.Logger;
 
 public class InsertOp implements PlannerOp {
@@ -130,64 +125,10 @@ public class InsertOp implements PlannerOp {
                 DMLStatement insertStatement = new InsertStatement(tableSpace, tableName, keyfunction, valuesfunction, upsert).setReturnValues(returnValues);
                 statements.add(insertStatement);
             }
-            if (statements.isEmpty()) {
-                return CompletableFuture.completedFuture(new DMLStatementExecutionResult(transactionId, 0, null, null));
-            }
-            if (statements.size() == 1) {
-                return tableSpaceManager.executeStatementAsync(statements.get(0), context, transactionContext);
-            }
-            if (returnValues) {
+            if (statements.size() > 1 && returnValues) {
                 return Futures.exception(new StatementExecutionException("cannot 'return values' on multi-values insert"));
             }
-            CompletableFuture<StatementExecutionResult> finalResult = new CompletableFuture<>();
-
-            AtomicInteger updateCounts = new AtomicInteger();
-            AtomicReference<Bytes> lastKey = new AtomicReference<>();
-            AtomicReference<Bytes> lastNewValue = new AtomicReference<>();
-
-            class ComputeNext implements BiConsumer<StatementExecutionResult, Throwable> {
-
-                int current;
-
-                public ComputeNext(int current) {
-                    this.current = current;
-                }
-
-                @Override
-                public void accept(StatementExecutionResult res, Throwable error) {
-                    if (error != null) {
-                        finalResult.completeExceptionally(error);
-                        return;
-                    }
-                    DMLStatementExecutionResult dml = (DMLStatementExecutionResult) res;
-                    updateCounts.addAndGet(dml.getUpdateCount());
-                    if (returnValues) {
-                        lastKey.set(dml.getKey());
-                        lastNewValue.set(dml.getNewvalue());
-                    }
-                    long newTransactionId = res.transactionId;
-                    if (current == statements.size()) {
-                        DMLStatementExecutionResult finalDMLResult =
-                                new DMLStatementExecutionResult(newTransactionId, updateCounts.get(),
-                                        lastKey.get(), lastNewValue.get());
-                        finalResult.complete(finalDMLResult);
-                        return;
-                    }
-
-                    DMLStatement nextStatement = statements.get(current);
-                    TransactionContext transactionContext = new TransactionContext(newTransactionId);
-                    CompletableFuture<StatementExecutionResult> nextPromise =
-                            tableSpaceManager.executeStatementAsync(nextStatement, context, transactionContext);
-                    nextPromise.whenComplete(new ComputeNext(current + 1));
-                }
-            }
-
-            DMLStatement firstStatement = statements.get(0);
-            tableSpaceManager.executeStatementAsync(firstStatement, context, transactionContext)
-                    .whenComplete(new ComputeNext(1));
-
-            return finalResult;
-
+            return DMLStatementSequence.execute(tableSpaceManager, statements, transactionContext, context, returnValues);
         } catch (DataScannerException err) {
             throw new StatementExecutionException(err);
         }
