@@ -23,6 +23,7 @@ import static java.util.Arrays.asList;
 import static java.util.Optional.ofNullable;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import herddb.client.HerdDBJdbcUrl;
 import herddb.utils.Version;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -110,6 +111,10 @@ public class Driver implements java.sql.Driver, AutoCloseable {
             return ds;
         }
 
+        private synchronized boolean hasDatasource(String url) {
+            return datasources.keySet().stream().anyMatch(key -> key.startsWith(url + '#'));
+        }
+
         private synchronized void closeAll() {
             LOG.log(Level.INFO, "Unregistering HerdDB JDBC Driver {0}", this);
             datasources.forEach((key, ds) -> {
@@ -138,6 +143,13 @@ public class Driver implements java.sql.Driver, AutoCloseable {
     public Connection connect(String url, Properties info) throws SQLException {
         if (!acceptsURL(url)) {
             return null;
+        }
+        // reject a malformed url before a datasource is cached for it: that datasource would fail
+        // every connection attempt and stay in the cache until the driver is closed
+        try {
+            HerdDBJdbcUrl.parse(url);
+        } catch (IllegalArgumentException err) {
+            throw new SQLException(err.getMessage(), err);
         }
         HerdDBEmbeddedDataSource datasource = DATASOURCE_MANAGER.ensureDatasource(url, info);
         return datasource.getConnection();
@@ -190,6 +202,14 @@ public class Driver implements java.sql.Driver, AutoCloseable {
         return res.toString();
     }
 
+
+    /**
+     * Tells whether the driver holds a datasource for the given url, whatever the connection
+     * properties it was created with.
+     */
+    static boolean hasDatasource(String url) {
+        return DATASOURCE_MANAGER.hasDatasource(url);
+    }
 
     @Override
     public synchronized void close() {

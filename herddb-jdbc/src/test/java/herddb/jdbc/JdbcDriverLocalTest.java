@@ -21,11 +21,14 @@
 package herddb.jdbc;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import herddb.server.ServerConfiguration;
+import herddb.utils.TestUtils;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Enumeration;
 import java.util.Properties;
@@ -112,11 +115,10 @@ public class JdbcDriverLocalTest {
         Properties props = new Properties();
         props.put(ServerConfiguration.PROPERTY_BASEDIR, folder.newFolder().toPath().toString());
 
-        Properties props2 = new Properties();
-        props2.put(ServerConfiguration.PROPERTY_BASEDIR, folder.newFolder().toPath().toString());
-
-        try (Connection connection = DriverManager.getConnection("jdbc:herddb:local:db1", props);
-                Connection connection2 = DriverManager.getConnection("jdbc:herddb:local:db2", props);
+        // single character ids, so that a parser losing the id would make both urls address
+        // the same default database and the second CREATE TABLE would fail
+        try (Connection connection = DriverManager.getConnection("jdbc:herddb:local:x", props);
+                Connection connection2 = DriverManager.getConnection("jdbc:herddb:local:y", props);
              Statement statement1 = connection.createStatement();
                 Statement statement2 = connection2.createStatement();) {
             // databases are totally independent from each other
@@ -124,6 +126,17 @@ public class JdbcDriverLocalTest {
             statement2.execute("CREATE TABLE tt(k1 string primary key)");
         }
 
+    }
+
+    @Test
+    public void testMalformedUrlLeavesNoDatasource() throws Exception {
+        String url = "jdbc:herddb:localhost:7000";
+        Properties props = new Properties();
+        props.put(ServerConfiguration.PROPERTY_BASEDIR, folder.newFolder().toPath().toString());
+
+        SQLException error = TestUtils.expectThrows(SQLException.class, () -> DriverManager.getConnection(url, props));
+        assertTrue(error.getMessage(), error.getMessage().contains("invalid url " + url));
+        assertFalse(Driver.hasDatasource(url));
     }
 
     @After

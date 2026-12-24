@@ -1,0 +1,121 @@
+/*
+ Licensed to Diennea S.r.l. under one
+ or more contributor license agreements. See the NOTICE file
+ distributed with this work for additional information
+ regarding copyright ownership. Diennea S.r.l. licenses this file
+ to you under the Apache License, Version 2.0 (the
+ "License"); you may not use this file except in compliance
+ with the License.  You may obtain a copy of the License at
+
+ http://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing,
+ software distributed under the License is distributed on an
+ "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ KIND, either express or implied.  See the License for the
+ specific language governing permissions and limitations
+ under the License.
+
+ */
+
+package herddb.server;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+import org.junit.Test;
+
+/**
+ * Tests how {@link ServerConfiguration#readJdbcUrl(String)} maps each form of JDBC url onto the
+ * server properties: mode, host and port, node id, ZooKeeper address and path, and the query
+ * string. Parsing the url itself is covered by {@link herddb.client.HerdDBJdbcUrlTest}.
+ *
+ * @author diego.salvi
+ */
+public class ServerConfigurationJdbcUrlTest {
+
+    private static ServerConfiguration parse(String url) {
+        ServerConfiguration configuration = new ServerConfiguration();
+        configuration.readJdbcUrl(url);
+        return configuration;
+    }
+
+    /**
+     * Resolves the database id of a local url, that is the value the parser stores as host.
+     */
+    private static String localDatabaseId(String url) {
+        ServerConfiguration configuration = parse(url);
+        assertEquals(ServerConfiguration.PROPERTY_MODE_LOCAL,
+                configuration.getString(ServerConfiguration.PROPERTY_MODE, ""));
+        return configuration.getString(ServerConfiguration.PROPERTY_HOST,
+                ServerConfiguration.PROPERTY_HOST_DEFAULT);
+    }
+
+    @Test
+    public void testLocalDatabaseId() {
+        assertEquals("db1", localDatabaseId("jdbc:herddb:local:db1"));
+
+        ServerConfiguration configuration = parse("jdbc:herddb:local:db1");
+        assertEquals(0, configuration.getInt(ServerConfiguration.PROPERTY_PORT, -1));
+        assertEquals("db1", configuration.getString(ServerConfiguration.PROPERTY_NODEID, ""));
+    }
+
+    @Test
+    public void testLocalWithoutDatabaseIdKeepsDefaults() {
+        assertEquals(ServerConfiguration.PROPERTY_HOST_DEFAULT, localDatabaseId("jdbc:herddb:local"));
+
+        ServerConfiguration configuration = parse("jdbc:herddb:local");
+        assertEquals(ServerConfiguration.PROPERTY_PORT_DEFAULT,
+                configuration.getInt(ServerConfiguration.PROPERTY_PORT, ServerConfiguration.PROPERTY_PORT_DEFAULT));
+        assertEquals("local", configuration.getString(ServerConfiguration.PROPERTY_NODEID, ""));
+    }
+
+    @Test
+    public void testMalformedUrlIsRejected() {
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> parse("jdbc:herddb:localhost:7000"));
+        assertTrue(error.getMessage(), error.getMessage().contains("jdbc:herddb:server:"));
+    }
+
+    @Test
+    public void testLocalDatabaseIdWithQueryString() {
+        ServerConfiguration configuration = parse("jdbc:herddb:local:db1?server.base.dir=/tmp/herddbtest");
+        assertEquals("db1", configuration.getString(ServerConfiguration.PROPERTY_HOST,
+                ServerConfiguration.PROPERTY_HOST_DEFAULT));
+        assertEquals("/tmp/herddbtest", configuration.getString(ServerConfiguration.PROPERTY_BASEDIR,
+                ServerConfiguration.PROPERTY_BASEDIR_DEFAULT));
+    }
+
+    @Test
+    public void testServerUrl() {
+        ServerConfiguration withPort = parse("jdbc:herddb:server:myhost:1234");
+        assertEquals(ServerConfiguration.PROPERTY_MODE_STANDALONE,
+                withPort.getString(ServerConfiguration.PROPERTY_MODE, ""));
+        assertEquals("myhost", withPort.getString(ServerConfiguration.PROPERTY_HOST, ""));
+        assertEquals(1234, withPort.getInt(ServerConfiguration.PROPERTY_PORT, -1));
+
+        ServerConfiguration withoutPort = parse("jdbc:herddb:server:myhost");
+        assertEquals(ServerConfiguration.PROPERTY_MODE_STANDALONE,
+                withoutPort.getString(ServerConfiguration.PROPERTY_MODE, ""));
+        assertEquals("myhost", withoutPort.getString(ServerConfiguration.PROPERTY_HOST, ""));
+        assertEquals(ServerConfiguration.PROPERTY_PORT_DEFAULT,
+                withoutPort.getInt(ServerConfiguration.PROPERTY_PORT, -1));
+    }
+
+    @Test
+    public void testZookeeperUrl() {
+        ServerConfiguration withPath = parse("jdbc:herddb:zookeeper:myhost:2181/herdtest");
+        assertEquals(ServerConfiguration.PROPERTY_MODE_CLUSTER,
+                withPath.getString(ServerConfiguration.PROPERTY_MODE, ""));
+        assertEquals("myhost:2181", withPath.getString(ServerConfiguration.PROPERTY_ZOOKEEPER_ADDRESS, ""));
+        assertEquals("/herdtest", withPath.getString(ServerConfiguration.PROPERTY_ZOOKEEPER_PATH, ""));
+
+        ServerConfiguration withoutPath = parse("jdbc:herddb:zookeeper:myhost:2181");
+        assertEquals(ServerConfiguration.PROPERTY_MODE_CLUSTER,
+                withoutPath.getString(ServerConfiguration.PROPERTY_MODE, ""));
+        assertEquals("myhost:2181", withoutPath.getString(ServerConfiguration.PROPERTY_ZOOKEEPER_ADDRESS, ""));
+        assertEquals(ServerConfiguration.PROPERTY_ZOOKEEPER_PATH_DEFAULT,
+                withoutPath.getString(ServerConfiguration.PROPERTY_ZOOKEEPER_PATH,
+                        ServerConfiguration.PROPERTY_ZOOKEEPER_PATH_DEFAULT));
+    }
+}
