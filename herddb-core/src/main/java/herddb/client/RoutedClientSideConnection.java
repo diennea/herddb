@@ -241,6 +241,11 @@ public class RoutedClientSideConnection implements ChannelEventListener, ClientS
                                 receiver.receiveTransactionsAtDump(transactions);
                                 break;
                             }
+                            case "error": {
+                                // the server could not complete the dump, the reason is in its logs
+                                receiver.onError(new DataStorageManagerException("dump " + dumpId + " failed on the server"));
+                                break;
+                            }
                             default:
                                 throw new DataStorageManagerException("invalid dump command:" + command);
                         }

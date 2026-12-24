@@ -106,9 +106,11 @@ import herddb.sql.TranslatedQuery;
 import herddb.storage.DataStorageManager;
 import herddb.storage.DataStorageManagerException;
 import herddb.storage.FullTableScanConsumer;
+import herddb.storage.TableSpaceOwnershipLostException;
 import herddb.utils.Bytes;
 import herddb.utils.Futures;
 import herddb.utils.KeyValue;
+import herddb.utils.SystemInstrumentation;
 import herddb.utils.SystemProperties;
 import java.io.EOFException;
 import java.io.IOException;
@@ -177,6 +179,11 @@ public class TableSpaceManager {
 
     private volatile boolean recoveryInProgress;
     private volatile boolean leader;
+    /**
+     * True for a follower in diskless-cluster mode. Its data lives in the shared storage owned by the
+     * leader, so it must never write to it, see {@link #start()} and {@link #checkpoint}.
+     */
+    private volatile boolean disklessFollower;
     private volatile boolean closed;
     private volatile boolean failed;
     private LogSequenceNumber actualLogSequenceNumber;
@@ -253,19 +260,47 @@ public class TableSpaceManager {
         bootSystemTables();
         if (virtual) {
             startAsLeader(1);
+        } else if (isDisklessCluster() && !tableSpaceInfo.leaderId.equals(nodeId)) {
+            // In diskless-cluster mode the pages and the metadata of the tablespace live in shared
+            // storage, and initTablespace makes this node their only writer, fencing out every other
+            // node, the leader included. Recovery and checkpoint write to that storage as well. A
+            // follower must touch none of it: it keeps no copy of the data (there is nothing to
+            // follow, see startAsFollower) and if it becomes the leader the tablespace is booted again
+            // from scratch, see DBManager.handleTableSpace.
+            LOGGER.log(Level.INFO, "{0} tablespace {1} booted as a follower in diskless-cluster mode, data is not loaded",
+                    new Object[]{nodeId, tableSpaceName});
+            disklessFollower = true;
+            startAsFollower();
         } else {
             dataStorageManager.initTablespace(tableSpaceUUID);
             recover(tableSpaceInfo);
 
             LOGGER.log(Level.INFO, " after recovery of tableSpace {0}, actualLogSequenceNumber:{1}", new Object[]{tableSpaceName, actualLogSequenceNumber});
+            SystemInstrumentation.instrumentationPoint("tableSpaceRecoveredAtBoot", nodeId, tableSpaceName);
 
             tableSpaceInfo = metadataStorageManager.describeTableSpace(tableSpaceName);
             if (tableSpaceInfo.leaderId.equals(nodeId)) {
                 startAsLeader(tableSpaceInfo.expectedReplicaCount);
             } else {
+                // the leader changed while booting: this node is a follower now. In diskless-cluster
+                // mode initTablespace may have fenced the new leader if it booted first: it will fail
+                // on its next write to the shared storage and boot again, see failIfDataOwnershipLost
+                disklessFollower = isDisklessCluster();
                 startAsFollower();
+                if (disklessFollower) {
+                    // a follower in diskless-cluster mode is not supposed to hold the data: let the
+                    // activator close this manager and boot the tablespace again, without the data
+                    LOGGER.log(Level.INFO, "{0} tablespace {1}: leadership moved to {2} while booting, it will be booted again as a follower",
+                            new Object[]{nodeId, tableSpaceName, tableSpaceInfo.leaderId});
+                    setFailed();
+                    dbmanager.triggerActivator(ActivatorRunRequest.TABLESPACEMANAGEMENT);
+                }
             }
         }
+    }
+
+    private boolean isDisklessCluster() {
+        return ServerConfiguration.PROPERTY_MODE_DISKLESSCLUSTER.equals(dbmanager.getMode());
     }
 
     void recover(TableSpace tableSpaceInfo) throws DataStorageManagerException, LogNotAvailableException, MetadataStorageManagerException {
@@ -358,6 +393,15 @@ public class TableSpaceManager {
     }
 
     void apply(CommitLogResult position, LogEntry entry, boolean recovery) throws DataStorageManagerException, DDLException {
+        try {
+            applyEntry(position, entry, recovery);
+        } catch (RuntimeException err) {
+            failIfDataOwnershipLost(err);
+            throw err;
+        }
+    }
+
+    private void applyEntry(CommitLogResult position, LogEntry entry, boolean recovery) throws DataStorageManagerException, DDLException {
         if (!position.deferred || position.sync) {
             // this will wait for the write to be acknowledged by the log
             // it can throw LogNotAvailableException
@@ -957,6 +1001,7 @@ public class TableSpaceManager {
                     tableManager.checkpoint(false);
                 } catch (DataStorageManagerException ex) {
                     LOGGER.log(Level.SEVERE, "Bad error on table checkpoint", ex);
+                    failIfDataOwnershipLost(ex);
                 }
             }
         }
@@ -1021,23 +1066,42 @@ public class TableSpaceManager {
             }
         };
 
-        long lockStamp = acquireWriteLock(null);
+        long lockStamp = acquireWriteLock("dumpTableSpace");
+        checkpoint = null;
+        boolean readLocked = false;
+        boolean listenerAttached = false;
+        try {
+            if (includeLog) {
+                log.attachCommitLogListener(logDumpReceiver);
+                listenerAttached = true;
+            }
 
-        if (includeLog) {
-            log.attachCommitLogListener(logDumpReceiver);
-        }
+            checkpoint = checkpoint(true /* compact records*/, true, true /* already locked */);
+            LOGGER.log(Level.INFO, "Created checkpoint at {}", checkpoint);
+            if (checkpoint == null) {
+                throw new DataStorageManagerException("failed to create a checkpoint, check logs for the reason");
+            }
 
-        checkpoint = checkpoint(true /* compact records*/, true, true /* already locked */);
-        LOGGER.log(Level.INFO, "Created checkpoint at {}", checkpoint);
-        if (checkpoint == null) {
-            throw new DataStorageManagerException("failed to create a checkpoint, check logs for the reason");
-        }
-
-        /* Downgrade lock */
-//        System.err.println("DOWNGRADING LOCK " + lockStamp + " TO READ");
-        lockStamp = generalLock.tryConvertToReadLock(lockStamp);
-        if (lockStamp == 0) {
-            throw new DataStorageManagerException("unable to downgrade lock");
+            /* Downgrade lock */
+            long readLockStamp = generalLock.tryConvertToReadLock(lockStamp);
+            if (readLockStamp == 0) {
+                throw new DataStorageManagerException("unable to downgrade lock");
+            }
+            lockStamp = readLockStamp;
+            readLocked = true;
+        } finally {
+            if (!readLocked) {
+                // the dump could not start, for instance because the checkpoint failed: undo what was
+                // done so far. Once the dump starts, the finally block below does it instead. A leaked
+                // write lock would block every other operation on the tablespace, close() included
+                releaseWriteLock(lockStamp, "dumpTableSpace");
+                if (listenerAttached) {
+                    log.removeCommitLogListener(logDumpReceiver);
+                }
+                if (checkpoint != null) {
+                    unPinTableCheckpoints(checkpoint);
+                }
+            }
         }
         try {
             final int timeout = 60000;
@@ -1080,7 +1144,7 @@ public class TableSpaceManager {
                     LOGGER.log(Level.SEVERE, "error sending dump id " + dumpId, err);
                     long errorid = channel.generateRequestId();
                     try (Pdu response = channel.sendMessageWithPduReply(errorid, PduCodec.TablespaceDumpData.write(
-                            id, tableSpaceName, dumpId, "error", null, 0,
+                            errorid, tableSpaceName, dumpId, "error", null, 0,
                             0, 0,
                             null, null),
                             timeout)) {
@@ -1114,16 +1178,43 @@ public class TableSpaceManager {
                 log.removeCommitLogListener(logDumpReceiver);
             }
 
-            for (Entry<String, LogSequenceNumber> entry : checkpoint.tablesCheckpoints.entrySet()) {
-                String tableName = entry.getKey();
-                AbstractTableManager tableManager = tables.get(tableName);
-                String tableUUID = tableManager.getTable().uuid;
-                LogSequenceNumber seqNumber = entry.getValue();
-                LOGGER.log(Level.INFO, "unPinTableCheckpoint {0}.{1} ({2}) {3}", new Object[]{tableSpaceUUID, tableName, tableUUID, seqNumber});
-                dataStorageManager.unPinTableCheckpoint(tableSpaceUUID, tableUUID, seqNumber);
-            }
+            unPinTableCheckpoints(checkpoint);
         }
 
+    }
+
+    private void unPinTableCheckpoints(TableSpaceCheckpoint checkpoint) {
+        for (Entry<String, LogSequenceNumber> entry : checkpoint.tablesCheckpoints.entrySet()) {
+            String tableName = entry.getKey();
+            AbstractTableManager tableManager = tables.get(tableName);
+            String tableUUID = tableManager.getTable().uuid;
+            LogSequenceNumber seqNumber = entry.getValue();
+            LOGGER.log(Level.INFO, "unPinTableCheckpoint {0}.{1} ({2}) {3}", new Object[]{tableSpaceUUID, tableName, tableUUID, seqNumber});
+            dataStorageManager.unPinTableCheckpoint(tableSpaceUUID, tableUUID, seqNumber);
+        }
+    }
+
+    /**
+     * Releases the pins of the tables checkpointed by a pinned checkpoint that failed, see
+     * {@link #checkpoint(boolean, boolean, boolean)}. The pins of the indexes and of the primary key of
+     * each table are released too, as they were taken by the same table checkpoint.
+     */
+    private void unPinTableCheckpointsAfterFailure(Map<String, LogSequenceNumber> pinnedTables, RuntimeException failure) {
+        for (Entry<String, LogSequenceNumber> entry : pinnedTables.entrySet()) {
+            String tableName = entry.getKey();
+            LogSequenceNumber seqNumber = entry.getValue();
+            AbstractTableManager tableManager = tables.get(tableName);
+            if (tableManager == null) {
+                continue;
+            }
+            try {
+                LOGGER.log(Level.INFO, "unpinCheckpoint after a failed checkpoint {0}.{1} {2}", new Object[]{tableSpaceName, tableName, seqNumber});
+                tableManager.unpinCheckpoint(seqNumber);
+            } catch (RuntimeException err) {
+                LOGGER.log(Level.SEVERE, "cannot unpin the checkpoint " + seqNumber + " of table " + tableSpaceName + "." + tableName, err);
+                failure.addSuppressed(err);
+            }
+        }
     }
 
     private void sendTransactionsDump(List<Transaction> batch, Channel channel, String dumpId, final int timeout) throws TimeoutException, InterruptedException {
@@ -1223,6 +1314,28 @@ public class TableSpaceManager {
         failed = true;
     }
 
+    /**
+     * A write to the data storage failed. If the reason is that another node took the ownership of
+     * the data of the tablespace (only in diskless-cluster mode, where the data is shared) nothing can
+     * be persisted any more by this manager: whatever is not written yet, from the last checkpoint on,
+     * is only in the commit log. The tablespace is marked as failed so that the activator closes it
+     * and boots it again: if this node is still the leader the new boot takes the ownership back and
+     * recovers from the log, otherwise it starts as a follower.
+     */
+    private void failIfDataOwnershipLost(Throwable error) {
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            if (t instanceof TableSpaceOwnershipLostException) {
+                if (!failed) {
+                    LOGGER.log(Level.SEVERE, "Tablespace " + tableSpaceName + " on " + nodeId + " lost the ownership of its data,"
+                            + " it will be restarted: " + t.getMessage());
+                }
+                setFailed();
+                dbmanager.triggerActivator(ActivatorRunRequest.TABLESPACEMANAGEMENT);
+                return;
+            }
+        }
+    }
+
     public boolean isFailed() {
         if (virtual) {
             return false;
@@ -1231,7 +1344,7 @@ public class TableSpaceManager {
     }
 
     private void startAsFollower() throws DataStorageManagerException, LogNotAvailableException {
-        if (dbmanager.getMode().equals(ServerConfiguration.PROPERTY_MODE_DISKLESSCLUSTER)) {
+        if (isDisklessCluster()) {
             // in diskless cluster mode there is no need to really 'follow' the leader
         } else {
             followerThread = new FollowerThread();
@@ -2027,6 +2140,11 @@ public class TableSpaceManager {
         if (virtual) {
             return null;
         }
+        if (disklessFollower) {
+            // only the leader writes the shared storage, see start()
+            LOGGER.log(Level.FINE, "Checkpoint for tablespace {0} skipped, follower in diskless-cluster mode", tableSpaceName);
+            return null;
+        }
 
         if (recoveryInProgress) {
             LOGGER.log(Level.INFO, "Checkpoint for tablespace {0} skipped. Recovery is still in progress", tableSpaceName);
@@ -2095,6 +2213,15 @@ public class TableSpaceManager {
                 }
 
                 _logSequenceNumber = log.getLastSequenceNumber();
+            } catch (RuntimeException err) {
+                if (pin) {
+                    // the caller gets no checkpoint, so it cannot release the pins already taken on the
+                    // tables checkpointed so far. The data storage manager outlives this tablespace
+                    // manager: a leaked pin would keep the pages and the checkpoints of the table from
+                    // being deleted until the process restarts
+                    unPinTableCheckpointsAfterFailure(checkpointsTableNameSequenceNumber, err);
+                }
+                throw err;
             } finally {
                 if (!alreadLocked) {
                     releaseWriteLock(lockStamp, "checkpoint");
@@ -2109,6 +2236,9 @@ public class TableSpaceManager {
                 }
             }
             return new TableSpaceCheckpoint(logSequenceNumber, checkpointsTableNameSequenceNumber);
+        } catch (RuntimeException err) {
+            failIfDataOwnershipLost(err);
+            throw err;
         } finally {
             long _stop = System.currentTimeMillis();
             LOGGER.log(Level.INFO, "{0} checkpoint finish {1} started ad {2}, finished at {3}, total time {4} ms",
@@ -2256,6 +2386,14 @@ public class TableSpaceManager {
 
     public boolean isLeader() {
         return leader;
+    }
+
+    /**
+     * A follower in diskless-cluster mode does not load the data of the tablespace, it only has the
+     * system tables, see {@link #start()}.
+     */
+    public boolean isDisklessFollower() {
+        return disklessFollower;
     }
 
     public Transaction getTransaction(long transactionId) {
