@@ -20,7 +20,6 @@
 
 package herddb.index.brin;
 
-import herddb.codec.RecordSerializer;
 import herddb.core.AbstractIndexManager;
 import herddb.core.AbstractTableManager;
 import herddb.core.HerdDBInternalException;
@@ -38,7 +37,6 @@ import herddb.log.LogSequenceNumber;
 import herddb.model.Index;
 import herddb.model.StatementEvaluationContext;
 import herddb.model.StatementExecutionException;
-import herddb.model.Table;
 import herddb.model.TableContext;
 import herddb.sql.SQLRecordKeyFunction;
 import herddb.storage.DataStorageManager;
@@ -46,7 +44,6 @@ import herddb.storage.DataStorageManagerException;
 import herddb.storage.IndexStatus;
 import herddb.utils.ByteArrayCursor;
 import herddb.utils.Bytes;
-import herddb.utils.DataAccessor;
 import herddb.utils.ExtendedDataOutputStream;
 import herddb.utils.SystemProperties;
 import java.io.ByteArrayOutputStream;
@@ -290,25 +287,8 @@ public class BRINIndexManager extends AbstractIndexManager {
     }
 
     @Override
-    public void rebuild() throws DataStorageManagerException {
-        long _start = System.currentTimeMillis();
-        LOGGER.log(Level.FINE, "building index {0}", index.name);
-        dataStorageManager.initIndex(tableSpaceUUID, index.uuid);
+    protected void resetForBuild() {
         data.reset();
-        Table table = tableManager.getTable();
-        AtomicLong count = new AtomicLong();
-        tableManager.scanForIndexRebuild(r -> {
-            DataAccessor values = r.getDataAccessor(table);
-            Bytes key = RecordSerializer.serializeIndexKey(values, table, table.primaryKey);
-            Bytes indexKey = RecordSerializer.serializeIndexKey(values, index, index.columnNames);
-//            LOGGER.log(Level.SEVERE, "adding " + key + " -> " + values);
-            recordInserted(key, indexKey);
-            count.incrementAndGet();
-        });
-        long _stop = System.currentTimeMillis();
-        if (count.intValue() > 0) {
-            LOGGER.log(Level.INFO, "building index {0} took {1}, scanned {2} records", new Object[]{index.name, (_stop - _start) + " ms", count});
-        }
     }
 
     @Override

@@ -33,7 +33,6 @@ import herddb.codec.RecordSerializer;
 import herddb.core.HerdDBInternalException;
 import herddb.core.RunningStatementInfo;
 import herddb.core.RunningStatementsStats;
-import herddb.core.TableManager;
 import herddb.core.TableSpaceManager;
 import herddb.core.stats.ConnectionsInfo;
 import herddb.log.LogSequenceNumber;
@@ -363,10 +362,9 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
                             Bytes.from_array(value))));
 
             LOGGER.log(Level.INFO, "Received {0} records for restore of table {1} in tableSpace {2}", new Object[]{records.size(), table, tableSpace});
-            TableManager tableManager = (TableManager) server.getManager()
+            server.getManager()
                     .getTableSpaceManager(tableSpace)
-                    .getTableManager(table);
-            tableManager.writeFromDump(records);
+                    .restoreTableData(table, records);
             long _stop = System.currentTimeMillis();
             LOGGER.log(Level.INFO, "Time restore {0} records: data {1} ms", new Object[]{records.size(), _stop - _start});
             ByteBuf res = PduCodec.AckResponse.write(message.messageId);

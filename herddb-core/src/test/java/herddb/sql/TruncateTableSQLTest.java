@@ -111,8 +111,9 @@ public class TruncateTableSQLTest {
                 execute(manager, "TRUNCATE TABLE tblspace1.tsql", Collections.emptyList(), TransactionContext.NO_TRANSACTION);
                 fail();
             } catch (StatementExecutionException ok) {
+                // refused before the TRUNCATE reaches the log, so the error is not wrapped in a storage error
                 assertEquals("TRUNCATE TABLE cannot be executed table tblspace1.tsql: at least one transaction is pending on it",
-                        ok.getCause().getMessage());
+                        ok.getMessage());
             }
             TestUtils.commitTransaction(manager, "tblspace1", txId);
 
