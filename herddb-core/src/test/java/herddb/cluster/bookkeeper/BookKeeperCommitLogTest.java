@@ -28,6 +28,7 @@ import static org.junit.Assert.assertTrue;
 import herddb.cluster.BookkeeperCommitLog;
 import herddb.cluster.BookkeeperCommitLogManager;
 import herddb.cluster.ZookeeperMetadataStorageManager;
+import herddb.log.CommitLog;
 import herddb.log.CommitLogResult;
 import herddb.log.LogEntry;
 import herddb.log.LogEntryFactory;
@@ -487,6 +488,73 @@ public class BookKeeperCommitLogTest {
                 }
             }
 
+        }
+    }
+
+    /**
+     * A follower that reaches the end of a closed ledger while the next ledger already holds more entries
+     * than the one it has just read must start the next ledger from its first entry, not from the offset it
+     * had reached in the previous ledger.
+     */
+    @Test
+    public void testLaggingFollowerReadsEveryEntryOfTheNextLedger() throws Exception {
+        final String tableSpaceUUID = UUID.randomUUID().toString();
+        final String name = TableSpace.DEFAULT;
+        final String nodeid = "nodeid";
+        ServerConfiguration serverConfiguration = newServerConfigurationWithAutoPort();
+        try (ZookeeperMetadataStorageManager man = new ZookeeperMetadataStorageManager(testEnv.getAddress(),
+                testEnv.getTimeout(), testEnv.getPath());
+                BookkeeperCommitLogManager logManager = new BookkeeperCommitLogManager(man, serverConfiguration, NullStatsLogger.INSTANCE)) {
+            // every ledger switch in this test must be the one it makes on purpose
+            logManager.setMaxLedgerSizeBytes(Long.MAX_VALUE);
+            man.start();
+            logManager.start();
+
+            List<LogSequenceNumber> written = new ArrayList<>();
+            try (BookkeeperCommitLog writer = logManager.createCommitLog(tableSpaceUUID, name, nodeid);) {
+                writer.startWriting(1);
+                for (int i = 0; i < 3; i++) {
+                    written.add(writer.log(LogEntryFactory.beginTransaction(i + 1), true).getLogSequenceNumber());
+                }
+            }
+            try (BookkeeperCommitLog writer = logManager.createCommitLog(tableSpaceUUID, name, nodeid);) {
+                // a new writer, as after a change of leader, opens a new ledger and writes in it many more
+                // entries than the previous ledger holds
+                writer.recovery(LogSequenceNumber.START_OF_TIME, (a, b) -> {}, true);
+                writer.startWriting(1);
+                for (int i = 0; i < 20; i++) {
+                    written.add(writer.log(LogEntryFactory.beginTransaction(i + 100), true).getLogSequenceNumber());
+                }
+                // a trailing write, so that the last entry the test waits for is covered by the
+                // last-add-confirmed the readers see
+                writer.log(LogEntryFactory.beginTransaction(1000), true).getLogSequenceNumber();
+                assertEquals(2, written.stream().map(lsn -> lsn.ledgerId).distinct().count());
+
+                // the follower starts only now, so both ledgers are already written when it reads the first entry
+                List<LogSequenceNumber> received = new ArrayList<>();
+                try (BookkeeperCommitLog follower = logManager.createCommitLog(tableSpaceUUID, name, nodeid);
+                        CommitLog.FollowerContext context = follower.startFollowing(LogSequenceNumber.START_OF_TIME)) {
+                    TestUtils.waitForCondition(() -> {
+                        LogSequenceNumber last = received.isEmpty()
+                                ? LogSequenceNumber.START_OF_TIME
+                                : received.get(received.size() - 1);
+                        follower.followTheLeader(last, (lsn, entry) -> {
+                            if (!received.isEmpty()) {
+                                LogSequenceNumber previous = received.get(received.size() - 1);
+                                assertTrue("entry " + lsn + " received after " + previous, lsn.after(previous));
+                                if (lsn.ledgerId == previous.ledgerId) {
+                                    assertEquals("gap after " + previous, previous.offset + 1, lsn.offset);
+                                } else {
+                                    assertEquals("ledger " + lsn.ledgerId + " not read from its first entry", 0, lsn.offset);
+                                }
+                            }
+                            received.add(lsn);
+                            return true;
+                        }, context);
+                        return received.containsAll(written);
+                    }, TestUtils.NOOP, 30, "the follower to receive every entry written");
+                }
+            }
         }
     }
 
