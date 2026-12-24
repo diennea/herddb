@@ -111,6 +111,7 @@ import herddb.storage.FullTableScanConsumer;
 import herddb.utils.Bytes;
 import herddb.utils.Futures;
 import herddb.utils.KeyValue;
+import herddb.utils.SystemInstrumentation;
 import herddb.utils.SystemProperties;
 import java.io.EOFException;
 import java.io.IOException;
@@ -412,6 +413,10 @@ public class TableSpaceManager {
                 } catch (FullRecoveryNeededException fullRecoveryNeeded) {
                     // a restore marker met by the leader never gets here: replayLog refuses to boot the tablespace
                     // instead, because the leader is the one node that has nowhere to download the data from
+                    LogSequenceNumber openRestore = restoreFromSnapshot;
+                    if (openRestore != null) {
+                        throw restoreInProgressOnTheLeader(openRestore, fullRecoveryNeeded);
+                    }
                     LOGGER.log(Level.SEVERE, nodeId + " full recovery of data is needed for tableSpace " + tableSpaceName, fullRecoveryNeeded);
                     try {
                         downloadTableSpaceData();
@@ -503,6 +508,30 @@ public class TableSpaceManager {
                 + " again", tableSpaceName, cause);
     }
 
+    /**
+     * Refuses, for now, to boot a tablespace this node has to download from the leader while the leader is restoring
+     * a snapshot into it.
+     * <p>
+     * The log says that a restore was opened and does not say that it was closed, so the content this node would
+     * download is a fragment of the snapshot, and the leader refuses to hand out a dump of a tablespace in that state
+     * anyway. A download starts by erasing the local content, so trying it now would leave this node with nothing at
+     * all and make it try again and again, taking the lock of the tablespace on the leader every time. Nothing is
+     * wrong with this node: the boot is refused, the local content is left as it is, and the boot is tried again
+     * later, which downloads the restored content once the marker that closes the restore is on the log.
+     * </p>
+     */
+    private TableSpaceCannotBeServedHereException restoreInProgressOnTheLeader(
+            LogSequenceNumber openRestore, FullRecoveryNeededException cause
+    ) {
+        return new TableSpaceCannotBeServedHereException("Tablespace " + tableSpaceName + " cannot be booted on node "
+                + nodeId + " yet: its content has to be downloaded from the leader, and the log holds the marker of a"
+                + " restore from a snapshot opened at " + openRestore + " that has not been closed. The restore in"
+                + " progress on the leader is replacing the content of the tablespace, so this node keeps what it"
+                + " holds and downloads the content once the restore is over", tableSpaceName,
+                "a restore is in progress on the leader, and the content of the tablespace can be downloaded from it"
+                + " only once the restore is over", cause);
+    }
+
     void recoverForLeadership() throws DataStorageManagerException, LogNotAvailableException {
         if (recoveryInProgress) {
             throw new HerdDBInternalException("Cannot run recovery twice");
@@ -519,19 +548,34 @@ public class TableSpaceManager {
     }
 
     void apply(CommitLogResult position, LogEntry entry, boolean recovery) throws DataStorageManagerException, DDLException {
-        apply(position, entry, recovery, false);
+        apply(position, entry, recovery, EntrySource.LOG);
+    }
+
+    /**
+     * Where an entry handed to {@link #apply} comes from. Entries from both sources can be replays, so this is not
+     * the same question as {@code recovery}: it is asked because what an entry that cannot be applied means, and
+     * what can be done about it, is not the same for the two.
+     */
+    private enum EntrySource {
+        /**
+         * The commit log of this tablespace: an entry written here, replayed at boot, or read from the leader by a
+         * follower.
+         */
+        LOG,
+        /**
+         * The tail of the log of the system a dump was taken on, which a restore streams into this tablespace
+         * together with the dump.
+         */
+        RESTORED_DUMP
     }
 
     /**
      * @param recovery whether the entry is being replayed rather than produced by something happening now. Table
      * managers use it to skip what they already hold
-     * @param fromRestoredDump whether the entry comes from the tail of the log a restore is streaming into this
-     * tablespace, instead of from the log of this tablespace. Both are replays, so both pass {@code recovery}, and
-     * they are told apart here because what an entry that cannot be applied means, and what can be done about it,
-     * is not the same on the two paths
+     * @param source where the entry comes from
      */
     private void apply(
-            CommitLogResult position, LogEntry entry, boolean recovery, boolean fromRestoredDump
+            CommitLogResult position, LogEntry entry, boolean recovery, EntrySource source
     ) throws DataStorageManagerException, DDLException {
         if (!position.deferred || position.sync) {
             // this will wait for the write to be acknowledged by the log
@@ -657,14 +701,14 @@ public class TableSpaceManager {
             break;
             case LogEntryType.CREATE_INDEX: {
                 Index index = Index.deserialize(entry.value.to_array());
+                AbstractTableManager tableManager = tables.get(index.table);
+                if (tableManager == null) {
+                    throw entryForAMissingTable(position, entry, index.table, recovery, source);
+                }
                 if (entry.transactionId > 0) {
                     long id = entry.transactionId;
                     Transaction transaction = transactions.get(id);
                     transaction.registerNewIndex(index, position);
-                }
-                AbstractTableManager tableManager = tables.get(index.table);
-                if (tableManager == null) {
-                    throw new RuntimeException("table " + index.table + " does not exists");
                 }
                 bootIndex(index, tableManager, true, entry.transactionId, true, false);
                 if (entry.transactionId <= 0) {
@@ -715,6 +759,10 @@ public class TableSpaceManager {
             break;
             case LogEntryType.ALTER_TABLE: {
                 Table table = Table.deserialize(entry.value.to_array());
+                // the table is looked up by its uuid, as alterTable does: the entry can rename it
+                if (tables.values().stream().noneMatch(manager -> manager.getTable().uuid.equals(table.uuid))) {
+                    throw entryForAMissingTable(position, entry, table.name, recovery, source);
+                }
                 alterTable(table, null);
                 writeTablesOnDataStorageManager(position, false);
             }
@@ -785,44 +833,53 @@ public class TableSpaceManager {
                 && entry.type != LogEntryType.TABLE_CONSISTENCY_CHECK) {
             AbstractTableManager tableManager = tables.get(entry.tableName);
             if (tableManager == null) {
-                // An entry that changes a table this node does not have. Which entries can be in that position, and
-                // what can be done about it, depends entirely on where the entry came from, so the three cases are
-                // reported as three different things. What they have in common is that none of them may go on and
-                // dereference the missing table manager: a NullPointerException here reaches no handler that knows
-                // what it is about, and on the restore path it reaches no handler at all, leaving the client of the
-                // restore waiting for a reply until its own socket timeout.
-                String message = "Tablespace " + tableSpaceName + ": log entry of type " + entry.type
-                        + " at " + describePosition(position) + " refers to table " + entry.tableName
-                        + ", which does not exist on this node";
-                if (fromRestoredDump) {
-                    // The entry comes from the log the dump carries, and the table it names is not among the tables
-                    // the dump carries either. Nothing about the local content of this node is wrong and there is
-                    // nothing to download: the dump itself does not describe a state that can be rebuilt. A table
-                    // created inside a transaction that was still open when the dump was taken is the ordinary way
-                    // of producing one, because such a table is not part of a checkpoint and is never streamed,
-                    // while the transaction that created it is.
-                    throw new DataStorageManagerException(message + ". The entry is part of the dump being"
-                            + " restored, and the dump does not carry that table: it is the dump that is"
-                            + " incomplete, and restoring it again changes nothing. Take a new backup of the"
-                            + " tablespace and restore that one");
-                }
-                if (recovery) {
-                    // The log of this tablespace does not contain the creation of the table: a tablespace created
-                    // by restoring a backup boots its tables directly from the dump, without writing any
-                    // CREATE_TABLE entry, so a node replaying that log from the beginning cannot rebuild them. The
-                    // local log alone is not enough to boot.
-                    throw new FullRecoveryNeededException(message
-                            + ", a full download of the data of the tablespace from the leader is needed");
-                }
-                // Outside recovery there is no caller able to fall back to a full download: the follower
-                // thread and the local write path can only fail. Report the problem instead of throwing a
-                // NullPointerException; the tablespace manager is then marked as failed and booted again,
-                // and it is that new boot, going through recovery, that asks for the full download.
-                throw new DataStorageManagerException(message);
+                throw entryForAMissingTable(position, entry, entry.tableName, recovery, source);
             }
             tableManager.apply(position, entry, recovery);
         }
 
+    }
+
+    /**
+     * Reports a log entry about a table this node does not have, whether the entry changes the data of that table or
+     * its definition.
+     */
+    private HerdDBInternalException entryForAMissingTable(
+            CommitLogResult position, LogEntry entry, String tableName, boolean recovery, EntrySource source
+    ) {
+        // Which entries can be in that position, and what can be done about it, depends entirely on where the entry
+        // came from, so the three cases are reported as three different things. What they have in common is that
+        // none of them may go on and dereference the missing table manager: a NullPointerException reaches no handler
+        // that knows what it is about, and on the restore path it reaches no handler at all, leaving the client of
+        // the restore waiting for a reply until its own socket timeout.
+        String message = "Tablespace " + tableSpaceName + ": log entry of type " + entry.type
+                + " at " + describePosition(position) + " refers to table " + tableName
+                + ", which does not exist on this node";
+        if (source == EntrySource.RESTORED_DUMP) {
+            // The entry comes from the log the dump carries, and the table it names is not among the tables
+            // the dump carries either. Nothing about the local content of this node is wrong and there is
+            // nothing to download: the dump itself does not describe a state that can be rebuilt. A table
+            // created inside a transaction that was still open when the dump was taken is the ordinary way
+            // of producing one, because such a table is not part of a checkpoint and is never streamed,
+            // while the transaction that created it is.
+            return new DataStorageManagerException(message + ". The entry is part of the dump being"
+                    + " restored, and the dump does not carry that table: it is the dump that is"
+                    + " incomplete, and restoring it again changes nothing. Take a new backup of the"
+                    + " tablespace and restore that one");
+        }
+        if (recovery) {
+            // The log of this tablespace does not contain the creation of the table: a tablespace created
+            // by restoring a backup boots its tables directly from the dump, without writing any
+            // CREATE_TABLE entry, so a node replaying that log from the beginning cannot rebuild them. The
+            // local log alone is not enough to boot.
+            return new FullRecoveryNeededException(message
+                    + ", a full download of the data of the tablespace from the leader is needed");
+        }
+        // Outside recovery there is no caller able to fall back to a full download: the follower
+        // thread and the local write path can only fail. Report the problem instead of throwing a
+        // NullPointerException; the tablespace manager is then marked as failed and booted again,
+        // and it is that new boot, going through recovery, that asks for the full download.
+        return new DataStorageManagerException(message);
     }
 
     /**
@@ -886,9 +943,13 @@ public class TableSpaceManager {
             // starting from a higher position, would not meet the marker again and would find nothing wrong.
             restoreMarkerMetWhileBooting = markerPosition;
             if (started) {
-                // the restore writes nothing to the log between the two markers, so there is nothing left to replay
-                // and nothing to skip: this node boots with the content it holds and downloads the new one as soon
-                // as the marker that closes the restore reaches it
+                // Nothing that changes the content of the tablespace is written to the log between the two
+                // markers: the restore itself writes nothing there, and while it is open the leader refuses the
+                // statements and the transactions of its clients and rolls back no abandoned transaction. So this
+                // node boots with the content it holds and downloads the new one as soon as the marker that closes
+                // the restore reaches it. What can still turn up in between, the no-op entries a leader writes when
+                // it is idle or what a statement that was already on its way when the restore opened wrote, is
+                // replayed like any other entry
                 LOGGER.log(Level.WARNING, "Tablespace {0} at {1}: {2}. The log ends inside the restore: the content"
                         + " of the tablespace is being replaced and this node does not hold the result yet",
                         new Object[]{tableSpaceName, markerPosition, restore});
@@ -901,10 +962,10 @@ public class TableSpaceManager {
         if (started || isLeader()) {
             // Either this node is the one running the restore and it is writing the marker for the other nodes, or it
             // is a follower that has just been told that the content of the tablespace is about to be replaced. The
-            // follower has nothing to do yet: the restore writes nothing to the log until it is over, and it is the
-            // marker that closes it that says the new content exists and can be downloaded. All that matters until
-            // then is that no checkpoint records the content this node holds as the state of the tablespace, and
-            // recording the open restore above has already taken care of that.
+            // follower has nothing to do yet: neither the restore nor the clients of the leader write anything to the
+            // log until it is over, and it is the marker that closes it that says the new content exists and can be
+            // downloaded. All that matters until then is that no checkpoint records the content this node holds as
+            // the state of the tablespace, and recording the open restore above has already taken care of that.
             LOGGER.log(Level.INFO, "Tablespace {0} at {1}: {2}",
                     new Object[]{tableSpaceName, markerPosition, restore});
             return;
@@ -962,6 +1023,11 @@ public class TableSpaceManager {
             ScanStatement statement, StatementEvaluationContext context,
             TransactionContext transactionContext, boolean lockRequired, boolean forWrite
     ) throws StatementExecutionException {
+        StatementExecutionException restoreIsOpen = refuseWhileARestoreIsOpen();
+        if (restoreIsOpen != null
+                && !isAPlainReadOfASystemTable(statement, context, transactionContext, lockRequired, forWrite)) {
+            throw restoreIsOpen;
+        }
         boolean rollbackOnError = false;
         if (transactionContext.transactionId == TransactionContext.AUTOTRANSACTION_ID
                 && (lockRequired || forWrite || context.isForceAcquireWriteLock() || context.isForceRetainReadLock())) {
@@ -1244,6 +1310,14 @@ public class TableSpaceManager {
         if (!leader) {
             return;
         }
+        if (restoreFromSnapshot != null) {
+            // The transactions this tablespace holds while a restore is open are the ones the dump carries, and the
+            // restore is going to replace them anyway. Rolling one of them back would write a ROLLBACK to the log, in
+            // between the markers of the restore, for a transaction that was never begun on that log, which no
+            // replica can apply. A restore of a large snapshot easily lasts longer than the timeout, and nobody is
+            // working on the transactions of the dump in the meantime.
+            return;
+        }
         long now = System.currentTimeMillis();
         long timeout = dbmanager.getAbandonedTransactionsTimeout();
         if (timeout <= 0) {
@@ -1291,7 +1365,7 @@ public class TableSpaceManager {
                 // log of this tablespace: a dump that does not describe its own content cannot be answered with a
                 // download, so the two are told apart
                 apply(new CommitLogResult(ld.logSequenceNumber, false, false),
-                        LogEntry.deserialize(ld.entryData), true, true);
+                        LogEntry.deserialize(ld.entryData), true, EntrySource.RESTORED_DUMP);
             }
         } finally {
             releaseWriteLock(lockStamp, "restoreRawDumpedEntryLogs");
@@ -1381,13 +1455,17 @@ public class TableSpaceManager {
      * marker, which is what keeps the fragment from ever being served as the content of the tablespace. Nothing stays
      * inhibited behind: the state lives and dies with this tablespace manager, which is being thrown away.
      * </p>
+     * <p>
+     * The tablespace stays out of service until somebody drops it: a restore is only accepted by an empty tablespace,
+     * and this one holds the fragment, so the restore can be run again only after a DROP TABLESPACE.
+     * </p>
      *
      * @param reason what made us conclude that the restore will never be completed, for the logs
      */
     public void abortRestore(String reason) {
         LOGGER.log(Level.SEVERE, "Restore of tablespace {0} on node {1} has been abandoned: {2}."
                 + " The tablespace holds only a fragment of the snapshot and it is taken out of service: it does not"
-                + " serve that fragment to anybody, and the restore can be run again",
+                + " serve that fragment to anybody. Drop it with DROP TABLESPACE before running the restore again",
                 new Object[]{tableSpaceName, nodeId, reason});
         restoreDrivenByThisNode = false;
         setFailed();
@@ -1858,6 +1936,10 @@ public class TableSpaceManager {
             Statement statement, StatementEvaluationContext context,
             TransactionContext transactionContext
     ) throws StatementExecutionException {
+        StatementExecutionException restoreIsOpen = refuseWhileARestoreIsOpen();
+        if (restoreIsOpen != null) {
+            return Futures.exception(restoreIsOpen);
+        }
 
         if (transactionContext.transactionId == TransactionContext.AUTOTRANSACTION_ID
                 && statement.supportsTransactionAutoCreate() // Do not autostart transaction on alter table statements
@@ -1898,6 +1980,54 @@ public class TableSpaceManager {
         } else {
             return executeStatementAsyncInternal(statement, context, transactionContext, false);
         }
+    }
+
+    /**
+     * Refuses the statements and the transactions of clients while this node is restoring a snapshot into this
+     * tablespace.
+     * <p>
+     * The tablespace holds a fragment of the snapshot, so whatever a client reads from it is not the content of the
+     * tablespace, and whatever a client writes to it goes to the log in between the two markers of the restore, where
+     * no reader of the log expects anything: a replica applying it would meet tables it does not hold, and a write
+     * that touches a restored table would be applied on top of a content the restore is about to complete. The steps
+     * of the restore itself do not come through here, they reach the tables and the transactions of the tablespace
+     * directly.
+     * </p>
+     * <p>
+     * A follower is not refused anything here: it does not accept writes in the first place, and the restore it may be
+     * watching is somebody else's.
+     * </p>
+     * <p>
+     * A plain read of a system table is let through by {@link #scan}: it describes the state of the tablespace rather
+     * than its content, writes nothing to the log, and is what the CLI, the web console and a client waiting for the
+     * tablespace ask for.
+     * </p>
+     *
+     * @return the refusal, or {@code null} if there is nothing to refuse
+     */
+    private StatementExecutionException refuseWhileARestoreIsOpen() {
+        LogSequenceNumber openRestore = restoreFromSnapshot;
+        if (openRestore == null || !leader) {
+            return null;
+        }
+        return new StatementExecutionException("Tablespace " + tableSpaceName + " on node " + nodeId + " is being"
+                + " restored from a snapshot, opened at " + openRestore + ": it accepts no statements and no"
+                + " transactions until the restore is over");
+    }
+
+    /**
+     * Whether a scan reads a system table and nothing else: no transaction, no lock, nothing written to the log.
+     */
+    private boolean isAPlainReadOfASystemTable(
+            ScanStatement statement, StatementEvaluationContext context, TransactionContext transactionContext,
+            boolean lockRequired, boolean forWrite
+    ) {
+        if (transactionContext.transactionId > 0 || lockRequired || forWrite
+                || context.isForceAcquireWriteLock() || context.isForceRetainReadLock()) {
+            return false;
+        }
+        AbstractTableManager tableManager = tables.get(statement.getTable());
+        return tableManager != null && tableManager.isSystemTable();
     }
 
     private CompletableFuture<StatementExecutionResult> executeStatementAsyncInternal(
@@ -2733,6 +2863,7 @@ public class TableSpaceManager {
 
             long lockStamp = 0;
             if (!alreadLocked) {
+                SystemInstrumentation.instrumentationPoint("checkpointBeforeWriteLock", this);
                 lockStamp = acquireWriteLock("checkpoint");
             }
             try {
@@ -2743,6 +2874,16 @@ public class TableSpaceManager {
                     // exactly like the one that check exists to prevent: the position read below is the position of
                     // the marker itself.
                     skipCheckpointBecauseOfRestore(openRestore);
+                    return null;
+                }
+                if (isFailed()) {
+                    // Asked again for the same reason. A follower applies the marker that closes a restore under the
+                    // read lock, and applying it first closes the restore and then fails this tablespace manager. A
+                    // checkpoint that ran the checks above in between, and then waited here for the follower to
+                    // release the lock, would find the restore closed and the manager failed, and without this check
+                    // it would record the obsolete content this node holds at a position above the markers.
+                    LOGGER.log(Level.INFO, "Checkpoint for tablespace {0} skipped. The tablespace manager is failed"
+                            + " and it is going to be booted again", tableSpaceName);
                     return null;
                 }
                 logSequenceNumber = log.getLastSequenceNumber();

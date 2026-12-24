@@ -172,35 +172,18 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
     private final ExecutorService followersThreadPool;
 
     /**
-     * How long the first retry of a tablespace this node refused to serve, or of a leadership this node could not
-     * take, waits. It is the cadence of the activator itself, so the attempt that follows a refusal by one pass is
-     * made exactly as it used to be: it is the one most likely to find that something has changed.
-     */
-    private static final long REFUSAL_FIRST_RETRY_DELAY = 1000L;
-
-    /**
-     * The longest a refusal that keeps repeating pushes the next attempt to. Every attempt reads the part of the
-     * commit log of the tablespace that follows the last checkpoint of this node, which is worth doing only as long as
-     * the answer can change, and none of the repairs that change it are ever waited out: they all change either the
-     * metadata of the tablespace or the state of this node, and both drop the wait at once.
-     */
-    private static final long REFUSAL_MAX_RETRY_DELAY = 60_000L;
-
-    /**
      * Paces the boots of the tablespaces this node cannot serve, keyed by the uuid of the tablespace. A tablespace
      * whose content is not here is not going to be bootable on the next pass of the activator either, and every
      * attempt at it reads the tail of the commit log of the tablespace in full.
      */
-    private final PacedRetries refusedTableSpaceBoots =
-            new PacedRetries(REFUSAL_FIRST_RETRY_DELAY, REFUSAL_MAX_RETRY_DELAY);
+    private final PacedRetries refusedTableSpaceBoots;
 
     /**
      * Paces the question of whether this node could take the leadership of a tablespace whose leader has gone silent,
      * keyed by the uuid of the tablespace. It is asked on every pass for as long as the leader stays silent, and
      * answering it reads the tail of the commit log of the tablespace in full.
      */
-    private final PacedRetries refusedLeadershipTakeovers =
-            new PacedRetries(REFUSAL_FIRST_RETRY_DELAY, REFUSAL_MAX_RETRY_DELAY);
+    private final PacedRetries refusedLeadershipTakeovers;
 
     public DBManager(
             String nodeId, MetadataStorageManager metadataStorageManager, DataStorageManager dataStorageManager,
@@ -217,6 +200,12 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
     ) {
         this.serverConfiguration = configuration;
         this.mode = serverConfiguration.getString(ServerConfiguration.PROPERTY_MODE, ServerConfiguration.PROPERTY_MODE_STANDALONE);
+        long refusalFirstRetryDelay = configuration.getLong(ServerConfiguration.PROPERTY_REFUSAL_FIRST_RETRY_DELAY,
+                ServerConfiguration.PROPERTY_REFUSAL_FIRST_RETRY_DELAY_DEFAULT);
+        long refusalMaxRetryDelay = configuration.getLong(ServerConfiguration.PROPERTY_REFUSAL_MAX_RETRY_DELAY,
+                ServerConfiguration.PROPERTY_REFUSAL_MAX_RETRY_DELAY_DEFAULT);
+        this.refusedTableSpaceBoots = new PacedRetries(refusalFirstRetryDelay, refusalMaxRetryDelay);
+        this.refusedLeadershipTakeovers = new PacedRetries(refusalFirstRetryDelay, refusalMaxRetryDelay);
         this.tmpDirectory = tmpDirectory;
         int asyncWorkerThreads = configuration.getInt(ServerConfiguration.PROPERTY_ASYNC_WORKER_THREADS,
                 ServerConfiguration.PROPERTY_ASYNC_WORKER_THREADS_DEFAULT);
@@ -680,7 +669,7 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
                 if (serverConfiguration.getBoolean(ServerConfiguration.PROPERTY_JMX_ENABLE, ServerConfiguration.PROPERTY_JMX_ENABLE_DEFAULT)) {
                     JMXUtils.registerTableSpaceManagerStatsMXBean(tableSpaceName, manager.getStats());
                 }
-            } catch (TableSpaceCannotBeLedHereException contentIsNotHere) {
+            } catch (TableSpaceCannotBeServedHereException contentIsNotHere) {
                 tablesSpaces.remove(tableSpaceName);
                 closeAfterFailedBoot(manager, tableSpaceName, contentIsNotHere);
                 reportRefusedTableSpace(tableSpaceName, bootAttempt, contentIsNotHere);
@@ -763,7 +752,7 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
      * </p>
      */
     private void reportRefusedTableSpace(
-            String tableSpaceName, PacedRetries.Attempt bootAttempt, TableSpaceCannotBeLedHereException contentIsNotHere
+            String tableSpaceName, PacedRetries.Attempt bootAttempt, TableSpaceCannotBeServedHereException contentIsNotHere
     ) {
         if (bootAttempt.reportInFull()) {
             LOGGER.log(Level.SEVERE, "Tablespace " + tableSpaceName + " cannot be served on node " + nodeId
@@ -771,11 +760,8 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
                     + bootAttempt.retryIn() + " ms", contentIsNotHere);
         } else {
             LOGGER.log(Level.WARNING, "Tablespace " + tableSpaceName + " is still not served on node " + nodeId
-                    + ": the content of the tablespace is not here and this node, as its leader, has nobody to"
-                    + " download it from. The tablespace is booted again in " + bootAttempt.retryIn() + " ms."
-                    + " Either give the leadership to a node that holds the content, with ALTER TABLESPACE '"
-                    + tableSpaceName + "','leader:<node>', or, if no node holds it any more, throw the tablespace"
-                    + " away with DROP TABLESPACE '" + tableSpaceName + "' and run the restore again");
+                    + ": " + contentIsNotHere.getReasonInBrief() + ". The tablespace is booted again in "
+                    + bootAttempt.retryIn() + " ms");
         }
     }
 
@@ -1606,12 +1592,13 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
                 currentTableSpaceMetadata.put(tableSpaceMetadata.uuid, tableSpaceMetadata);
                 try {
                     handleTableSpace(tableSpaceMetadata);
-                } catch (TableSpaceCannotBeLedHereException contentIsNotHere) {
+                } catch (TableSpaceCannotBeServedHereException contentIsNotHere) {
                     // This node stays up. Stopping the process is meant for a tablespace whose state is unknown and
-                    // that a restart may well find healthy; this one is known, permanent and repairable only by an
-                    // operator, and both repairs are commands that need a node alive to receive them. A node that
-                    // stopped itself here would stop again at every start, taking down every other tablespace it
-                    // serves and leaving nobody to give the command to.
+                    // that a restart may well find healthy; this one is known and a restart does not change it. It
+                    // is either repairable only by an operator, with commands that need a node alive to receive
+                    // them, or waiting for something that happens on another node, a restore the leader is running.
+                    // A node that stopped itself here would stop again at every start, taking down every other
+                    // tablespace it serves and leaving nobody to give the command to.
                     // It is already reported, by the boot that refused it and that decides how much of the story is
                     // worth telling this time: the refusal repeats for as long as nobody repairs the tablespace.
                 } catch (Exception err) {

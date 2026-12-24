@@ -192,6 +192,27 @@ public final class ServerConfiguration {
     public static final long PROPERTY_RESTORE_MAX_INACTIVITY_TIME_DEFAULT = 1000L * 60 * 15; // 15 min, use 0 to disable
 
     /**
+     * How long the first retry of a tablespace a node refused to serve, or of a leadership a node could not take,
+     * waits. Every refusal that follows doubles the wait, up to {@link #PROPERTY_REFUSAL_MAX_RETRY_DELAY}.
+     * <p>
+     * The default is the cadence of the activator itself, so the attempt that follows a refusal by one pass is made
+     * as it would be without any pacing: it is the one most likely to find that something has changed.
+     * </p>
+     */
+    public static final String PROPERTY_REFUSAL_FIRST_RETRY_DELAY = "server.refusal.first.retry.delay";
+    public static final long PROPERTY_REFUSAL_FIRST_RETRY_DELAY_DEFAULT = 1000L;
+
+    /**
+     * The longest wait a refusal that keeps repeating pushes the next attempt to. Every attempt reads the part of the
+     * commit log of the tablespace that follows the last checkpoint of the node, which is worth doing only as long as
+     * the answer can change. None of the repairs an operator makes is waited out: they all change either the metadata
+     * of the tablespace or the state of the node, and both drop the wait at once. What is waited out is a refusal that
+     * ends on its own, the end of a restore that is running on the leader of the tablespace being one.
+     */
+    public static final String PROPERTY_REFUSAL_MAX_RETRY_DELAY = "server.refusal.max.retry.delay";
+    public static final long PROPERTY_REFUSAL_MAX_RETRY_DELAY_DEFAULT = 60_000L;
+
+    /**
      * Maximum dirty bytes percentage at which a pages will be considered for
      * rebuild during a checkpoint. This value must be between 0 and 1.0. By
      * default, the value is 0.25.

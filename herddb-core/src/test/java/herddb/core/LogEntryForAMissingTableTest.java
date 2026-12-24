@@ -31,11 +31,13 @@ import herddb.log.LogEntryFactory;
 import herddb.log.LogNotAvailableException;
 import herddb.log.LogSequenceNumber;
 import herddb.model.ColumnTypes;
+import herddb.model.Index;
 import herddb.model.Table;
 import herddb.model.TableSpace;
 import herddb.server.Server;
 import herddb.storage.DataStorageManagerException;
 import herddb.utils.Bytes;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
 import org.junit.Rule;
@@ -139,14 +141,91 @@ public class LogEntryForAMissingTableTest {
         }
     }
 
-    private static LogEntry entryForTheMissingTable() {
-        Table table = Table
+    /**
+     * The definition of a table is changed through the log as much as its data, and a log that does not hold the
+     * creation of a table, which is the log of a tablespace restored from a backup without the markers of the restore,
+     * can hold the creation of an index on it or a change of its schema just as well as a change of its rows. A node
+     * replaying that log has to ask for the content of the tablespace in the same way for all of them, rather than
+     * failing the boot on an error nobody handles.
+     */
+    @Test
+    public void testDefinitionChangeOfAMissingTableDuringRecoveryAsksForAFullDownload() throws Exception {
+        try (Server server = new Server(newServerConfigurationWithAutoPort(folder.newFolder().toPath()))) {
+            server.start();
+            server.waitForStandaloneBoot();
+
+            TableSpaceManager tableSpaceManager = server.getManager().getTableSpaceManager(TableSpace.DEFAULT);
+            CommitLogResult position = new CommitLogResult(new LogSequenceNumber(7, 42), false, true);
+            for (LogEntry entry : Arrays.asList(createIndexOnTheMissingTable(), alterTheMissingTable())) {
+                try {
+                    tableSpaceManager.apply(position, entry, true);
+                    fail("a log entry of type " + entry.type + " about a table this node does not have was applied");
+                } catch (FullRecoveryNeededException expected) {
+                    assertTrue("the failure does not name the table that is missing: " + expected,
+                            String.valueOf(expected.getMessage()).contains(MISSING_TABLE_NAME));
+                }
+            }
+        }
+    }
+
+    /**
+     * The same entries, carried by the dump being restored, are a dump that does not describe its own content, as
+     * for a change of the rows of that table.
+     */
+    @Test
+    public void testDefinitionChangeOfAMissingTableInARestoredDumpIsNotBlamedOnTheLocalData() throws Exception {
+        try (Server server = new Server(newServerConfigurationWithAutoPort(folder.newFolder().toPath()))) {
+            server.start();
+            server.waitForStandaloneBoot();
+
+            TableSpaceManager tableSpaceManager = server.getManager().getTableSpaceManager(TableSpace.DEFAULT);
+            for (LogEntry entry : Arrays.asList(createIndexOnTheMissingTable(), alterTheMissingTable())) {
+                DumpedLogEntry dumped = new DumpedLogEntry(new LogSequenceNumber(7, 42), entry.serialize());
+                try {
+                    tableSpaceManager.restoreRawDumpedEntryLogs(Collections.singletonList(dumped));
+                    fail("an entry of the dump of type " + entry.type + " about a table the dump does not carry was"
+                            + " applied");
+                } catch (FullRecoveryNeededException wrongAdvice) {
+                    fail("an entry of the dump about a table the dump does not carry was reported as local data that"
+                            + " has to be downloaded from the leader: " + wrongAdvice.getMessage());
+                } catch (DataStorageManagerException expected) {
+                    assertTrue("the failure does not say that it is the dump that is incomplete: " + expected,
+                            String.valueOf(expected.getMessage()).contains("dump"));
+                }
+            }
+        }
+    }
+
+    private static Table theMissingTable() {
+        return Table
                 .builder()
                 .tablespace(TableSpace.DEFAULT)
                 .name(MISSING_TABLE_NAME)
                 .column("c", ColumnTypes.INTEGER)
                 .primaryKey("c")
                 .build();
-        return LogEntryFactory.delete(table, Bytes.from_int(1), null);
+    }
+
+    private static LogEntry entryForTheMissingTable() {
+        return LogEntryFactory.delete(theMissingTable(), Bytes.from_int(1), null);
+    }
+
+    private static LogEntry createIndexOnTheMissingTable() {
+        Index index = Index
+                .builder()
+                .onTable(theMissingTable())
+                .name("ix_" + MISSING_TABLE_NAME)
+                .column("c", ColumnTypes.INTEGER)
+                .build();
+        return LogEntryFactory.createIndex(index, null);
+    }
+
+    private static LogEntry alterTheMissingTable() {
+        Table altered = Table
+                .builder()
+                .cloning(theMissingTable())
+                .column("d", ColumnTypes.INTEGER)
+                .build();
+        return LogEntryFactory.alterTable(altered, null);
     }
 }

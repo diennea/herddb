@@ -26,6 +26,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import herddb.backup.BackupFileConstants;
@@ -39,6 +40,7 @@ import herddb.client.HDBException;
 import herddb.client.TableSpaceDumpReceiver;
 import herddb.client.TableSpaceRestoreSource;
 import herddb.codec.RecordSerializer;
+import herddb.core.ActivatorRunRequest;
 import herddb.core.DBManager;
 import herddb.core.HerdDBInternalException;
 import herddb.core.TableSpaceManager;
@@ -60,6 +62,7 @@ import herddb.mem.MemoryMetadataStorageManager;
 import herddb.metadata.MetadataStorageManager;
 import herddb.model.ColumnTypes;
 import herddb.model.DataScanner;
+import herddb.model.NodeMetadata;
 import herddb.model.StatementEvaluationContext;
 import herddb.model.StatementExecutionException;
 import herddb.model.Table;
@@ -69,11 +72,13 @@ import herddb.model.commands.CreateTableSpaceStatement;
 import herddb.model.commands.CreateTableStatement;
 import herddb.model.commands.DropTableStatement;
 import herddb.model.commands.InsertStatement;
+import herddb.network.netty.NetworkUtils;
 import herddb.server.Server;
 import herddb.server.ServerConfiguration;
 import herddb.server.StaticClientSideMetadataProvider;
 import herddb.storage.DataStorageManager;
 import herddb.storage.DataStorageManagerException;
+import herddb.utils.Bytes;
 import herddb.utils.ExtendedDataOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -177,9 +182,10 @@ public class RestoreFromSnapshotMarkerTest {
 
     /**
      * How long a node that must not take a tablespace over is watched: the time the leader has to stay silent for
-     * before the takeover is even considered, and then room for several passes of the activator.
+     * before the takeover is even considered, and then room for many passes of the activator, which these tests make
+     * pass continuously.
      */
-    private static final int TIME_GIVEN_TO_THE_TAKEOVER = (int) LEADER_INACTIVITY_TIMEOUT + 15000;
+    private static final int TIME_GIVEN_TO_THE_TAKEOVER = (int) LEADER_INACTIVITY_TIMEOUT + 3000;
 
     /**
      * Uuid of the tablespace of the checks that ask the promotion guard directly, where the metadata is built by
@@ -224,34 +230,54 @@ public class RestoreFromSnapshotMarkerTest {
     private static final int DUMP_FAILURE_TIMEOUT = 30000;
 
     /**
-     * How long a tablespace that cannot be served here is watched, to see how often this node tries it again. The
-     * activator makes a pass a second, so an unpaced node boots it about that many times.
+     * How long the first retry of something this node refused waits, in the tests about how those retries are paced.
+     * It is short, so that a few seconds are enough to see several of them.
      */
-    private static final int TIME_GIVEN_TO_THE_BOOT_RETRIES = 15000;
+    private static final long REFUSAL_FIRST_RETRY_DELAY = 100;
+
+    /**
+     * The longest wait between two retries in those tests. It is long enough that, once the retries have spread out,
+     * a repair that was acted upon can be told from one that merely fell on the next attempt.
+     */
+    private static final long REFUSAL_MAX_RETRY_DELAY = 6400;
+
+    /**
+     * How often the tests about paced retries make the activator pass: far more often than the once a second it
+     * passes on its own, so that a node that does not pace its retries makes many of them in a short window.
+     */
+    private static final long ACTIVATOR_PASS_INTERVAL = 20;
+
+    /**
+     * How long a tablespace that cannot be served here is watched, to see how often this node tries it again. The
+     * activator passes every {@link #ACTIVATOR_PASS_INTERVAL} ms, so an unpaced node boots it about a hundred times.
+     */
+    private static final int TIME_GIVEN_TO_THE_BOOT_RETRIES = 3000;
 
     /**
      * How many boots of a tablespace that cannot be served here are more than that window is worth. Every one of them
-     * reads the tail of the commit log of the tablespace in full and reports the same failure.
+     * reads the tail of the commit log of the tablespace in full and reports the same failure. Paced, they are about
+     * five.
      */
-    private static final int TOO_MANY_BOOTS = 7;
+    private static final int TOO_MANY_BOOTS = 15;
 
     /**
      * How many reads of the commit log of a tablespace this node cannot take the leadership of are more than the
      * window they are counted over is worth.
      */
-    private static final int TOO_MANY_LOG_READS = 10;
+    private static final int TOO_MANY_LOG_READS = 20;
 
     /**
      * How many times a tablespace that cannot be served here is booted before the test repairs it. By then the
-     * attempts are far enough apart that the next one is several seconds away, which is what makes it possible to
-     * tell a repair that was acted upon from one that merely happened to fall on the next attempt.
+     * attempts are far enough apart that the next one is seconds away, which is what makes it possible to tell a
+     * repair that was acted upon from one that merely happened to fall on the next attempt.
      */
-    private static final int BOOTS_BEFORE_THE_REPAIR = 5;
+    private static final int BOOTS_BEFORE_THE_REPAIR = 6;
 
     /**
-     * How long an operator who has just moved the leadership of a tablespace waits for this node to act on it.
+     * How long an operator who has just moved the leadership of a tablespace waits for this node to act on it. It is
+     * well below the wait the attempts have reached by the time of the repair.
      */
-    private static final int TIME_GIVEN_TO_THE_REPAIR = 6000;
+    private static final int TIME_GIVEN_TO_THE_REPAIR = 1500;
 
     /**
      * A commit log that cannot be read at all, for a reason that has nothing to do with any restore.
@@ -866,7 +892,8 @@ public class RestoreFromSnapshotMarkerTest {
     @Test
     public void testTableSpaceThisNodeCannotServeIsNotBootedOnEveryPass() throws Exception {
         AtomicInteger boots = new AtomicInteger();
-        try (DBManager manager = nodeThatCannotServeTheRestoredTableSpace(boots)) {
+        try (DBManager manager = nodeThatCannotServeTheRestoredTableSpace(boots);
+             AutoCloseable activator = activatorPassingContinuously(manager)) {
             createTableWithRowsInTheDefaultTableSpace(manager);
             giveThisNodeTheLeadershipOfTheRestoredTableSpace(manager);
 
@@ -895,10 +922,11 @@ public class RestoreFromSnapshotMarkerTest {
     @Test
     public void testLeadershipGivenToAnotherNodeIsActedUponWithoutWaitingForTheNextBoot() throws Exception {
         AtomicInteger boots = new AtomicInteger();
-        try (DBManager manager = nodeThatCannotServeTheRestoredTableSpace(boots)) {
+        try (DBManager manager = nodeThatCannotServeTheRestoredTableSpace(boots);
+             AutoCloseable activator = activatorPassingContinuously(manager)) {
             giveThisNodeTheLeadershipOfTheRestoredTableSpace(manager);
 
-            int bootsBeforeTheRepair = waitForCount(boots, BOOTS_BEFORE_THE_REPAIR, TIME_GIVEN_TO_THE_BOOT_RETRIES);
+            int bootsBeforeTheRepair = waitForCount(boots, BOOTS_BEFORE_THE_REPAIR, FAILED_BOOT_TIMEOUT);
             assertTrue("the tablespace was booted only " + bootsBeforeTheRepair + " times, so the attempts are not"
                     + " far enough apart yet for this test to tell a repair that was acted upon from one that fell on"
                     + " the next attempt anyway", bootsBeforeTheRepair >= BOOTS_BEFORE_THE_REPAIR);
@@ -965,7 +993,7 @@ public class RestoreFromSnapshotMarkerTest {
         });
 
         DBManager manager = new DBManager(THIS_NODE, new MemoryMetadataStorageManager(),
-                new MemoryDataStorageManager(), logManager, null, null);
+                new MemoryDataStorageManager(), logManager, null, null, configurationWithShortRefusalRetries(), null);
         try {
             manager.start();
             manager.waitForBootOfLocalTablespaces(BOOT_TIMEOUT);
@@ -985,6 +1013,40 @@ public class RestoreFromSnapshotMarkerTest {
                 new CreateTableSpaceStatement(RESTORED_TABLESPACE,
                         new HashSet<>(Arrays.asList(THIS_NODE, ANOTHER_NODE)), THIS_NODE, 2, 0, 0),
                 StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), TransactionContext.NO_TRANSACTION);
+    }
+
+    /**
+     * The configuration of a node whose refusals are retried after a short first wait, see
+     * {@link #REFUSAL_FIRST_RETRY_DELAY}.
+     */
+    private static ServerConfiguration configurationWithShortRefusalRetries() {
+        return new ServerConfiguration()
+                .set(ServerConfiguration.PROPERTY_REFUSAL_FIRST_RETRY_DELAY, REFUSAL_FIRST_RETRY_DELAY)
+                .set(ServerConfiguration.PROPERTY_REFUSAL_MAX_RETRY_DELAY, REFUSAL_MAX_RETRY_DELAY);
+    }
+
+    /**
+     * Makes the activator of a node pass every {@link #ACTIVATOR_PASS_INTERVAL} ms instead of once a second, until
+     * the returned handle is closed.
+     */
+    private static AutoCloseable activatorPassingContinuously(DBManager manager) {
+        AtomicBoolean stopped = new AtomicBoolean();
+        Thread passes = new Thread(() -> {
+            while (!stopped.get()) {
+                manager.triggerActivator(ActivatorRunRequest.FULL);
+                try {
+                    Thread.sleep(ACTIVATOR_PASS_INTERVAL);
+                } catch (InterruptedException interrupted) {
+                    return;
+                }
+            }
+        }, "activator-passes");
+        passes.setDaemon(true);
+        passes.start();
+        return () -> {
+            stopped.set(true);
+            passes.join();
+        };
     }
 
     /**
@@ -1129,7 +1191,9 @@ public class RestoreFromSnapshotMarkerTest {
                 new LogWithSomethingAtTheEndOfRecovery(log, anEntryEveryReaderSees(marker)));
 
         try (DBManager manager = new DBManager(THIS_NODE, new MemoryMetadataStorageManager(),
-                new MemoryDataStorageManager(), logManager, null, null)) {
+                new MemoryDataStorageManager(), logManager, null, null, configurationWithShortRefusalRetries(),
+                null);
+             AutoCloseable activator = activatorPassingContinuously(manager)) {
             manager.start();
             manager.waitForBootOfLocalTablespaces(BOOT_TIMEOUT);
             // a tablespace this node only replicates, whose leader never sends a ping: the activator of this node is
@@ -1181,7 +1245,9 @@ public class RestoreFromSnapshotMarkerTest {
                 }));
 
         try (DBManager manager = new DBManager(THIS_NODE, new MemoryMetadataStorageManager(),
-                new MemoryDataStorageManager(), logManager, null, null)) {
+                new MemoryDataStorageManager(), logManager, null, null, configurationWithShortRefusalRetries(),
+                null);
+             AutoCloseable activator = activatorPassingContinuously(manager)) {
             manager.start();
             manager.waitForBootOfLocalTablespaces(BOOT_TIMEOUT);
             // a tablespace this node only replicates, whose leader never sends a ping: this node asks itself whether
@@ -1548,6 +1614,201 @@ public class RestoreFromSnapshotMarkerTest {
                     + " restore is gone, but the tablespace was left in service: its checkpoints are inhibited"
                     + " for good, so its log grows without bound and no boot ever comes to put it right",
                     waitForTableSpaceOutOfService(server, RESTORED_TABLESPACE));
+        }
+    }
+
+    /**
+     * A connection that goes away gives up on the restore it was running, and only on that one. The tablespace it was
+     * restoring into can be gone by then, dropped and created again under the same name: the tablespace that exists
+     * now holds nothing of that restore, and taking it out of service would punish whoever created it for a
+     * connection they have nothing to do with.
+     */
+    @Test
+    public void testConnectionGoingAwayDoesNotGiveUpOnATableSpaceCreatedAgainUnderTheSameName() throws Exception {
+        Path baseDir = folder.newFolder().toPath();
+        try (Server server = new Server(newServerConfigurationWithAutoPort(baseDir))) {
+            server.start();
+            server.waitForStandaloneBoot();
+            String createTableSpace = "CREATE TABLESPACE '" + RESTORED_TABLESPACE + "','leader:" + server.getNodeId()
+                    + "','wait:" + BOOT_TIMEOUT + "'";
+            TestUtils.execute(server.getManager(), createTableSpace, Collections.emptyList());
+
+            try (HDBClient client = newClientWithOneConnectionPerServer();
+                 HDBConnection connection = client.openConnection()) {
+                client.setClientSideMetadataProvider(new StaticClientSideMetadataProvider(server));
+                try {
+                    connection.restoreTableSpace(RESTORED_TABLESPACE,
+                            new RestoreSourceOfTables(tableOfTheRestoredTableSpace()) {
+                                @Override
+                                void beforeTheLastStep() {
+                                    // while the restore is open, the tablespace is thrown away and created again
+                                    try {
+                                        TestUtils.execute(server.getManager(),
+                                                "DROP TABLESPACE '" + RESTORED_TABLESPACE + "'",
+                                                Collections.emptyList());
+                                        TestUtils.execute(server.getManager(), createTableSpace,
+                                                Collections.emptyList());
+                                    } catch (Exception error) {
+                                        throw new IllegalStateException(error);
+                                    }
+                                    throw new IllegalStateException(CLIENT_GAVE_UP_MID_RESTORE);
+                                }
+                            });
+                    fail("the restore was expected to fail in the middle");
+                } catch (Exception expected) {
+                }
+            }
+            TableSpaceManager createdAgain = server.getManager().getTableSpaceManager(RESTORED_TABLESPACE);
+            assertNotNull("the tablespace created again is not running", createdAgain);
+            herddb.utils.TestUtils.waitForCondition(() -> server.getConnectionCount() == 0,
+                    herddb.utils.TestUtils.NOOP, FAILED_BOOT_TIMEOUT / 1000, "the connection of the restore to close");
+
+            assertFalse("the connection that was running a restore went away and took out of service the tablespace"
+                    + " that was created again under the same name, which has nothing to do with that restore",
+                    createdAgain.isFailed());
+            assertSame(createdAgain, server.getManager().getTableSpaceManager(RESTORED_TABLESPACE));
+        }
+    }
+
+    /**
+     * A client older than the request that opens a restore goes straight to the tables. The restore is opened for it
+     * by the first table, so that its restore leaves on the log the same markers, and gets the same guards, as the
+     * restore of a client that opens it.
+     */
+    @Test
+    public void testRestoreOfAClientThatDoesNotOpenItIsOpenedByItsFirstTable() throws Exception {
+        Path baseDir = folder.newFolder().toPath();
+        String tableSpaceUUID;
+        String nodeId;
+        try (Server server = new Server(newServerConfigurationWithAutoPort(baseDir))) {
+            server.start();
+            server.waitForStandaloneBoot();
+            TestUtils.execute(server.getManager(),
+                    "CREATE TABLESPACE '" + RESTORED_TABLESPACE + "','leader:" + server.getNodeId() + "','wait:"
+                            + BOOT_TIMEOUT + "'", Collections.emptyList());
+            try (HDBClient client = newClientWithOneConnectionPerServer();
+                 HDBConnection connection = client.openConnection()) {
+                client.setClientSideMetadataProvider(new StaticClientSideMetadataProvider(server));
+                connection.restoreTableSpace(RESTORED_TABLESPACE,
+                        new RestoreSourceOfTables(tableOfTheRestoredTableSpace()) {
+                            @Override
+                            public String nextEntryType() {
+                                String entryType = super.nextEntryType();
+                                // the start of the backup is the one thing an older client did not tell the server
+                                return BackupFileConstants.ENTRY_TYPE_START.equals(entryType)
+                                        ? super.nextEntryType() : entryType;
+                            }
+                        });
+            }
+            nodeId = server.getNodeId();
+            tableSpaceUUID = server.getManager().getTableSpaceManager(RESTORED_TABLESPACE).getTableSpaceUUID();
+        }
+
+        List<RestoredFromSnapshot.Phase> markers = new ArrayList<>();
+        for (LogEntry entry : readLog(baseDir, tableSpaceUUID, nodeId)) {
+            if (entry.type == LogEntryType.RESTORED_FROM_SNAPSHOT) {
+                markers.add(RestoredFromSnapshot.deserialize(entry.value.to_array()).getPhase());
+            }
+        }
+        assertEquals("the restore of a client that does not open it did not leave the markers of a restore on the"
+                + " log, so nothing kept a checkpoint from persisting half of it and no replica knows that the log"
+                + " does not describe the content of the tablespace",
+                Arrays.asList(RestoredFromSnapshot.Phase.STARTED, RestoredFromSnapshot.Phase.FINISHED), markers);
+    }
+
+    /**
+     * While a restore is open the tablespace holds a fragment of the snapshot, so the leader serves no read of its
+     * tables. The system tables are still served: they describe the state of the tablespace rather than its content,
+     * and they are what the CLI, the web console and a client waiting for the tablespace ask for.
+     */
+    @Test
+    public void testOnlyTheSystemTablesCanBeReadWhileARestoreIsOpen() throws Exception {
+        try (Server server = new Server(newServerConfigurationWithAutoPort(folder.newFolder().toPath()))) {
+            server.start();
+            server.waitForStandaloneBoot();
+            TestUtils.execute(server.getManager(),
+                    "CREATE TABLESPACE '" + RESTORED_TABLESPACE + "','leader:" + server.getNodeId() + "','wait:"
+                            + BOOT_TIMEOUT + "'", Collections.emptyList());
+            TableSpaceManager tableSpaceManager = server.getManager().getTableSpaceManager(RESTORED_TABLESPACE);
+            tableSpaceManager.beginRestore();
+            tableSpaceManager.beginRestoreTable(tableOfTheRestoredTableSpace().serialize(),
+                    new LogSequenceNumber(1, 1));
+
+            StatementExecutionException refused = herddb.utils.TestUtils.expectThrows(
+                    StatementExecutionException.class, () -> TestUtils.scan(server.getManager(),
+                            "SELECT * FROM " + RESTORED_TABLESPACE + "." + TABLE_NAME, Collections.emptyList())
+                            .consumeAndClose());
+            assertTrue("the refusal does not say why: " + refused.getMessage(),
+                    String.valueOf(refused.getMessage()).contains("is being restored"));
+
+            try (DataScanner tables = TestUtils.scan(server.getManager(),
+                    "SELECT table_name FROM " + RESTORED_TABLESPACE + ".systables WHERE table_name=?",
+                    Arrays.asList(TABLE_NAME))) {
+                assertEquals("the system tables of a tablespace being restored cannot be read", 1,
+                        tables.consume().size());
+            }
+        }
+    }
+
+    /**
+     * A replica that cannot replay its log past the marker that opens a restore, and therefore needs to download the
+     * whole content from the leader, cannot do that while the restore is still open: what the leader holds is a
+     * fragment of the snapshot, and it refuses to hand out a dump of it. A download starts by erasing the local
+     * content, so trying would only leave this node with nothing. The boot is refused for now, without erasing
+     * anything and without stopping the node over it, and it is tried again later.
+     */
+    @Test
+    public void testReplicaThatNeedsADownloadWhileTheLeaderIsRestoringWaitsWithoutErasingAnything() throws Exception {
+        LogEntry markerOfARestoreOfAnotherNode = LogEntryFactory.restoredFromSnapshot(
+                new RestoredFromSnapshot(RestoredFromSnapshot.Phase.STARTED, RESTORED_TABLESPACE, "",
+                        LogSequenceNumber.START_OF_TIME));
+        // an entry this node cannot replay, which is what asks for the download
+        LogEntry changeOfATableThisNodeDoesNotHold =
+                LogEntryFactory.delete(tableOfTheRestoredTableSpace(), Bytes.from_int(1), null);
+        AtomicInteger boots = new AtomicInteger();
+        CommitLogManager logManager = commitLogManagerWhere((tableSpaceName, log) -> {
+            if (!RESTORED_TABLESPACE.equals(tableSpaceName)) {
+                return log;
+            }
+            boots.incrementAndGet();
+            return new LogWithSomethingAtTheEndOfRecovery(log, (from, consumer, fencing) -> {
+                consumer.accept(TAIL_OF_THE_LOG, markerOfARestoreOfAnotherNode);
+                consumer.accept(POSITION_AFTER_THE_MARKER, changeOfATableThisNodeDoesNotHold);
+            });
+        });
+        AtomicInteger erasures = new AtomicInteger();
+        MemoryDataStorageManager dataStorageManager = new MemoryDataStorageManager() {
+            @Override
+            public void eraseTablespaceData(String tableSpace) throws DataStorageManagerException {
+                erasures.incrementAndGet();
+                super.eraseTablespaceData(tableSpace);
+            }
+        };
+        MemoryMetadataStorageManager metadataStorageManager = new MemoryMetadataStorageManager();
+
+        AtomicInteger halts = new AtomicInteger();
+        try (DBManager manager = new DBManager(THIS_NODE, metadataStorageManager, dataStorageManager, logManager,
+                null, null, configurationWithShortRefusalRetries(), null)) {
+            manager.setHaltOnTableSpaceBootError(true);
+            manager.setHaltProcedure(halts::incrementAndGet);
+            manager.start();
+            manager.waitForBootOfLocalTablespaces(BOOT_TIMEOUT);
+            // the leader is known, so that nothing but the open restore keeps this node from downloading
+            metadataStorageManager.registerNode(NodeMetadata.builder().nodeId(ANOTHER_NODE).host("localhost")
+                    .port(NetworkUtils.assignFirstFreePort()).build());
+            manager.executeStatement(
+                    new CreateTableSpaceStatement(RESTORED_TABLESPACE,
+                            new HashSet<>(Arrays.asList(THIS_NODE, ANOTHER_NODE)), ANOTHER_NODE, 2, 0, 0),
+                    StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), TransactionContext.NO_TRANSACTION);
+
+            assertTrue("this node did not try to boot the tablespace again, so it would never download the restored"
+                    + " content once the restore is over", waitForCount(boots, 3, FAILED_BOOT_TIMEOUT) >= 3);
+            assertEquals("this node erased its copy of the tablespace to download a content the leader is still"
+                    + " restoring", 0, erasures.get());
+            assertEquals("this node stopped itself because the leader of a tablespace is running a restore", 0,
+                    halts.get());
+            assertNull("the tablespace booted on a node that could not replay its log",
+                    manager.getTableSpaceManager(RESTORED_TABLESPACE));
         }
     }
 

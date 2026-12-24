@@ -25,17 +25,22 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import herddb.backup.BackupFileConstants;
 import herddb.backup.BackupUtils;
 import herddb.backup.ProgressListener;
 import herddb.client.ClientConfiguration;
 import herddb.client.HDBClient;
 import herddb.client.HDBConnection;
+import herddb.client.HDBException;
+import herddb.client.TableSpaceRestoreSource;
 import herddb.codec.RecordSerializer;
 import herddb.core.TableManager;
 import herddb.core.TableSpaceManager;
 import herddb.core.TestUtils;
+import herddb.log.CommitLogResult;
 import herddb.log.FullRecoveryNeededException;
 import herddb.log.LogSequenceNumber;
 import herddb.model.ColumnTypes;
@@ -45,13 +50,16 @@ import herddb.model.StatementEvaluationContext;
 import herddb.model.StatementExecutionException;
 import herddb.model.Table;
 import herddb.model.TableSpace;
+import herddb.model.Transaction;
 import herddb.model.TransactionContext;
+import herddb.model.commands.BeginTransactionStatement;
 import herddb.model.commands.CreateTableStatement;
 import herddb.model.commands.DropTableStatement;
 import herddb.model.commands.GetStatement;
 import herddb.model.commands.InsertStatement;
 import herddb.server.Server;
 import herddb.server.ServerConfiguration;
+import herddb.server.StaticClientSideMetadataProvider;
 import herddb.utils.Bytes;
 import herddb.utils.DataAccessor;
 import herddb.utils.ZKTestEnv;
@@ -65,6 +73,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -171,6 +180,16 @@ public class BackupRestoreReplicaTest {
      * can be read back. A leader does this on its own, this only makes it quick enough for a test.
      */
     private static final long TIME_THE_LEADER_STAYS_IDLE = 1000;
+
+    /**
+     * How long a transaction may stay untouched before the leader rolls it back, where a test is about that rule.
+     */
+    private static final long ABANDONED_TRANSACTIONS_TIMEOUT = 1000;
+
+    /**
+     * Id of the transaction a dump carries, where a test needs one.
+     */
+    private static final long TRANSACTION_OF_THE_DUMP = 1234;
 
     @Rule
     public TemporaryFolder folder = new TemporaryFolder();
@@ -638,6 +657,214 @@ public class BackupRestoreReplicaTest {
                 }
             }
         }
+    }
+
+    /**
+     * A tablespace restored by a version that did not write the markers of a restore has a log that does not hold the
+     * creation of its tables, and the first entry about one of them that a joining replica meets can just as well be
+     * the creation of an index or a change of its schema as a change of its rows. The replica has to download the
+     * content of the tablespace for all of them, rather than failing its boot on every pass.
+     */
+    @Test
+    public void testReplicaOfATableSpaceRestoredWithoutMarkersBootsAfterACreateIndex() throws Exception {
+        replicaOfATableSpaceRestoredWithoutMarkersBootsAfter(
+                "CREATE INDEX ix_d ON " + RESTORED_TABLESPACE + "." + TABLE_NAME + "(d)",
+                replica -> replica.getIndexesOnTable(TABLE_NAME) != null);
+    }
+
+    @Test
+    public void testReplicaOfATableSpaceRestoredWithoutMarkersBootsAfterAnAlterTable() throws Exception {
+        replicaOfATableSpaceRestoredWithoutMarkersBootsAfter(
+                "ALTER TABLE " + RESTORED_TABLESPACE + "." + TABLE_NAME + " ADD COLUMN e int",
+                replica -> replica.getTableManager(TABLE_NAME).getTable().getColumn("e") != null);
+    }
+
+    private void replicaOfATableSpaceRestoredWithoutMarkersBootsAfter(
+            String ddl, Predicate<TableSpaceManager> ddlReachedTheReplica
+    ) throws Exception {
+        try (Server server_1 = new Server(clusterNodeConfiguration("server1"));
+             Server server_2 = new Server(clusterNodeConfiguration("server2"))) {
+            server_1.start();
+            server_1.waitForStandaloneBoot();
+            server_2.start();
+
+            TestUtils.execute(server_1.getManager(),
+                    "CREATE TABLESPACE '" + RESTORED_TABLESPACE + "','leader:" + server_1.getNodeId()
+                            + "','wait:" + BOOT_TIMEOUT + "'", Collections.emptyList());
+            TableSpaceManager leader = server_1.getManager().getTableSpaceManager(RESTORED_TABLESPACE);
+
+            // what a restore did before it wrote its markers: the table and its rows go straight into the storage,
+            // and nothing about them reaches the log
+            Table restoredTable = tableOf(TABLE_NAME);
+            leader.beginRestoreTable(restoredTable.serialize(), new LogSequenceNumber(1, 1));
+            List<Record> restoredRows = new ArrayList<>();
+            for (int i = 0; i < ROWS_IN_BACKUP; i++) {
+                restoredRows.add(RecordSerializer.makeRecord(restoredTable, "c", i, "d", 2));
+            }
+            ((TableManager) leader.getTableManager(TABLE_NAME)).writeFromDump(restoredRows);
+            leader.restoreTableFinished(TABLE_NAME, Collections.emptyList());
+            assertNotNull("the restored content was never persisted", leader.checkpoint(false, false, false));
+
+            // the first entry about the restored table that reaches the log changes its definition
+            TestUtils.execute(server_1.getManager(), ddl, Collections.emptyList());
+
+            TestUtils.execute(server_1.getManager(),
+                    "ALTER TABLESPACE '" + RESTORED_TABLESPACE + "'"
+                            + ",'leader:" + server_1.getNodeId() + "'"
+                            + ",'replica:" + server_1.getNodeId() + "," + server_2.getNodeId() + "'",
+                    Collections.emptyList());
+
+            assertTrue("the restored tablespace never booted on the joining replica", server_2.getManager()
+                    .waitForTable(RESTORED_TABLESPACE, TABLE_NAME, BOOT_TIMEOUT, false));
+            waitForKeyOnReplica(server_2, ROWS_IN_BACKUP - 1);
+            for (int i = 0; i < ROWS_IN_BACKUP; i++) {
+                assertTrue("row c=" + i + " is missing on the joining replica", existsOnReplica(server_2, i));
+            }
+            assertTrue("the joining replica does not hold what the statement \"" + ddl + "\" did",
+                    ddlReachedTheReplica.test(server_2.getManager().getTableSpaceManager(RESTORED_TABLESPACE)));
+        }
+    }
+
+    /**
+     * A restore writes its markers on the commit log, and only the leader of a tablespace can write there. A restore
+     * aimed at a node that only follows the tablespace is refused as a request sent to the wrong node, and the
+     * follower goes on following: before that, the follower tried to write the marker, failed its own commit log and
+     * was taken out of service for a request it should simply have refused.
+     */
+    @Test
+    public void testRestoreAimedAtAFollowerIsRefusedAndTheFollowerGoesOn() throws Exception {
+        try (Server server_1 = new Server(clusterNodeConfiguration("server1"));
+             Server server_2 = new Server(clusterNodeConfiguration("server2"))) {
+            server_1.start();
+            server_1.waitForStandaloneBoot();
+            server_2.start();
+
+            TestUtils.execute(server_1.getManager(),
+                    "CREATE TABLESPACE '" + RESTORED_TABLESPACE + "','leader:" + server_1.getNodeId()
+                            + "','wait:" + BOOT_TIMEOUT + "'", Collections.emptyList());
+            TestUtils.execute(server_1.getManager(),
+                    "ALTER TABLESPACE '" + RESTORED_TABLESPACE + "'"
+                            + ",'leader:" + server_1.getNodeId() + "'"
+                            + ",'replica:" + server_1.getNodeId() + "," + server_2.getNodeId() + "'",
+                    Collections.emptyList());
+            makeTheReplicaFollow(server_1, server_2);
+            TableSpaceManager follower = server_2.getManager().getTableSpaceManager(RESTORED_TABLESPACE);
+
+            try (HDBClient client = new HDBClient(new ClientConfiguration(folder.newFolder().toPath()));
+                 HDBConnection connection = client.openConnection()) {
+                // every request goes to the follower
+                client.setClientSideMetadataProvider(new StaticClientSideMetadataProvider(server_2));
+                HDBException refused = herddb.utils.TestUtils.expectThrows(HDBException.class, () ->
+                        connection.restoreTableSpace(RESTORED_TABLESPACE, new TableSpaceRestoreSource() {
+                            private boolean started;
+
+                            @Override
+                            public String nextEntryType() {
+                                if (started) {
+                                    return BackupFileConstants.ENTRY_TYPE_END;
+                                }
+                                started = true;
+                                return BackupFileConstants.ENTRY_TYPE_START;
+                            }
+                        }));
+                assertTrue("the restore was not refused as a request sent to a node that does not lead the"
+                        + " tablespace: " + refused, String.valueOf(refused.getMessage()).contains("is not leader"));
+            }
+
+            // the follower is still the same tablespace manager, and it still applies what the leader writes
+            Table table = tableOf(TABLE_NAME);
+            server_1.getManager().executeStatement(new CreateTableStatement(table),
+                    StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), TransactionContext.NO_TRANSACTION);
+            server_1.getManager().executeUpdate(
+                    new InsertStatement(RESTORED_TABLESPACE, TABLE_NAME, RecordSerializer.makeRecord(table, "c", 1, "d", 1)),
+                    StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), TransactionContext.NO_TRANSACTION);
+            assertTrue("the follower stopped following the tablespace", server_2.getManager()
+                    .waitForTable(RESTORED_TABLESPACE, TABLE_NAME, BOOT_TIMEOUT, false));
+            waitForKeyOnReplica(server_2, 1);
+            assertFalse("the follower was taken out of service by a restore it should have refused",
+                    follower.isFailed());
+            assertSame("the follower was booted again because of a restore it should have refused", follower,
+                    server_2.getManager().getTableSpaceManager(RESTORED_TABLESPACE));
+        }
+    }
+
+    /**
+     * While a restore is open on the leader, nothing but the restore itself may change the tablespace: a write of a
+     * client goes to the log in between the markers of the restore, where no replica expects anything. The
+     * transactions the dump carries are left alone too, however long the restore takes: rolling one of them back
+     * writes a ROLLBACK for a transaction that was never begun on that log, and a replica cannot apply it. Once the
+     * restore is over, the replica that was following the tablespace gets the restored content.
+     */
+    @Test
+    public void testNothingButTheRestoreWritesToATableSpaceWhileItIsBeingRestored() throws Exception {
+        ServerConfiguration serverconfig_1 = clusterNodeConfiguration("server1")
+                .set(ServerConfiguration.PROPERTY_ABANDONED_TRANSACTIONS_TIMEOUT, ABANDONED_TRANSACTIONS_TIMEOUT);
+        try (Server server_1 = new Server(serverconfig_1);
+             Server server_2 = new Server(clusterNodeConfiguration("server2"))) {
+            server_1.start();
+            server_1.waitForStandaloneBoot();
+            server_2.start();
+
+            TestUtils.execute(server_1.getManager(),
+                    "CREATE TABLESPACE '" + RESTORED_TABLESPACE + "','leader:" + server_1.getNodeId()
+                            + "','wait:" + BOOT_TIMEOUT + "'", Collections.emptyList());
+            TestUtils.execute(server_1.getManager(),
+                    "ALTER TABLESPACE '" + RESTORED_TABLESPACE + "'"
+                            + ",'leader:" + server_1.getNodeId() + "'"
+                            + ",'replica:" + server_1.getNodeId() + "," + server_2.getNodeId() + "'",
+                    Collections.emptyList());
+            makeTheReplicaFollow(server_1, server_2);
+
+            TableSpaceManager leader = server_1.getManager().getTableSpaceManager(RESTORED_TABLESPACE);
+            Table restoredTable = tableOf(TABLE_NAME);
+            leader.beginRestore();
+            leader.beginRestoreTable(restoredTable.serialize(), new LogSequenceNumber(1, 1));
+            List<Record> restoredRows = new ArrayList<>();
+            for (int i = 0; i < ROWS_IN_BACKUP; i++) {
+                restoredRows.add(RecordSerializer.makeRecord(restoredTable, "c", i, "d", 2));
+            }
+            ((TableManager) leader.getTableManager(TABLE_NAME)).writeFromDump(restoredRows);
+            leader.restoreRawDumpedTransactions(Collections.singletonList(new Transaction(TRANSACTION_OF_THE_DUMP,
+                    RESTORED_TABLESPACE, new CommitLogResult(new LogSequenceNumber(1, 1), false, true))));
+
+            StatementExecutionException refusedWrite = herddb.utils.TestUtils.expectThrows(StatementExecutionException.class, () ->
+                    server_1.getManager().executeUpdate(new InsertStatement(RESTORED_TABLESPACE, TABLE_NAME,
+                                    RecordSerializer.makeRecord(restoredTable, "c", 1000, "d", 1)),
+                            StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), TransactionContext.NO_TRANSACTION));
+            assertTrue("the refusal does not say why: " + refusedWrite.getMessage(),
+                    refusedWrite.getMessage().contains("is being restored"));
+            herddb.utils.TestUtils.expectThrows(StatementExecutionException.class, () ->
+                    server_1.getManager().executeStatement(new BeginTransactionStatement(RESTORED_TABLESPACE),
+                            StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), TransactionContext.NO_TRANSACTION));
+
+            // the activator looks for abandoned transactions on every pass that does not checkpoint
+            Thread.sleep(ABANDONED_TRANSACTIONS_TIMEOUT * 3);
+            assertNotNull("a transaction carried by the dump was rolled back while the restore was still open",
+                    leader.getTransaction(TRANSACTION_OF_THE_DUMP));
+
+            leader.restoreTableFinished(TABLE_NAME, Collections.emptyList());
+            leader.restoreFinished();
+
+            assertTrue("the replica never picked up the restored table", server_2.getManager()
+                    .waitForTable(RESTORED_TABLESPACE, TABLE_NAME, BOOT_TIMEOUT, false));
+            waitForKeyOnReplica(server_2, ROWS_IN_BACKUP - 1);
+            for (int i = 0; i < ROWS_IN_BACKUP; i++) {
+                assertTrue("row c=" + i + " of the restored table is missing on the replica",
+                        existsOnReplica(server_2, i));
+            }
+            assertFalse("the row the leader refused reached the replica", existsOnReplica(server_2, 1000));
+        }
+    }
+
+    private ServerConfiguration clusterNodeConfiguration(String nodeId) throws Exception {
+        ServerConfiguration configuration = newServerConfigurationWithAutoPort(folder.newFolder().toPath());
+        configuration.set(ServerConfiguration.PROPERTY_NODEID, nodeId);
+        configuration.set(ServerConfiguration.PROPERTY_MODE, ServerConfiguration.PROPERTY_MODE_CLUSTER);
+        configuration.set(ServerConfiguration.PROPERTY_ZOOKEEPER_ADDRESS, testEnv.getAddress());
+        configuration.set(ServerConfiguration.PROPERTY_ZOOKEEPER_PATH, testEnv.getPath());
+        configuration.set(ServerConfiguration.PROPERTY_ZOOKEEPER_SESSIONTIMEOUT, testEnv.getTimeout());
+        configuration.set(ServerConfiguration.PROPERTY_ENFORCE_LEADERSHIP, false);
+        return configuration;
     }
 
     /**

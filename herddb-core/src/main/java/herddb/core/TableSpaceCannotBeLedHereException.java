@@ -20,8 +20,6 @@
 
 package herddb.core;
 
-import herddb.storage.DataStorageManagerException;
-
 /**
  * This node leads a tablespace whose content is not here, and no restart can put that right: the content has to be
  * fetched from a node that holds it, and a leader has nobody to fetch from.
@@ -40,17 +38,14 @@ import herddb.storage.DataStorageManagerException;
  * would leave nobody to give the command to.
  * </p>
  */
-public class TableSpaceCannotBeLedHereException extends DataStorageManagerException {
-
-    private final String tableSpaceName;
+public class TableSpaceCannotBeLedHereException extends TableSpaceCannotBeServedHereException {
 
     public TableSpaceCannotBeLedHereException(String message, String tableSpaceName, Throwable cause) {
-        super(message, cause);
-        this.tableSpaceName = tableSpaceName;
-    }
-
-    public String getTableSpaceName() {
-        return tableSpaceName;
+        super(message, tableSpaceName, "the content of the tablespace is not here and this node, as its leader, has"
+                + " nobody to download it from. Either give the leadership to a node that holds the content, with"
+                + " ALTER TABLESPACE '" + tableSpaceName + "','leader:<node>', or, if no node holds it any more,"
+                + " throw the tablespace away with DROP TABLESPACE '" + tableSpaceName + "' and run the restore"
+                + " again", cause);
     }
 
 }

@@ -84,7 +84,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -117,11 +116,17 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
      */
     private final ConcurrentMap<Long, ServerSideScannerPeer> scanners = new ConcurrentHashMap<>();
     /**
-     * Tablespaces this connection has started a restore on and not finished yet. A restore replaces the whole content
-     * of a tablespace and is driven step by step by the client, so a connection that goes away in the middle of one
-     * leaves the tablespace holding a fragment of the snapshot with nobody able to complete it.
+     * Tablespaces this connection has started a restore on and not finished yet, each with the tablespace manager the
+     * restore was opened on. A restore replaces the whole content of a tablespace and is driven step by step by the
+     * client, so a connection that goes away in the middle of one leaves the tablespace holding a fragment of the
+     * snapshot with nobody able to complete it.
+     * <p>
+     * The manager is kept because the name alone does not say which tablespace the restore belongs to: by the time
+     * the connection goes away the tablespace may have been dropped and created again, or booted again with a new
+     * manager, and whatever runs under that name then has nothing to do with this restore.
+     * </p>
      */
-    private final Set<String> tableSpacesBeingRestored = ConcurrentHashMap.newKeySet();
+    private final ConcurrentMap<String, TableSpaceManager> tableSpacesBeingRestored = new ConcurrentHashMap<>();
     private volatile boolean authenticated;
     private volatile SaslNettyServer saslNettyServer;
     private final String address;
@@ -311,7 +316,15 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
                     .cloning(tableSchema)
                     .tablespace(tableSpace)
                     .build();
-            tableSpaceManagerForRestore(tableSpace)
+            TableSpaceManager tableSpaceManager = tableSpaceManagerForRestore(tableSpace);
+            if (tableSpacesBeingRestored.get(tableSpace) != tableSpaceManager) {
+                // A client older than the request that opens a restore never sends it, and goes straight to the
+                // tables. The restore is opened here for it, exactly as that request would have done: the first table
+                // arrives while the tablespace is still empty, and a client that did open the restore is not asked
+                // to open it twice.
+                openRestore(tableSpace, tableSpaceManager);
+            }
+            tableSpaceManager
                     .beginRestoreTable(tableSchema.serialize(), new LogSequenceNumber(dumpLedgerId, dumpOffset));
             ByteBuf res = PduCodec.AckResponse.write(message.messageId);
             channel.sendReplyMessage(message.messageId, res);
@@ -342,6 +355,11 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
         if (tableSpaceManager == null) {
             throw new StatementExecutionException("tablespace " + tableSpace + " is not available on node "
                     + server.getNodeId());
+        }
+        if (!tableSpaceManager.isLeader()) {
+            // a restore writes its markers on the commit log, and only the leader can write there: a follower that
+            // tried would fail its own log and be booted again, for a request it should simply have refused
+            throw new NotLeaderException("node " + server.getNodeId() + " is not leader for tableSpace " + tableSpace);
         }
         tableSpaceManager.restoreInProgress();
         return tableSpaceManager;
@@ -374,30 +392,7 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
             String tableSpace = PduCodec.RestoreStarted.readTablespace(message);
             TableSpaceManager tableSpaceManager = tableSpaceManagerForRestore(tableSpace);
             LOGGER.log(Level.INFO, "restoreStarted, tableSpace {0}", tableSpace);
-
-            // From now on this connection owns a restore that is not complete: if the connection goes away before the
-            // restore is over the tablespace is left holding a fragment of the snapshot and has to be taken out of
-            // service, see channelClosed(). This is registered before the restore is opened, not after: a failure of
-            // beginRestore() can still leave the marker on the log, in which case the tablespace really is in the
-            // middle of a restore, with its checkpoints inhibited, and nobody but this connection knows about it.
-            boolean firstRestoreOfThisTableSpace = tableSpacesBeingRestored.add(tableSpace);
-            try {
-                tableSpaceManager.beginRestore();
-            } catch (TableSpaceRestoreRefusedException refused) {
-                // The one failure that wrote nothing at all: no restore was opened and the tablespace is exactly as
-                // it was. Owning it would take a healthy tablespace, holding the data of whoever aimed this restore
-                // at it by mistake, out of service as soon as this connection closes.
-                //
-                // Unless this connection already owned a restore of that tablespace. What is owned is one restore
-                // per tablespace name, so a client that aims a second restore at a tablespace whose first one is
-                // still open, which is what a client retrying after a failure in the middle does, is refused
-                // precisely because the first attempt left tables behind. Forgetting the tablespace here would
-                // hand back the ownership of an attempt that really is open, and nothing would ever give up on it.
-                if (firstRestoreOfThisTableSpace) {
-                    tableSpacesBeingRestored.remove(tableSpace);
-                }
-                throw refused;
-            }
+            openRestore(tableSpace, tableSpaceManager);
 
             ByteBuf res = PduCodec.AckResponse.write(message.messageId);
             channel.sendReplyMessage(message.messageId, res);
@@ -407,12 +402,43 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
         }
     }
 
+    /**
+     * Opens a restore of a tablespace on behalf of this connection.
+     */
+    private void openRestore(String tableSpace, TableSpaceManager tableSpaceManager) {
+        // From now on this connection owns a restore that is not complete: if the connection goes away before the
+        // restore is over the tablespace is left holding a fragment of the snapshot and has to be taken out of
+        // service, see channelClosed(). This is registered before the restore is opened, not after: a failure of
+        // beginRestore() can still leave the marker on the log, in which case the tablespace really is in the
+        // middle of a restore, with its checkpoints inhibited, and nobody but this connection knows about it.
+        TableSpaceManager previous = tableSpacesBeingRestored.put(tableSpace, tableSpaceManager);
+        try {
+            tableSpaceManager.beginRestore();
+        } catch (TableSpaceRestoreRefusedException refused) {
+            // The one failure that wrote nothing at all: no restore was opened and the tablespace is exactly as
+            // it was. Owning it would take a healthy tablespace, holding the data of whoever aimed this restore
+            // at it by mistake, out of service as soon as this connection closes.
+            //
+            // Unless this connection already owned a restore of that very tablespace manager. A client that aims a
+            // second restore at a tablespace whose first one is still open, which is what a client retrying after
+            // a failure in the middle does, is refused precisely because the first attempt left tables behind.
+            // Forgetting the tablespace here would hand back the ownership of an attempt that really is open, and
+            // nothing would ever give up on it. A restore owned on another manager of the same name is not worth
+            // keeping: that manager is not the one serving the tablespace any more.
+            if (previous != tableSpaceManager) {
+                tableSpacesBeingRestored.remove(tableSpace, tableSpaceManager);
+            }
+            throw refused;
+        }
+    }
+
     private void handleRestoreFinished(Pdu message, Channel channel) {
         try {
             String tableSpace = PduCodec.TableRestoreFinished.readTablespace(message);
 
-            tableSpaceManagerForRestore(tableSpace).restoreFinished();
-            tableSpacesBeingRestored.remove(tableSpace);
+            TableSpaceManager tableSpaceManager = tableSpaceManagerForRestore(tableSpace);
+            tableSpaceManager.restoreFinished();
+            tableSpacesBeingRestored.remove(tableSpace, tableSpaceManager);
 
             ByteBuf res = PduCodec.AckResponse.write(message.messageId);
             channel.sendReplyMessage(message.messageId, res);
@@ -1219,16 +1245,24 @@ public class ServerSideConnectionPeer implements ServerSideConnection, ChannelEv
     /**
      * Gives up on the restores this connection was running. Nobody else can complete them: the data of a restore comes
      * from the client, one request at a time, and the client is gone.
+     * <p>
+     * Only the tablespace manager each restore was opened on is given up on, and only while it is still the one
+     * serving its tablespace. A tablespace that was dropped and created again, or a manager that was booted again in
+     * the meantime, is not the tablespace this restore was writing into, and failing it would take out of service a
+     * tablespace that has nothing to do with this connection.
+     * </p>
      */
     private void abandonRestores() {
         if (tableSpacesBeingRestored.isEmpty()) {
             return;
         }
-        for (String tableSpace : tableSpacesBeingRestored) {
-            TableSpaceManager tableSpaceManager = server.getManager().getTableSpaceManager(tableSpace);
-            if (tableSpaceManager != null) {
-                tableSpaceManager.abortRestore("the connection that was running it is gone (" + this + ")");
+        for (Map.Entry<String, TableSpaceManager> restore : tableSpacesBeingRestored.entrySet()) {
+            TableSpaceManager tableSpaceManager = restore.getValue();
+            if (tableSpaceManager.isClosed()
+                    || server.getManager().getTableSpaceManager(restore.getKey()) != tableSpaceManager) {
+                continue;
             }
+            tableSpaceManager.abortRestore("the connection that was running it is gone (" + this + ")");
         }
         tableSpacesBeingRestored.clear();
     }
