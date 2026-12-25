@@ -645,7 +645,6 @@ public class FileCommitLog extends CommitLog {
     public void recovery(LogSequenceNumber snapshotSequenceNumber, BiConsumer<LogSequenceNumber, LogEntry> consumer, boolean fencing) throws LogNotAvailableException {
         LOGGER.log(Level.INFO, "recovery {1}, snapshotSequenceNumber: {0}", new Object[]{snapshotSequenceNumber, tableSpaceName});
         // no lock is needed, we are at boot time
-        final LogSequenceNumber previousRecoveredLogSequence = recoveredLogSequence;
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(logDirectory)) {
             List<Path> names = new ArrayList<>();
             for (Path path : stream) {
@@ -696,11 +695,13 @@ public class FileCommitLog extends CommitLog {
                 // so that the next ledger is above the ledger of the checkpoint: reopening a lower
                 // ledger would make log positions go backwards, behind the data, and would reuse
                 // the epoch and therefore the transaction ids of an earlier boot.
-
-                // the second recovery pass at boot starts from the position set by the first one,
-                // report the problem only once
-                Level level = snapshotSequenceNumber.equals(previousRecoveredLogSequence) ? Level.FINE : Level.SEVERE;
-                LOGGER.log(level, "Tablespace {0}: the transaction log in {1} ends at {2}, before the last checkpoint at {3}: "
+                // This protects only the ledgers up to the one of the checkpoint. If the log
+                // directory is lost before a checkpoint is written in or after the ledger opened
+                // by the last boot, the checkpoint is still in an earlier ledger, so the ledger
+                // ids that follow it are opened again, and the epochs of the boots that had
+                // opened them are reused, with their transaction ids.
+                // Both recovery passes of a leader boot get here, so this is reported twice.
+                LOGGER.log(Level.SEVERE, "Tablespace {0}: the transaction log in {1} ends at {2}, before the last checkpoint at {3}: "
                         + "log entries written after the checkpoint may have been lost (missing log files, or a crash before "
                         + "they were written to disk). Continuing from the checkpoint, the log will continue after ledger {4}",
                         new Object[]{tableSpaceName, logDirectory, recoveredLogSequence, snapshotSequenceNumber,

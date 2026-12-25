@@ -92,6 +92,11 @@ public abstract class CommitLog implements AutoCloseable {
      * greater than every ledger id ever written for the tablespace. A log that keeps nothing
      * across restarts may return a counter instead, unrelated to the ledger ids of the sequence
      * numbers it writes.
+     * <p>
+     * The one accepted exception is a durable log whose files are lost while the data survives:
+     * the log then continues after the ledger of the last data checkpoint. If that checkpoint is
+     * in a ledger before the one opened by the last call, the ledger ids that follow it are opened
+     * again, and with them the epochs of the boots that had opened them.
      *
      * @param expectedReplicaCount the number of replicas of the tablespace
      * @return the epoch, never negative: for a durable log the id of the ledger opened
