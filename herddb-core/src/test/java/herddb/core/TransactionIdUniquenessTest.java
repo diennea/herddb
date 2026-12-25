@@ -25,11 +25,10 @@ import static herddb.core.TestUtils.commitTransaction;
 import static herddb.core.TestUtils.execute;
 import static herddb.core.TestUtils.executeUpdate;
 import static herddb.core.TestUtils.scan;
+import static herddb.utils.TestUtils.expectThrows;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
 import herddb.backup.DumpedLogEntry;
 import herddb.file.FileCommitLogManager;
 import herddb.file.FileDataStorageManager;
@@ -54,6 +53,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import org.apache.commons.io.FileUtils;
+import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -72,7 +72,8 @@ public class TransactionIdUniquenessTest {
     private Path metadataPath;
     private Path tmpDir;
 
-    private void init() throws Exception {
+    @Before
+    public void init() throws Exception {
         dataPath = folder.newFolder("data").toPath();
         logsPath = folder.newFolder("logs").toPath();
         metadataPath = folder.newFolder("metadata").toPath();
@@ -92,6 +93,10 @@ public class TransactionIdUniquenessTest {
         manager.start();
         assertTrue(manager.waitForBootOfLocalTablespaces(10000));
         return manager;
+    }
+
+    private static void insert(DBManager manager, long transactionId, String key) throws Exception {
+        executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES(?, 1)", Arrays.asList(key), new TransactionContext(transactionId));
     }
 
     private static List<String> rows(DBManager manager) throws Exception {
@@ -134,36 +139,29 @@ public class TransactionIdUniquenessTest {
      */
     @Test
     public void staleTransactionIdAfterRestartDoesNotJoinAnotherTransaction() throws Exception {
-        init();
-        long txA;
+        final long txA;
         try (DBManager manager = boot()) {
             execute(manager, "CREATE TABLE t1 (k string primary key, n int)", Collections.emptyList());
             txA = beginTransaction(manager, TableSpace.DEFAULT);
-            executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('A-1', 1)", Collections.emptyList(), new TransactionContext(txA));
+            insert(manager, txA, "A-1");
         }
         try (DBManager manager = boot()) {
             assertEquals(Collections.emptyList(), pendingTransactions(manager));
             long txB = beginTransaction(manager, TableSpace.DEFAULT);
             assertTrue("new id " + txB + " must be greater than the id of the previous boot " + txA, txB > txA);
-            executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('B-1', 1)", Collections.emptyList(), new TransactionContext(txB));
+            insert(manager, txB, "B-1");
 
             // client A goes on with its stale id
-            try {
-                executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('A-2', 2)", Collections.emptyList(), new TransactionContext(txA));
-                fail("statement in a transaction lost at restart must fail");
-            } catch (StatementExecutionException expected) {
-                assertTrue(expected.getMessage(), expected.getMessage().contains(Long.toString(txA)));
-            }
-            try {
-                commitTransaction(manager, TableSpace.DEFAULT, txA);
-                fail("commit of a transaction lost at restart must fail");
-            } catch (StatementExecutionException expected) {
-                assertTrue(expected.getMessage(), expected.getMessage().contains("no such transaction " + txA));
-            }
+            StatementExecutionException insertError = expectThrows(StatementExecutionException.class,
+                    () -> insert(manager, txA, "A-2"));
+            assertTrue(insertError.getMessage(), insertError.getMessage().contains(Long.toString(txA)));
+            StatementExecutionException commitError = expectThrows(StatementExecutionException.class,
+                    () -> commitTransaction(manager, TableSpace.DEFAULT, txA));
+            assertTrue(commitError.getMessage(), commitError.getMessage().contains("no such transaction " + txA));
 
             // B is untouched and commits only its own work
             assertEquals(Collections.singletonList(txB), pendingTransactions(manager));
-            executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('B-2', 2)", Collections.emptyList(), new TransactionContext(txB));
+            insert(manager, txB, "B-2");
             commitTransaction(manager, TableSpace.DEFAULT, txB);
             assertEquals(Arrays.asList("B-1", "B-2"), rows(manager));
         }
@@ -176,17 +174,16 @@ public class TransactionIdUniquenessTest {
      */
     @Test
     public void pendingTransactionsAtRestartAreRolledBackAndTheirIdsAreNotReused() throws Exception {
-        init();
         long oldTx1;
         long oldTx2;
         try (DBManager manager = boot()) {
             execute(manager, "CREATE TABLE t1 (k string primary key, n int)", Collections.emptyList());
             oldTx1 = beginTransaction(manager, TableSpace.DEFAULT);
-            executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('old-tx1', 1)", Collections.emptyList(), new TransactionContext(oldTx1));
+            insert(manager, oldTx1, "old-tx1");
             // oldTx1 is saved in the checkpoint as a pending transaction
             manager.checkpoint();
             oldTx2 = beginTransaction(manager, TableSpace.DEFAULT);
-            executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('old-tx2', 2)", Collections.emptyList(), new TransactionContext(oldTx2));
+            insert(manager, oldTx2, "old-tx2");
         }
 
         long newTx1;
@@ -198,8 +195,8 @@ public class TransactionIdUniquenessTest {
             newTx2 = beginTransaction(manager, TableSpace.DEFAULT);
             assertTrue(newTx1 > Math.max(oldTx1, oldTx2));
             assertTrue(newTx2 > newTx1);
-            executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('new-tx1', 1)", Collections.emptyList(), new TransactionContext(newTx1));
-            executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('new-tx2', 2)", Collections.emptyList(), new TransactionContext(newTx2));
+            insert(manager, newTx1, "new-tx1");
+            insert(manager, newTx2, "new-tx2");
             commitTransaction(manager, TableSpace.DEFAULT, newTx1);
             // newTx2 stays pending at shutdown
         }
@@ -219,7 +216,6 @@ public class TransactionIdUniquenessTest {
      */
     @Test
     public void idsAfterRestartAreGreaterThanIdsFoundOnlyInTheReplayedLog() throws Exception {
-        init();
         // far above the id range of the next few epochs of the file commit log
         long foreignTx = (1000L << 32) + 7;
         long lastTx;
@@ -245,7 +241,6 @@ public class TransactionIdUniquenessTest {
      */
     @Test
     public void idsAfterRestartAreGreaterThanIdsFoundInTheCheckpoint() throws Exception {
-        init();
         long foreignTx = (1000L << 32) + 7;
         try (DBManager manager = boot()) {
             execute(manager, "CREATE TABLE t1 (k string primary key, n int)", Collections.emptyList());
@@ -265,7 +260,6 @@ public class TransactionIdUniquenessTest {
      */
     @Test
     public void idsGrowAtEveryRestart() throws Exception {
-        init();
         long previous = 0;
         for (int i = 0; i < 3; i++) {
             try (DBManager manager = boot()) {
@@ -288,16 +282,15 @@ public class TransactionIdUniquenessTest {
      */
     @Test
     public void duplicateBeginOverATransactionWithChangesReplacesIt() throws Exception {
-        init();
         long tx;
         try (DBManager manager = boot()) {
             execute(manager, "CREATE TABLE t1 (k string primary key, n int)", Collections.emptyList());
             tx = beginTransaction(manager, TableSpace.DEFAULT);
-            executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('a', 1)", Collections.emptyList(), new TransactionContext(tx));
+            insert(manager, tx, "a");
             // a second BEGIN with the same id, as an id reused by a previous version would produce;
             // it is not applied here, so this manager keeps the first transaction in memory
             logBegin(manager, tx, false);
-            executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('b', 1)", Collections.emptyList(), new TransactionContext(tx));
+            insert(manager, tx, "b");
             commitTransaction(manager, TableSpace.DEFAULT, tx);
         }
         try (DBManager manager = boot()) {
@@ -315,13 +308,12 @@ public class TransactionIdUniquenessTest {
      */
     @Test
     public void duplicateBeginOverAnEmptyTransactionReplays() throws Exception {
-        init();
         long tx;
         try (DBManager manager = boot()) {
             execute(manager, "CREATE TABLE t1 (k string primary key, n int)", Collections.emptyList());
             tx = beginTransaction(manager, TableSpace.DEFAULT);
             logBegin(manager, tx, false);
-            executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('a', 1)", Collections.emptyList(), new TransactionContext(tx));
+            insert(manager, tx, "a");
             commitTransaction(manager, TableSpace.DEFAULT, tx);
             assertEquals(Arrays.asList("a"), rows(manager));
         }
@@ -339,7 +331,6 @@ public class TransactionIdUniquenessTest {
      */
     @Test
     public void idsGrowWhenTheLogDirectoryIsLost() throws Exception {
-        init();
         long previous = 0;
         for (int i = 0; i < 3; i++) {
             try (DBManager manager = boot()) {
@@ -354,7 +345,7 @@ public class TransactionIdUniquenessTest {
                 assertTrue(tx + " must be in an epoch above ledger " + checkpoint.ledgerId,
                         (tx >>> TransactionIdAllocator.EPOCH_SHIFT) > checkpoint.ledgerId);
                 assertTrue(tx + " must be greater than " + previous, tx > previous);
-                executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('k" + i + "', 1)", Collections.emptyList(), new TransactionContext(tx));
+                insert(manager, tx, "k" + i);
                 commitTransaction(manager, TableSpace.DEFAULT, tx);
                 manager.checkpoint();
                 previous = tx;
@@ -372,11 +363,14 @@ public class TransactionIdUniquenessTest {
      * Transactions and log entries restored from a dump come from another cluster, with ids from
      * its own epochs. They are discarded when the restore finishes, so they must not move the id
      * counter of this tablespace.
+     * <p>
+     * This also passed before transaction ids were made unique across restarts and leader
+     * changes, it guards against observing the ids of restored transactions.
      */
     @Test
     public void restoredTransactionIdsAreNotObserved() throws Exception {
         try (DBManager manager = new DBManager("localhost", new MemoryMetadataStorageManager(), new MemoryDataStorageManager(),
-                new MemoryCommitLogManager(), folder.newFolder("tmp").toPath(), null)) {
+                new MemoryCommitLogManager(), tmpDir, null)) {
             manager.start();
             assertTrue(manager.waitForBootOfLocalTablespaces(10000));
             TableSpaceManager tableSpaceManager = manager.getTableSpaceManager(TableSpace.DEFAULT);
@@ -396,13 +390,47 @@ public class TransactionIdUniquenessTest {
     }
 
     /**
+     * A restore puts the ids of the source cluster in the pending transactions without observing
+     * them, so the next local id can belong to a restored transaction. The BEGIN must be refused
+     * before it is logged, and the following one must get the next id.
+     */
+    @Test
+    public void beginOfAnIdPendingFromARestoreIsRefused() throws Exception {
+        try (DBManager manager = new DBManager("localhost", new MemoryMetadataStorageManager(), new MemoryDataStorageManager(),
+                new MemoryCommitLogManager(), tmpDir, null)) {
+            manager.start();
+            assertTrue(manager.waitForBootOfLocalTablespaces(10000));
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager(TableSpace.DEFAULT);
+            long tx = beginTransaction(manager, TableSpace.DEFAULT);
+            commitTransaction(manager, TableSpace.DEFAULT, tx);
+
+            long restoredTx = tx + 1;
+            tableSpaceManager.restoreRawDumpedTransactions(Collections.singletonList(
+                    new Transaction(restoredTx, TableSpace.DEFAULT, new CommitLogResult(new LogSequenceNumber(1000, 1), false, false))));
+            LogSequenceNumber before = tableSpaceManager.getLog().getLastSequenceNumber();
+            StatementExecutionException error = expectThrows(StatementExecutionException.class,
+                    () -> beginTransaction(manager, TableSpace.DEFAULT));
+            assertTrue(error.getMessage(), error.getMessage().contains("cannot begin transaction " + restoredTx));
+            assertTrue(error.getMessage(), error.getMessage().contains("already pending"));
+            assertEquals(before, tableSpaceManager.getLog().getLastSequenceNumber());
+            assertEquals(Collections.singletonList(restoredTx), pendingTransactions(manager));
+
+            long next = beginTransaction(manager, TableSpace.DEFAULT);
+            assertEquals(restoredTx + 1, next);
+            commitTransaction(manager, TableSpace.DEFAULT, next);
+
+            tableSpaceManager.restoreFinished();
+            assertEquals(Collections.emptyList(), pendingTransactions(manager));
+        }
+    }
+
+    /**
      * A corrupt entry can only push the id counter up to Long.MAX_VALUE: once recovery has seen
      * it, every BEGIN must be refused, before it is logged, instead of issuing an id that is zero
      * or negative.
      */
     @Test
     public void transactionIdCounterOverflowIsRefused() throws Exception {
-        init();
         try (DBManager manager = boot()) {
             execute(manager, "CREATE TABLE t1 (k string primary key, n int)", Collections.emptyList());
             logBegin(manager, Long.MAX_VALUE, false);
@@ -420,36 +448,34 @@ public class TransactionIdUniquenessTest {
         }
     }
 
-    private static void assertBeginIsRefused(DBManager manager) throws Exception {
-        try {
-            long tx = beginTransaction(manager, TableSpace.DEFAULT);
-            fail("transaction ids are exhausted, the begin must be refused, issued " + tx);
-        } catch (StatementExecutionException expected) {
-            assertTrue(expected.getMessage(), expected.getMessage().contains("transaction ids are exhausted"));
-        }
+    private static void assertBeginIsRefused(DBManager manager) {
+        StatementExecutionException error = expectThrows(StatementExecutionException.class,
+                () -> beginTransaction(manager, TableSpace.DEFAULT));
+        assertTrue(error.getMessage(), error.getMessage().contains("transaction ids are exhausted"));
     }
 
     /**
      * A rollback followed by a BEGIN with the same id is consistent, as written by logs of
      * versions that reused ids, and it must still replay.
+     * <p>
+     * This also passed before transaction ids were made unique across restarts and leader
+     * changes, it guards the replay of logs written by those versions.
      */
     @Test
     public void rollbackThenBeginWithTheSameIdReplays() throws Exception {
-        init();
         long tx;
         try (DBManager manager = boot()) {
             execute(manager, "CREATE TABLE t1 (k string primary key, n int)", Collections.emptyList());
             tx = beginTransaction(manager, TableSpace.DEFAULT);
-            executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('a', 1)", Collections.emptyList(), new TransactionContext(tx));
+            insert(manager, tx, "a");
             TestUtils.roolbackTransaction(manager, TableSpace.DEFAULT, tx);
             logBegin(manager, tx, true);
-            executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('b', 1)", Collections.emptyList(), new TransactionContext(tx));
+            insert(manager, tx, "b");
             commitTransaction(manager, TableSpace.DEFAULT, tx);
             assertEquals(Arrays.asList("b"), rows(manager));
         }
         try (DBManager manager = boot()) {
             assertEquals(Arrays.asList("b"), rows(manager));
-            assertNotNull(manager.getTableSpaceManager(TableSpace.DEFAULT));
         }
     }
 }
