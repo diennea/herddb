@@ -728,8 +728,13 @@ public class BookkeeperCommitLog extends CommitLog {
         return ledgerLeader;
     }
 
+    /**
+     * Ledger ids are assigned by the BookKeeper ledger id generator in ZooKeeper, which only grows,
+     * and this method always creates a brand new ledger, so the ledger opened by a new leader is
+     * greater than any ledger written by a previous one.
+     */
     @Override
-    public void startWriting(int expectedReplicaCount) throws LogNotAvailableException {
+    public long startWriting(int expectedReplicaCount) throws LogNotAvailableException {
         lock.writeLock().lock();
         try {
             this.expectedReplicaCount = expectedReplicaCount;
@@ -738,7 +743,7 @@ public class BookkeeperCommitLog extends CommitLog {
             lock.writeLock().unlock();
         }
         actualLedgersList = metadataManager.getActualLedgersList(tableSpaceUUID);
-        openNewLedger();
+        return openNewLedger().getLedgerId();
     }
 
     @Override

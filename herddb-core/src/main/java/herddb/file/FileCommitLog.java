@@ -50,6 +50,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -75,6 +76,8 @@ public class FileCommitLog extends CommitLog {
     private long currentLedgerId = 0;
 
     private LogSequenceNumber recoveredLogSequence;
+
+    private final AtomicBoolean writingStarted = new AtomicBoolean();
 
     private long maxLogFileSize = 1024 * 1024;
     private long writtenBytes = 0;
@@ -440,7 +443,6 @@ public class FileCommitLog extends CommitLog {
         @Override
         public void run() {
             try {
-                openNewLedger();
                 List<LogEntryHolderFuture> syncNeeded = new ArrayList<>();
                 long unsyncedBytes = 0;
                 int unsyncedCount = 0;
@@ -653,6 +655,9 @@ public class FileCommitLog extends CommitLog {
             }
             names.sort(Comparator.comparing(Path::toString));
 
+            // the highest ledger found in the files: currentLedgerId can be higher than any file,
+            // when a previous recovery pass moved it to the ledger of the checkpoint
+            long lastLedgerId = 0;
             long offset = -1;
             for (Path p : names) {
                 LOGGER.log(Level.INFO, "tablespace {1}, logfile is {0}", new Object[]{p.toAbsolutePath(), tableSpaceName});
@@ -660,6 +665,7 @@ public class FileCommitLog extends CommitLog {
                 String name = (p.getFileName() + "").replace(LOGFILEEXTENSION, "");
                 long ledgerId = Long.parseLong(name, 16);
 
+                lastLedgerId = Math.max(lastLedgerId, ledgerId);
                 currentLedgerId = Math.max(currentLedgerId, ledgerId);
                 offset = -1;
 
@@ -678,7 +684,31 @@ public class FileCommitLog extends CommitLog {
                 }
             }
 
-            recoveredLogSequence = new LogSequenceNumber(currentLedgerId, offset);
+            // never mix the ledger of one position with the offset of another
+            recoveredLogSequence = new LogSequenceNumber(lastLedgerId, offset);
+
+            if (snapshotSequenceNumber.after(recoveredLogSequence)) {
+                // The data checkpoint is ahead of the end of the log. Log entries written after
+                // the checkpoint, if there were any, are gone: log files were lost (for instance the log directory
+                // was wiped while the data directory survived), or entries acknowledged before
+                // they reached the disk were lost in a crash. Go on from the checkpoint position,
+                // so that the next ledger is above the ledger of the checkpoint: reopening a lower
+                // ledger would make log positions go backwards, behind the data, and would reuse
+                // the epoch and therefore the transaction ids of an earlier boot.
+                // This protects only the ledgers up to the one of the checkpoint. If the log
+                // directory is lost before a checkpoint is written in or after the ledger opened
+                // by the last boot, the checkpoint is still in an earlier ledger, so the ledger
+                // ids that follow it are opened again, and the epochs of the boots that had
+                // opened them are reused, with their transaction ids.
+                // Both recovery passes of a leader boot get here, so this is reported twice.
+                LOGGER.log(Level.SEVERE, "Tablespace {0}: the transaction log in {1} ends at {2}, before the last checkpoint at {3}: "
+                        + "log entries written after the checkpoint may have been lost (missing log files, or a crash before "
+                        + "they were written to disk). Continuing from the checkpoint, the log will continue after ledger {4}",
+                        new Object[]{tableSpaceName, logDirectory, recoveredLogSequence, snapshotSequenceNumber,
+                                Long.toString(Math.max(currentLedgerId, snapshotSequenceNumber.ledgerId))});
+                currentLedgerId = Math.max(currentLedgerId, snapshotSequenceNumber.ledgerId);
+                recoveredLogSequence = snapshotSequenceNumber;
+            }
 
             LOGGER.log(Level.INFO, "Tablespace {1}, max ledgerId is {0}", new Object[]{currentLedgerId, tableSpaceName});
         } catch (IOException | RuntimeException err) {
@@ -738,10 +768,29 @@ public class FileCommitLog extends CommitLog {
         }
     }
 
+    /**
+     * The ledger opened here is one above the highest log file found by {@link #recovery}, or
+     * above the ledger of the checkpoint if the log ends before it, and the last log file is never
+     * deleted by {@link #dropOldLedgers}, so the id grows across restarts.
+     */
     @Override
-    public void startWriting(int expectedReplicaCount) throws LogNotAvailableException {
+    public long startWriting(int expectedReplicaCount) throws LogNotAvailableException {
+        if (!writingStarted.compareAndSet(false, true)) {
+            // opening a new ledger now would close the writer under the spool thread
+            throw new IllegalStateException("startWriting already called on the commit log of tablespace " + tableSpaceName);
+        }
         ensureDirectories();
+        // open the first ledger in the caller thread, so that its id is known on return
+        final long ledgerId;
+        try {
+            openNewLedger();
+            ledgerId = writer.ledgerId;
+        } catch (LogNotAvailableException err) {
+            failed = true;
+            throw err;
+        }
         this.spool.start();
+        return ledgerId;
     }
 
     private void ensureDirectories() throws LogNotAvailableException {

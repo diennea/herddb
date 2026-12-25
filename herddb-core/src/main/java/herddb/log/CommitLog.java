@@ -82,7 +82,27 @@ public abstract class CommitLog implements AutoCloseable {
 
     public abstract LogSequenceNumber getLastSequenceNumber();
 
-    public abstract void startWriting(int expectedReplicaCount) throws LogNotAvailableException;
+    /**
+     * Makes this log writable, for the leader of the tablespace, and returns the epoch of this
+     * leadership: a non-negative number strictly greater than every epoch returned before for the
+     * same tablespace, including by previous boots of this node and by previous leaders. The epoch
+     * is used to make transaction ids unique across epochs.
+     * <p>
+     * A durable log opens here the first ledger it writes to and returns its id, which must be
+     * greater than every ledger id ever written for the tablespace. A log that keeps nothing
+     * across restarts may return a counter instead, unrelated to the ledger ids of the sequence
+     * numbers it writes.
+     * <p>
+     * The one accepted exception is a durable log whose files are lost while the data survives:
+     * the log then continues after the ledger of the last data checkpoint. If that checkpoint is
+     * in a ledger before the one opened by the last call, the ledger ids that follow it are opened
+     * again, and with them the epochs of the boots that had opened them.
+     *
+     * @param expectedReplicaCount the number of replicas of the tablespace
+     * @return the epoch, never negative: for a durable log the id of the ledger opened
+     * @throws LogNotAvailableException if the ledger cannot be opened
+     */
+    public abstract long startWriting(int expectedReplicaCount) throws LogNotAvailableException;
 
     public abstract void clear() throws LogNotAvailableException;
 

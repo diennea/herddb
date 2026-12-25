@@ -169,7 +169,7 @@ public class TableSpaceManager {
     private final ConcurrentHashMap<String, AbstractIndexManager> indexes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Map<String, AbstractIndexManager>> indexesByTable = new ConcurrentHashMap<>();
     private final StampedLock generalLock = new StampedLock();
-    private final AtomicLong newTransactionId = new AtomicLong();
+    private final TransactionIdAllocator transactionIds;
     private final DBManager dbmanager;
     private volatile FollowerThread followerThread;
     private final ExecutorService callbacksExecutor;
@@ -213,6 +213,7 @@ public class TableSpaceManager {
         this.dataStorageManager = dataStorageManager;
         this.log = log;
         this.tableSpaceName = tableSpaceName;
+        this.transactionIds = new TransactionIdAllocator(tableSpaceName);
         this.tableSpaceUUID = tableSpaceUUID;
         this.virtual = virtual;
         this.tablespaceStasLogger = this.dbmanager.getStatsLogger().scope(this.tableSpaceName);
@@ -300,6 +301,7 @@ public class TableSpaceManager {
         }
         dataStorageManager.loadTransactions(logSequenceNumber, tableSpaceUUID, t -> {
             transactions.put(t.transactionId, t);
+            transactionIds.observe(t.transactionId);
             LOGGER.log(Level.FINER, "{0} {1} tx {2} at boot lsn {3}", new Object[]{nodeId, tableSpaceName, t.transactionId, t.lastSequenceNumber});
             try {
                 if (t.newTables != null) {
@@ -378,7 +380,15 @@ public class TableSpaceManager {
             case LogEntryType.BEGINTRANSACTION: {
                 long id = entry.transactionId;
                 Transaction transaction = new Transaction(id, tableSpaceName, position);
-                transactions.put(id, transaction);
+                Transaction previous = transactions.put(id, transaction);
+                if (previous != null) {
+                    // a log written by a version that reused ids can hold this, and so can a restore that brings in a
+                    // transaction with the same id between the allocation and the write of the BEGIN: replace the pending
+                    // transaction as older versions did, failing would block the replay
+                    LOGGER.log(Level.SEVERE, "tablespace {0}: transaction {1} begun again at {2} while still pending (begun at {3}). "
+                            + "The pending transaction is replaced and the changes it holds, if any, are discarded: {4}",
+                            new Object[]{tableSpaceName, Long.toString(id), transaction.lastSequenceNumber, previous.lastSequenceNumber, previous});
+                }
             }
             break;
             case LogEntryType.ROLLBACKTRANSACTION: {
@@ -715,7 +725,8 @@ public class TableSpaceManager {
         // ensure we do not have any data on disk and in memory
 
         actualLogSequenceNumber = LogSequenceNumber.START_OF_TIME;
-        newTransactionId.set(0);
+        // transaction ids are deliberately not reset: a follower never issues transaction ids,
+        // and ids already seen must never be issued again by this node
         LOGGER.log(Level.INFO, "tablespace " + tableSpaceName + " at downloadTableSpaceData " + tables + ", " + indexes + ", " + transactions);
         for (AbstractTableManager manager : tables.values()) {
             // this is like a truncate table, and it releases all pages
@@ -999,6 +1010,10 @@ public class TableSpaceManager {
     public void restoreRawDumpedTransactions(List<Transaction> entries) {
         for (Transaction ld : entries) {
             LOGGER.log(Level.INFO, "restore transaction " + ld);
+            // The id is deliberately not observed: it was issued by the source cluster, in the
+            // range of one of its epochs, and every restored transaction is discarded by
+            // restoreFinished. Observing it could move the counter of this tablespace far into
+            // a range that a later epoch of this tablespace starts below, or close to overflow.
             transactions.put(ld.transactionId, ld);
         }
     }
@@ -1194,6 +1209,7 @@ public class TableSpaceManager {
                     try {
                         log.followTheLeader(actualLogSequenceNumber, (LogSequenceNumber num, LogEntry u) -> {
                             try {
+                                transactionIds.observe(u.transactionId);
                                 apply(new CommitLogResult(num, false, true), u, false);
                             } catch (Throwable t) {
                                 throw new RuntimeException(t);
@@ -1249,7 +1265,8 @@ public class TableSpaceManager {
 
             // every pending transaction MUST be rollback back
             List<Long> pending_transactions = new ArrayList<>(this.transactions.keySet());
-            log.startWriting(expectedReplicaCount);
+            long epoch = log.startWriting(expectedReplicaCount);
+            transactionIds.seedForEpoch(epoch);
             LOGGER.log(Level.INFO, "startAsLeader {0} tablespace {1} log, there were {2} pending transactions to be rolledback", new Object[]{nodeId, tableSpaceName, pending_transactions.size()});
             for (long tx : pending_transactions) {
                 forceTransactionRollback(tx);
@@ -2117,9 +2134,25 @@ public class TableSpaceManager {
         }
     }
 
+    /**
+     * Issues the id of a transaction that is about to begin. Every BEGIN must take its id from
+     * here, before taking any lock or writing to the log.
+     */
+    private long newTransactionIdForBegin() throws StatementExecutionException {
+        long id = transactionIds.next();
+        // best effort, restoreRawDumpedTransactions takes no lock: a restore puts source ids in
+        // transactions without observing them, so a local BEGIN can collide; refuse before
+        // writing to the log
+        if (transactions.containsKey(id)) {
+            throw new StatementExecutionException("cannot begin transaction " + id + " on tablespace " + tableSpaceName
+                    + ", a transaction with the same id is already pending");
+        }
+        return id;
+    }
+
     private CompletableFuture<StatementExecutionResult> beginTransactionAsync(StatementEvaluationContext context, boolean releaseLock) throws StatementExecutionException {
 
-        long id = newTransactionId.incrementAndGet();
+        long id = newTransactionIdForBegin();
 
         LogEntry entry = LogEntryFactory.beginTransaction(id);
         CommitLogResult pos;
@@ -2288,6 +2321,7 @@ public class TableSpaceManager {
                 throw new RuntimeException("System was requested to stop, aborting recovery at " + t);
             }
             try {
+                transactionIds.observe(u.transactionId);
                 apply(new CommitLogResult(t, false, true), u, true);
             } catch (DDLException | DataStorageManagerException err) {
                 throw new RuntimeException(err);
