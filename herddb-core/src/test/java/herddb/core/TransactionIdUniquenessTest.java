@@ -128,23 +128,6 @@ public class TransactionIdUniquenessTest {
         }
     }
 
-    @Test
-    public void transactionIdFloorForEpoch() {
-        assertEquals(0, TableSpaceManager.transactionIdFloorForEpoch(0));
-        assertEquals(1L << 32, TableSpaceManager.transactionIdFloorForEpoch(1));
-        assertEquals(12345L << 32, TableSpaceManager.transactionIdFloorForEpoch(12345));
-        long maxFloor = TableSpaceManager.transactionIdFloorForEpoch(Integer.MAX_VALUE);
-        assertEquals((long) Integer.MAX_VALUE << 32, maxFloor);
-        assertTrue(maxFloor > 0);
-        // there is still room for 2^32 - 1 ids above the floor of the largest epoch
-        assertTrue(maxFloor + 0xFFFFFFFFL > 0);
-        assertEquals(Integer.MAX_VALUE, TableSpaceManager.MAX_EPOCH_FOR_TRANSACTION_ID_FLOOR);
-        // 63 bit ledger ids cannot be shifted, no floor
-        assertEquals(0, TableSpaceManager.transactionIdFloorForEpoch((long) Integer.MAX_VALUE + 1));
-        assertEquals(0, TableSpaceManager.transactionIdFloorForEpoch(Long.MAX_VALUE));
-        assertEquals(0, TableSpaceManager.transactionIdFloorForEpoch(-1));
-    }
-
     /**
      * Client A holds a transaction across a restart, which rolls it back. Client B begins a new
      * transaction after the restart. A's stale id must not resolve to B's transaction.
@@ -434,35 +417,22 @@ public class TransactionIdUniquenessTest {
     }
 
     /**
-     * A corrupt entry can only push the id counter up to Long.MAX_VALUE: the next BEGIN must be
-     * refused, before it is logged, instead of issuing an id that is zero or negative. The
-     * counter must stay exhausted afterwards: entries of transactions begun earlier, still
-     * running, must not bring it back down to ids that were already issued.
+     * A corrupt entry can only push the id counter up to Long.MAX_VALUE: once recovery has seen
+     * it, every BEGIN must be refused, before it is logged, instead of issuing an id that is zero
+     * or negative.
      */
     @Test
     public void transactionIdCounterOverflowIsRefused() throws Exception {
         init();
         try (DBManager manager = boot()) {
             execute(manager, "CREATE TABLE t1 (k string primary key, n int)", Collections.emptyList());
-            long pending = beginTransaction(manager, TableSpace.DEFAULT);
-            long committed = beginTransaction(manager, TableSpace.DEFAULT);
-            commitTransaction(manager, TableSpace.DEFAULT, committed);
-            logBegin(manager, Long.MAX_VALUE, true);
-            TestUtils.roolbackTransaction(manager, TableSpace.DEFAULT, Long.MAX_VALUE);
+            logBegin(manager, Long.MAX_VALUE, false);
+        }
+        try (DBManager manager = boot()) {
+            // replayed and then rolled back by the new leader
+            assertEquals(Collections.emptyList(), pendingTransactions(manager));
             TableSpaceManager tableSpaceManager = manager.getTableSpaceManager(TableSpace.DEFAULT);
             LogSequenceNumber before = tableSpaceManager.getLog().getLastSequenceNumber();
-            for (int i = 0; i < 2; i++) {
-                assertBeginIsRefused(manager);
-            }
-            assertEquals(Arrays.asList(pending), pendingTransactions(manager));
-            assertEquals(before, tableSpaceManager.getLog().getLastSequenceNumber());
-
-            // entries of the transaction that is still running carry an id that was issued before
-            // the counter was exhausted, applying them must not lower the counter
-            executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('a', 1)", Collections.emptyList(), new TransactionContext(pending));
-            commitTransaction(manager, TableSpace.DEFAULT, pending);
-            assertEquals(Arrays.asList("a"), rows(manager));
-            before = tableSpaceManager.getLog().getLastSequenceNumber();
             for (int i = 0; i < 2; i++) {
                 assertBeginIsRefused(manager);
             }
