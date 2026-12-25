@@ -106,16 +106,27 @@ final class TransactionIdAllocator {
      * Tracking the largest id found in the checkpoint and in the replayed log is not enough on its
      * own, because ids of transactions that ended before the last checkpoint are no longer in the
      * log. So the epoch, which is the id of the first ledger written by the new leader, is put in
-     * the high bits: every epoch gets a range of 2^32 ids, and ids of a later epoch are greater
-     * than ids of every earlier epoch as long as an epoch does not issue more than 2^32 (about 4.3
-     * billion) transactions.
+     * the high bits: the leader of epoch E issues ids from E * 2^32 upwards.
+     * <p>
+     * A leader keeps issuing ids from its own range when its log rolls over to new ledgers, and
+     * the epoch of the next leader is above every ledger written so far, including those. So the
+     * ids of a leader that wrote k ledgers can only reach the range of the next leader if it
+     * issued at least k * 2^32 ids: on average 2^32 (about 4.3 billion) BEGINs in each of its
+     * ledgers. A BEGIN takes 30 bytes in a file log, so that would be a single ledger of about 120
+     * GiB of BEGINs alone, while by default a file log rolls over at 64 MiB (txlog.maxfilesize)
+     * and a BookKeeper log at 1 GiB (server.bookkeeper.ledgers.max.size). With BookKeeper the
+     * margin is wider still, because ledger ids are shared by all the tablespaces of the cluster.
      * <p>
      * File ledger ids are small sequential numbers. BookKeeper ledger ids, with the
      * hierarchical ledger manager that HerdDB configures, are 31 bit ZooKeeper sequence numbers
      * until 2^31 ledgers have been created in the cluster; after that BookKeeper switches to 63 bit
      * ids, and other ledger managers may hand out 63 bit ids from the start. For an epoch above
      * {@link #MAX_EPOCH} the shift would overflow, so no floor is applied and uniqueness relies
-     * only on the ids observed in the checkpoint and in the log.
+     * only on the ids observed in the checkpoint and in the log: ids of transactions that ended
+     * before the last checkpoint can then be issued again.
+     * <p>
+     * See also {@link herddb.log.CommitLog#startWriting(int)} for the case of a lost log, in which
+     * an epoch can be reused.
      *
      * @param epoch the id of the first ledger the new leader is writing to
      * @return the lowest transaction id for this epoch, 0 if no floor can be derived
