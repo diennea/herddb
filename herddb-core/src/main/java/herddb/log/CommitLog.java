@@ -82,22 +82,22 @@ public abstract class CommitLog implements AutoCloseable {
 
     public abstract LogSequenceNumber getLastSequenceNumber();
 
-    public abstract void startWriting(int expectedReplicaCount) throws LogNotAvailableException;
-
     /**
-     * Id of the ledger this log is currently writing to. It is meaningful only after
-     * {@link #startWriting(int)} has returned, and right after that call it identifies the first
-     * ledger of the current leadership epoch of the tablespace.
+     * Makes this log writable, for the leader of the tablespace, and returns the epoch of this
+     * leadership: a non-negative number strictly greater than every epoch returned before for the
+     * same tablespace, including by previous boots of this node and by previous leaders. The epoch
+     * is used to make transaction ids unique across epochs.
      * <p>
-     * Implementations must guarantee that the ledger opened by a {@link #startWriting(int)} has an
-     * id strictly greater than every ledger id ever written for the same tablespace before, including
-     * by previous boots of this node and by previous leaders. The ledger id is therefore a
-     * monotonic, non-negative epoch number, which is used to make transaction ids unique across
-     * epochs.
+     * A durable log opens here the first ledger it writes to and returns its id, which must be
+     * greater than every ledger id ever written for the tablespace. A log that keeps nothing
+     * across restarts may return a counter instead, unrelated to the ledger ids of the sequence
+     * numbers it writes.
      *
-     * @return the id of the current ledger, never negative
+     * @param expectedReplicaCount the number of replicas of the tablespace
+     * @return the epoch, never negative: for a durable log the id of the ledger opened
+     * @throws LogNotAvailableException if the ledger cannot be opened
      */
-    public abstract long getCurrentLedgerId();
+    public abstract long startWriting(int expectedReplicaCount) throws LogNotAvailableException;
 
     public abstract void clear() throws LogNotAvailableException;
 

@@ -1265,8 +1265,8 @@ public class TableSpaceManager {
 
             // every pending transaction MUST be rollback back
             List<Long> pending_transactions = new ArrayList<>(this.transactions.keySet());
-            log.startWriting(expectedReplicaCount);
-            transactionIds.seedForEpoch(log.getCurrentLedgerId());
+            long epoch = log.startWriting(expectedReplicaCount);
+            transactionIds.seedForEpoch(epoch);
             LOGGER.log(Level.INFO, "startAsLeader {0} tablespace {1} log, there were {2} pending transactions to be rolledback", new Object[]{nodeId, tableSpaceName, pending_transactions.size()});
             for (long tx : pending_transactions) {
                 forceTransactionRollback(tx);

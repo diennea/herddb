@@ -767,33 +767,29 @@ public class FileCommitLog extends CommitLog {
         }
     }
 
+    /**
+     * The ledger opened here is one above the highest log file found by {@link #recovery}, or
+     * above the ledger of the checkpoint if the log ends before it, and the last log file is never
+     * deleted by {@link #dropOldLedgers}, so the id grows across restarts.
+     */
     @Override
-    public void startWriting(int expectedReplicaCount) throws LogNotAvailableException {
+    public long startWriting(int expectedReplicaCount) throws LogNotAvailableException {
         if (!writingStarted.compareAndSet(false, true)) {
             // opening a new ledger now would close the writer under the spool thread
             throw new IllegalStateException("startWriting already called on the commit log of tablespace " + tableSpaceName);
         }
         ensureDirectories();
-        // open the first ledger in the caller thread, so that getCurrentLedgerId() is
-        // meaningful as soon as this method returns
+        // open the first ledger in the caller thread, so that its id is known on return
+        final long ledgerId;
         try {
             openNewLedger();
+            ledgerId = writer.ledgerId;
         } catch (LogNotAvailableException err) {
             failed = true;
             throw err;
         }
         this.spool.start();
-    }
-
-    /**
-     * The ledger opened by {@link #startWriting(int)} is one above the highest log file found by
-     * {@link #recovery}, and the last log file is never deleted by {@link #dropOldLedgers}, so the
-     * id grows across restarts.
-     */
-    @Override
-    public long getCurrentLedgerId() {
-        final CommitFileWriter _writer = this.writer;
-        return _writer != null ? _writer.ledgerId : currentLedgerId;
+        return ledgerId;
     }
 
     private void ensureDirectories() throws LogNotAvailableException {

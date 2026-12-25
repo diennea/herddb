@@ -96,15 +96,14 @@ public class FileCommitLogTest {
         try (FileCommitLogManager manager = new FileCommitLogManager(folder.newFolder().toPath())) {
             manager.start();
             try (CommitLog log = manager.createCommitLog("tt", "aa", "nodeid")) {
-                log.startWriting(1);
-                long ledgerId = log.getCurrentLedgerId();
+                long ledgerId = log.startWriting(1);
+                assertEquals(1, ledgerId);
                 FileCommitLog.CommitFileWriter writer = ((FileCommitLog) log).getWriter();
                 try {
                     log.startWriting(1);
                     fail("second startWriting must fail");
                 } catch (IllegalStateException expected) {
                 }
-                assertEquals(ledgerId, log.getCurrentLedgerId());
                 assertSame(writer, ((FileCommitLog) log).getWriter());
                 LogSequenceNumber lsn = log.log(LogEntryFactory.beginTransaction(0), true).getLogSequenceNumber();
                 assertEquals(ledgerId, lsn.ledgerId);
@@ -153,8 +152,7 @@ public class FileCommitLogTest {
                 log.recovery(log.getLastSequenceNumber(), (lsn, entry) -> replayed.incrementAndGet(), true);
                 assertEquals(checkpoint, log.getLastSequenceNumber());
                 assertEquals(0, replayed.get());
-                log.startWriting(1);
-                assertEquals(3, log.getCurrentLedgerId());
+                assertEquals(3, log.startWriting(1));
                 assertEquals(3, log.log(LogEntryFactory.beginTransaction(0), true).getLogSequenceNumber().ledgerId);
             }
         }

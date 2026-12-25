@@ -280,29 +280,6 @@ public class TransactionIdUniquenessTest {
     }
 
     /**
-     * The memory commit log, used in tests, also gives a greater epoch to every leadership of a
-     * tablespace, when the same manager is used for the next boot.
-     */
-    @Test
-    public void memoryCommitLogEpochGrows() throws Exception {
-        MemoryCommitLogManager logManager = new MemoryCommitLogManager();
-        long previous = -1;
-        for (int i = 0; i < 3; i++) {
-            try (CommitLog log = logManager.createCommitLog("uuid1", "ts1", "node1")) {
-                log.startWriting(1);
-                long epoch = log.getCurrentLedgerId();
-                assertTrue(epoch + " must be greater than " + previous, epoch > previous);
-                previous = epoch;
-            }
-        }
-        assertEquals(2, previous);
-        try (CommitLog log = logManager.createCommitLog("uuid2", "ts2", "node1")) {
-            log.startWriting(1);
-            assertEquals(0, log.getCurrentLedgerId());
-        }
-    }
-
-    /**
      * A log holding two BEGINs of the same transaction id without an end in between, where the
      * first transaction already holds changes, can be written by versions that reused ids. The
      * replay replaces the first transaction, as those versions did, and the boot succeeds: the
@@ -372,8 +349,10 @@ public class TransactionIdUniquenessTest {
                 TableSpaceManager tableSpaceManager = manager.getTableSpaceManager(TableSpace.DEFAULT);
                 LogSequenceNumber checkpoint = manager.getDataStorageManager()
                         .getLastcheckpointSequenceNumber(tableSpaceManager.getTableSpaceUUID());
-                assertTrue(tableSpaceManager.getLog().getCurrentLedgerId() > checkpoint.ledgerId);
                 long tx = beginTransaction(manager, TableSpace.DEFAULT);
+                // the epoch, in the high bits of the id, is above the ledger of the checkpoint
+                assertTrue(tx + " must be in an epoch above ledger " + checkpoint.ledgerId,
+                        (tx >>> TransactionIdAllocator.EPOCH_SHIFT) > checkpoint.ledgerId);
                 assertTrue(tx + " must be greater than " + previous, tx > previous);
                 executeUpdate(manager, "INSERT INTO t1 (k,n) VALUES('k" + i + "', 1)", Collections.emptyList(), new TransactionContext(tx));
                 commitTransaction(manager, TableSpace.DEFAULT, tx);

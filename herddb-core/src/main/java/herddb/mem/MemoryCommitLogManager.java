@@ -62,8 +62,6 @@ public class MemoryCommitLogManager extends CommitLogManager {
 
             AtomicLong offset = new AtomicLong(-1);
 
-            private volatile long currentLedgerId;
-
             @Override
             public CommitLogResult log(LogEntry entry, boolean synch) throws LogNotAvailableException {
                 if (isHasListeners()) {
@@ -117,14 +115,10 @@ public class MemoryCommitLogManager extends CommitLogManager {
             }
 
             @Override
-            public void startWriting(int expectedReplicaCount) throws LogNotAvailableException {
-                // the first epoch of a tablespace is 0, then 1, 2...
-                currentLedgerId = epochs.computeIfAbsent(tableSpace, k -> new AtomicLong(-1)).incrementAndGet();
-            }
-
-            @Override
-            public long getCurrentLedgerId() {
-                return currentLedgerId;
+            public long startWriting(int expectedReplicaCount) throws LogNotAvailableException {
+                // the first epoch of a tablespace is 0, then 1, 2...: a counter, not a ledger id,
+                // since every sequence number this log writes uses ledger 1
+                return epochs.computeIfAbsent(tableSpace, k -> new AtomicLong(-1)).incrementAndGet();
             }
 
             @Override
