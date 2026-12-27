@@ -669,12 +669,12 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
                 if (serverConfiguration.getBoolean(ServerConfiguration.PROPERTY_JMX_ENABLE, ServerConfiguration.PROPERTY_JMX_ENABLE_DEFAULT)) {
                     JMXUtils.registerTableSpaceManagerStatsMXBean(tableSpaceName, manager.getStats());
                 }
-            } catch (TableSpaceCannotBeServedHereException contentIsNotHere) {
+            } catch (TableSpaceCannotBeServedHereException refused) {
                 tablesSpaces.remove(tableSpaceName);
-                closeAfterFailedBoot(manager, tableSpaceName, contentIsNotHere);
-                reportRefusedTableSpace(tableSpaceName, bootAttempt, contentIsNotHere);
+                closeAfterFailedBoot(manager, tableSpaceName, refused);
+                reportRefusedTableSpace(tableSpaceName, bootAttempt, refused);
                 refusedTableSpaceBoots.refused(bootAttempt);
-                throw contentIsNotHere;
+                throw refused;
             } catch (DataStorageManagerException | LogNotAvailableException | MetadataStorageManagerException | DDLException t) {
                 LOGGER.log(Level.SEVERE, "Error Booting tablespace {0} on {1}", new Object[]{tableSpaceName, nodeId});
                 LOGGER.log(Level.SEVERE, "Error", t);
@@ -752,15 +752,15 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
      * </p>
      */
     private void reportRefusedTableSpace(
-            String tableSpaceName, PacedRetries.Attempt bootAttempt, TableSpaceCannotBeServedHereException contentIsNotHere
+            String tableSpaceName, PacedRetries.Attempt bootAttempt, TableSpaceCannotBeServedHereException refused
     ) {
         if (bootAttempt.reportInFull()) {
             LOGGER.log(Level.SEVERE, "Tablespace " + tableSpaceName + " cannot be served on node " + nodeId
                     + ". The rest of this node keeps running and the tablespace is booted again in "
-                    + bootAttempt.retryIn() + " ms", contentIsNotHere);
+                    + bootAttempt.retryIn() + " ms", refused);
         } else {
             LOGGER.log(Level.WARNING, "Tablespace " + tableSpaceName + " is still not served on node " + nodeId
-                    + ": " + contentIsNotHere.getReasonInBrief() + ". The tablespace is booted again in "
+                    + ": " + refused.getReasonInBrief() + ". The tablespace is booted again in "
                     + bootAttempt.retryIn() + " ms");
         }
     }
@@ -1592,7 +1592,7 @@ public class DBManager implements AutoCloseable, MetadataChangeListener {
                 currentTableSpaceMetadata.put(tableSpaceMetadata.uuid, tableSpaceMetadata);
                 try {
                     handleTableSpace(tableSpaceMetadata);
-                } catch (TableSpaceCannotBeServedHereException contentIsNotHere) {
+                } catch (TableSpaceCannotBeServedHereException refused) {
                     // This node stays up. Stopping the process is meant for a tablespace whose state is unknown and
                     // that a restart may well find healthy; this one is known and a restart does not change it. It
                     // is either repairable only by an operator, with commands that need a node alive to receive

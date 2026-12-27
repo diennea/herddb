@@ -20,11 +20,16 @@
 
 package herddb.core;
 
+import static herddb.utils.TestUtils.expectThrows;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import herddb.mem.MemoryCommitLogManager;
+import herddb.mem.MemoryDataStorageManager;
+import herddb.mem.MemoryMetadataStorageManager;
+import herddb.server.ServerConfiguration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.concurrent.TimeUnit;
@@ -286,6 +291,82 @@ public class PacedRetriesTest {
         assertNotNull("the attempt that a wait was holding back is held back again although it was never refused"
                 + " again, so an attempt that keeps being asked for is made once and then remembered",
                 retries.due(A_TABLESPACE, A_SITUATION));
+    }
+
+    /**
+     * A wait that is not positive is refused, naming the property it comes from: it would retry a refusal at every
+     * pass of the activator, which is exactly what the waits exist to prevent.
+     */
+    @Test
+    public void testAWaitThatIsNotPositiveIsRefused() {
+        for (long notPositive : new long[]{0, -1}) {
+            IllegalArgumentException first = expectThrows(IllegalArgumentException.class,
+                    () -> new PacedRetries(notPositive, MAX_DELAY));
+            assertTrue("the refusal of a first wait of " + notPositive + " does not name the property it comes"
+                    + " from: " + first.getMessage(),
+                    first.getMessage().contains(ServerConfiguration.PROPERTY_REFUSAL_FIRST_RETRY_DELAY));
+
+            IllegalArgumentException max = expectThrows(IllegalArgumentException.class,
+                    () -> new PacedRetries(FIRST_DELAY, notPositive));
+            assertTrue("the refusal of a longest wait of " + notPositive + " does not name the property it comes"
+                    + " from: " + max.getMessage(),
+                    max.getMessage().contains(ServerConfiguration.PROPERTY_REFUSAL_MAX_RETRY_DELAY));
+        }
+    }
+
+    /**
+     * A first wait longer than the longest one is refused, naming both properties: it would be cut down to the
+     * longest at the second refusal, so the configuration does not say what it seems to say.
+     */
+    @Test
+    public void testAFirstWaitLongerThanTheLongestIsRefused() {
+        IllegalArgumentException error = expectThrows(IllegalArgumentException.class,
+                () -> new PacedRetries(MAX_DELAY + 1, MAX_DELAY));
+        assertTrue("the refusal does not name the first wait: " + error.getMessage(),
+                error.getMessage().contains(ServerConfiguration.PROPERTY_REFUSAL_FIRST_RETRY_DELAY));
+        assertTrue("the refusal does not name the longest wait: " + error.getMessage(),
+                error.getMessage().contains(ServerConfiguration.PROPERTY_REFUSAL_MAX_RETRY_DELAY));
+
+        assertNotNull("a first wait equal to the longest one is a valid configuration, every retry waits the same",
+                new PacedRetries(MAX_DELAY, MAX_DELAY).due(A_TABLESPACE, A_SITUATION));
+    }
+
+    /**
+     * The longest wait can be as long as a {@code long} allows. Below it the wait doubles as usual, and a wait that
+     * reaches it holds the next attempt back rather than wrapping around into the past, where every pass of the
+     * activator would find the attempt due again.
+     */
+    @Test
+    public void testTheLongestPossibleWaitHoldsTheNextAttemptBack() throws Exception {
+        PacedRetries doubling = new PacedRetries(FIRST_DELAY, Long.MAX_VALUE);
+        long expected = FIRST_DELAY;
+        for (int refusal = 0; refusal < 5; refusal++) {
+            PacedRetries.Attempt attempt = waitUntilDue(doubling, A_TABLESPACE, A_SITUATION);
+            assertEquals("refusal number " + (refusal + 1) + " buys the wrong wait when the longest wait is as long"
+                    + " as it can be", expected, attempt.retryIn());
+            doubling.refused(attempt);
+            expected *= 2;
+        }
+
+        PacedRetries longest = new PacedRetries(Long.MAX_VALUE, Long.MAX_VALUE);
+        longest.refused(longest.due(ANOTHER_TABLESPACE, A_SITUATION));
+        assertNull("a refusal that buys the longest possible wait did not hold the next attempt back, so the attempt"
+                + " is made again at every pass of the activator", longest.due(ANOTHER_TABLESPACE, A_SITUATION));
+    }
+
+    /**
+     * A node configured with waits that cannot work does not start at all, rather than starting and retrying its
+     * refusals in a way nobody asked for.
+     */
+    @Test
+    public void testANodeWithWaitsThatCannotWorkDoesNotStart() {
+        ServerConfiguration configuration = new ServerConfiguration()
+                .set(ServerConfiguration.PROPERTY_REFUSAL_FIRST_RETRY_DELAY, 0L);
+        IllegalArgumentException error = expectThrows(IllegalArgumentException.class,
+                () -> new DBManager("localhost", new MemoryMetadataStorageManager(), new MemoryDataStorageManager(),
+                        new MemoryCommitLogManager(), null, null, configuration, null).close());
+        assertTrue("the refusal does not name the property that is wrong: " + error.getMessage(),
+                error.getMessage().contains(ServerConfiguration.PROPERTY_REFUSAL_FIRST_RETRY_DELAY));
     }
 
     /**

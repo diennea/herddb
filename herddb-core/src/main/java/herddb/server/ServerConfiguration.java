@@ -198,6 +198,10 @@ public final class ServerConfiguration {
      * The default is the cadence of the activator itself, so the attempt that follows a refusal by one pass is made
      * as it would be without any pacing: it is the one most likely to find that something has changed.
      * </p>
+     * <p>
+     * In milliseconds. It must be greater than 0 and not greater than {@link #PROPERTY_REFUSAL_MAX_RETRY_DELAY},
+     * otherwise the server does not start.
+     * </p>
      */
     public static final String PROPERTY_REFUSAL_FIRST_RETRY_DELAY = "server.refusal.first.retry.delay";
     public static final long PROPERTY_REFUSAL_FIRST_RETRY_DELAY_DEFAULT = 1000L;
@@ -208,6 +212,10 @@ public final class ServerConfiguration {
      * the answer can change. None of the repairs an operator makes is waited out: they all change either the metadata
      * of the tablespace or the state of the node, and both drop the wait at once. What is waited out is a refusal that
      * ends on its own, the end of a restore that is running on the leader of the tablespace being one.
+     * <p>
+     * In milliseconds. It must be greater than 0 and not smaller than {@link #PROPERTY_REFUSAL_FIRST_RETRY_DELAY},
+     * otherwise the server does not start.
+     * </p>
      */
     public static final String PROPERTY_REFUSAL_MAX_RETRY_DELAY = "server.refusal.max.retry.delay";
     public static final long PROPERTY_REFUSAL_MAX_RETRY_DELAY_DEFAULT = 60_000L;

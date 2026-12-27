@@ -20,6 +20,7 @@
 
 package herddb.core;
 
+import herddb.server.ServerConfiguration;
 import java.util.Collection;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -71,7 +72,28 @@ final class PacedRetries {
      */
     private final ConcurrentMap<String, Refusal> refusals = new ConcurrentHashMap<>();
 
+    /**
+     * @param firstDelay how long the first retry of a refused attempt waits, in milliseconds, out of
+     * {@link ServerConfiguration#PROPERTY_REFUSAL_FIRST_RETRY_DELAY}
+     * @param maxDelay the longest wait, in milliseconds, out of {@link ServerConfiguration#PROPERTY_REFUSAL_MAX_RETRY_DELAY}
+     * @throws IllegalArgumentException if either wait is not positive, or the first one is longer than the longest:
+     * a wait of zero or less retries a refusal at every pass of the activator, which is what this class exists to
+     * prevent, and a first wait above the longest one would be cut down to it at the second refusal
+     */
     PacedRetries(long firstDelay, long maxDelay) {
+        if (firstDelay <= 0) {
+            throw new IllegalArgumentException(ServerConfiguration.PROPERTY_REFUSAL_FIRST_RETRY_DELAY
+                    + " must be greater than 0, it is " + firstDelay);
+        }
+        if (maxDelay <= 0) {
+            throw new IllegalArgumentException(ServerConfiguration.PROPERTY_REFUSAL_MAX_RETRY_DELAY
+                    + " must be greater than 0, it is " + maxDelay);
+        }
+        if (firstDelay > maxDelay) {
+            throw new IllegalArgumentException(ServerConfiguration.PROPERTY_REFUSAL_FIRST_RETRY_DELAY + " ("
+                    + firstDelay + ") must not be greater than " + ServerConfiguration.PROPERTY_REFUSAL_MAX_RETRY_DELAY
+                    + " (" + maxDelay + ")");
+        }
         this.firstDelay = firstDelay;
         this.maxDelay = maxDelay;
     }
@@ -91,7 +113,8 @@ final class PacedRetries {
         if (System.currentTimeMillis() < refusal.nextAttempt) {
             return null;
         }
-        long delay = Math.min(refusal.delay * 2, maxDelay);
+        // doubled without overflowing, however large the longest wait is configured to be
+        long delay = refusal.delay > maxDelay / 2 ? maxDelay : refusal.delay * 2;
         return new Attempt(key, situation, delay, delay > refusal.delay);
     }
 
@@ -99,8 +122,10 @@ final class PacedRetries {
      * Records that the attempt was refused, which is what pushes the next one away.
      */
     void refused(Attempt attempt) {
-        refusals.put(attempt.key,
-                new Refusal(attempt.situation, attempt.delay, System.currentTimeMillis() + attempt.delay));
+        long now = System.currentTimeMillis();
+        // a wait too long to be added to the current time ends at the end of time rather than in the past
+        long nextAttempt = attempt.delay > Long.MAX_VALUE - now ? Long.MAX_VALUE : now + attempt.delay;
+        refusals.put(attempt.key, new Refusal(attempt.situation, attempt.delay, nextAttempt));
     }
 
     /**
