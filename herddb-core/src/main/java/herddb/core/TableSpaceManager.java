@@ -411,10 +411,16 @@ public class TableSpaceManager {
                 try {
                     replayLog(logSequenceNumber, false, thisNodeIsTheLeader);
                 } catch (FullRecoveryNeededException fullRecoveryNeeded) {
-                    // a restore marker met by the leader never gets here: replayLog refuses to boot the tablespace
-                    // instead, because the leader is the one node that has nowhere to download the data from
+                    // A restore marker met by the leader normally never gets here: replayLog refuses to boot the
+                    // tablespace instead, because the leader is the one node that has nowhere to download the data
+                    // from. It still can, when the log itself asks for a download after the marker that opens a
+                    // restore, for a reason of its own, and the conclusion has to be that same refusal and not the
+                    // wait a replica is told to go through: the leader is not waiting for anybody.
                     LogSequenceNumber openRestore = restoreFromSnapshot;
                     if (openRestore != null) {
+                        if (thisNodeIsTheLeader) {
+                            throw restoreOfATableSpaceThisNodeDoesNotHold(fullRecoveryNeeded);
+                        }
                         throw restoreInProgressOnTheLeader(openRestore, fullRecoveryNeeded);
                     }
                     LOGGER.log(Level.SEVERE, nodeId + " full recovery of data is needed for tableSpace " + tableSpaceName, fullRecoveryNeeded);
@@ -703,6 +709,9 @@ public class TableSpaceManager {
                 Index index = Index.deserialize(entry.value.to_array());
                 AbstractTableManager tableManager = tables.get(index.table);
                 if (tableManager == null) {
+                    if (skippedWhileARestoreIsOpen(position, entry, index.table, recovery, source)) {
+                        break;
+                    }
                     throw entryForAMissingTable(position, entry, index.table, recovery, source);
                 }
                 if (entry.transactionId > 0) {
@@ -761,6 +770,9 @@ public class TableSpaceManager {
                 Table table = Table.deserialize(entry.value.to_array());
                 // the table is looked up by its uuid, as alterTable does: the entry can rename it
                 if (tables.values().stream().noneMatch(manager -> manager.getTable().uuid.equals(table.uuid))) {
+                    if (skippedWhileARestoreIsOpen(position, entry, table.name, recovery, source)) {
+                        break;
+                    }
                     throw entryForAMissingTable(position, entry, table.name, recovery, source);
                 }
                 alterTable(table, null);
@@ -833,11 +845,56 @@ public class TableSpaceManager {
                 && entry.type != LogEntryType.TABLE_CONSISTENCY_CHECK) {
             AbstractTableManager tableManager = tables.get(entry.tableName);
             if (tableManager == null) {
+                if (skippedWhileARestoreIsOpen(position, entry, entry.tableName, recovery, source)) {
+                    return;
+                }
                 throw entryForAMissingTable(position, entry, entry.tableName, recovery, source);
             }
             tableManager.apply(position, entry, recovery);
         }
 
+    }
+
+    /**
+     * Passes over a log entry about a table this node does not have, when it is met while replaying the log inside a
+     * restore from a snapshot that has not been closed yet.
+     * <p>
+     * The marker that opened the restore says that the content this node holds is obsolete: whatever it holds is
+     * going to be thrown away and replaced by a download from the leader as soon as the marker that closes the
+     * restore is read. An entry that cannot be applied to that obsolete content therefore changes nothing that will
+     * survive, and stopping on it would be worse than useless. The download it would ask for cannot be made while the
+     * restore is open, so the boot would be refused; and every later boot replays the log from the same checkpoint,
+     * because no checkpoint is taken while a restore is open, so it would meet the same entry before ever reaching the
+     * marker that closes the restore, and this node would never download the restored content at all.
+     * </p>
+     * <p>
+     * Nothing is lost by this, on any node. A node that meets the marker while replaying the log remembers it for the
+     * rest of the boot, so if it is the leader, or becomes the leader before the boot is over, it refuses to boot the
+     * tablespace, and if it is a replica it downloads the whole content once the restore is closed. The marker that
+     * closes the restore ends the passing over: anything that follows it is applied, or reported, as usual.
+     * </p>
+     * <p>
+     * Only entries replayed from the log while booting are passed over. Entries that come from a dump being restored
+     * are the restored content itself, so one that cannot be applied is a real error. Entries a follower reads from
+     * the leader while it is running would be just as obsolete, but they are kept to the usual rule on purpose: such
+     * an entry fails the tablespace manager, and the boot that follows replays the log and passes over it here.
+     * </p>
+     *
+     * @return whether the entry is to be passed over
+     */
+    private boolean skippedWhileARestoreIsOpen(
+            CommitLogResult position, LogEntry entry, String tableName, boolean recovery, EntrySource source
+    ) {
+        LogSequenceNumber openRestore = restoreFromSnapshot;
+        if (!recovery || source != EntrySource.LOG || openRestore == null) {
+            return false;
+        }
+        LOGGER.log(Level.WARNING, "Tablespace {0}: log entry of type {1} at {2} refers to table {3}, which does not"
+                + " exist on this node. The entry is skipped because a restore from a snapshot opened at {4} is not"
+                + " closed yet: the content this node holds is obsolete, and it is replaced by a download from the"
+                + " leader once the restore is closed", new Object[]{tableSpaceName, entry.type,
+                    describePosition(position), tableName, openRestore});
+        return true;
     }
 
     /**
@@ -949,7 +1006,9 @@ public class TableSpaceManager {
                 // node boots with the content it holds and downloads the new one as soon as the marker that closes
                 // the restore reaches it. What can still turn up in between, the no-op entries a leader writes when
                 // it is idle or what a statement that was already on its way when the restore opened wrote, is
-                // replayed like any other entry
+                // replayed like any other entry, except an entry about a table this node does not have: that one is
+                // skipped, see skippedWhileARestoreIsOpen, because it could only ask for a download the open
+                // restore does not allow, and the download that closes the restore replaces it anyway
                 LOGGER.log(Level.WARNING, "Tablespace {0} at {1}: {2}. The log ends inside the restore: the content"
                         + " of the tablespace is being replaced and this node does not hold the result yet",
                         new Object[]{tableSpaceName, markerPosition, restore});
@@ -962,10 +1021,12 @@ public class TableSpaceManager {
         if (started || isLeader()) {
             // Either this node is the one running the restore and it is writing the marker for the other nodes, or it
             // is a follower that has just been told that the content of the tablespace is about to be replaced. The
-            // follower has nothing to do yet: neither the restore nor the clients of the leader write anything to the
-            // log until it is over, and it is the marker that closes it that says the new content exists and can be
-            // downloaded. All that matters until then is that no checkpoint records the content this node holds as
-            // the state of the tablespace, and recording the open restore above has already taken care of that.
+            // follower has nothing to do yet: it is the marker that closes the restore that says the new content
+            // exists and can be downloaded. All that matters until then is that no checkpoint records the content
+            // this node holds as the state of the tablespace, and recording the open restore above has already taken
+            // care of that. What can still reach the follower in between is applied like any other entry; one about a
+            // table this node does not have fails this tablespace manager, and the boot that follows replays the log
+            // and skips it, exactly as a node booting inside the restore does.
             LOGGER.log(Level.INFO, "Tablespace {0} at {1}: {2}",
                     new Object[]{tableSpaceName, markerPosition, restore});
             return;

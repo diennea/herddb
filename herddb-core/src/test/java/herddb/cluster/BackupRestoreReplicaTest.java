@@ -42,6 +42,7 @@ import herddb.core.TableSpaceManager;
 import herddb.core.TestUtils;
 import herddb.log.CommitLogResult;
 import herddb.log.FullRecoveryNeededException;
+import herddb.log.LogEntryFactory;
 import herddb.log.LogSequenceNumber;
 import herddb.model.ColumnTypes;
 import herddb.model.DataScanner;
@@ -335,6 +336,92 @@ public class BackupRestoreReplicaTest {
                 assertTrue("row c=" + i + " of the restored table is missing on the replica that was already"
                         + " following the tablespace", existsOnReplica(server_2, i));
             }
+        }
+    }
+
+    /**
+     * A replica that meets, inside a restore that is still open, an entry about a table it does not have must boot
+     * all the same, and download the restored content once the restore is closed.
+     *
+     * <p>
+     * Such an entry is what a statement that was already on its way when the restore opened leaves on the log, and it
+     * names a table the replica cannot apply it to. Asking for a download there leads nowhere: the leader refuses to
+     * hand out a fragment of a snapshot, so the boot is refused, and every later boot replays the log from the same
+     * checkpoint, because none is taken while a restore is open. Each of them meets the same entry before the marker
+     * that closes the restore, so a replica that stopped on it would never download the restored content at all. The
+     * content it holds is obsolete anyway and is thrown away by that download, so the entry is skipped.
+     * </p>
+     *
+     * <p>
+     * The entry is written straight to the log of the leader, where such a statement would have written it, without
+     * being applied there: the leader refuses every statement while the restore is open, so there is no other way to
+     * put it on the log, and what this test is about is what the replica does with it.
+     * </p>
+     */
+    @Test
+    public void testReplicaThatMeetsAnEntryForAMissingTableWhileARestoreIsOpenBootsAndDownloadsAfterFinished()
+            throws Exception {
+        try (Server server_1 = new Server(clusterNodeConfiguration("server1"));
+             Server server_2 = new Server(clusterNodeConfiguration("server2"))) {
+            server_1.start();
+            server_1.waitForStandaloneBoot();
+            server_2.start();
+
+            TestUtils.execute(server_1.getManager(),
+                    "CREATE TABLESPACE '" + RESTORED_TABLESPACE + "','leader:" + server_1.getNodeId()
+                            + "','wait:" + BOOT_TIMEOUT + "'", Collections.emptyList());
+            TestUtils.execute(server_1.getManager(),
+                    "ALTER TABLESPACE '" + RESTORED_TABLESPACE + "'"
+                            + ",'leader:" + server_1.getNodeId() + "'"
+                            + ",'replica:" + server_1.getNodeId() + "," + server_2.getNodeId() + "'",
+                    Collections.emptyList());
+
+            makeTheReplicaFollow(server_1, server_2);
+
+            TableSpaceManager leader = server_1.getManager().getTableSpaceManager(RESTORED_TABLESPACE);
+            TableSpaceManager replicaBeforeTheEntry = server_2.getManager().getTableSpaceManager(RESTORED_TABLESPACE);
+            assertNotNull("no tablespace manager on the replica", replicaBeforeTheEntry);
+
+            // the restore is opened, and none of its data goes through the commit log
+            Table restoredTable = tableOf(TABLE_NAME);
+            leader.beginRestore();
+            leader.beginRestoreTable(restoredTable.serialize(), new LogSequenceNumber(1, 1));
+            List<Record> restoredRows = new ArrayList<>();
+            for (int i = 0; i < ROWS_IN_BACKUP; i++) {
+                restoredRows.add(RecordSerializer.makeRecord(restoredTable, "c", i, "d", 2));
+            }
+            ((TableManager) leader.getTableManager(TABLE_NAME)).writeFromDump(restoredRows);
+
+            Record lateRow = RecordSerializer.makeRecord(restoredTable, "c", FIRST_KEY_AFTER_RESTORE, "d", 3);
+            leader.getLog().log(LogEntryFactory.insert(restoredTable, lateRow.key, lateRow.value, null), true);
+
+            assertTrue("the replica applied, or ignored, a change of a table it does not have while it was following"
+                    + " the leader", waitForFailedTableSpace(replicaBeforeTheEntry));
+            // A node registers a tablespace manager only once its boot, the replay of the log included, is over,
+            // and a boot that is refused never registers one: a registered manager that is not the one that failed
+            // and is not failed itself is a boot that completed. It must also know that the restore is open, which
+            // shows as its refusal to take a checkpoint
+            herddb.utils.TestUtils.waitForCondition(() -> {
+                TableSpaceManager current = server_2.getManager().getTableSpaceManager(RESTORED_TABLESPACE);
+                return current != null && current != replicaBeforeTheEntry && !current.isFailed()
+                        && current.checkpoint(false, false, false) == null && !current.isFailed();
+            }, herddb.utils.TestUtils.NOOP, BOOT_TIMEOUT / 1000, "the replica never completed a boot of the tablespace,"
+                    + " in service and aware that the restore is open, after meeting, inside that restore, a change of"
+                    + " a table it does not have");
+
+            leader.restoreTableFinished(TABLE_NAME, Collections.emptyList());
+            leader.restoreFinished();
+
+            assertTrue("the replica never downloaded the content the restore brought in", server_2.getManager()
+                    .waitForTable(RESTORED_TABLESPACE, TABLE_NAME, BOOT_TIMEOUT, false));
+            waitForKeyOnReplica(server_2, ROWS_IN_BACKUP - 1);
+            for (int i = 0; i < ROWS_IN_BACKUP; i++) {
+                assertTrue("row c=" + i + " of the restored table is missing on the replica", existsOnReplica(server_2, i));
+            }
+            assertFalse("the replica holds the row of the entry it skipped, which the leader never applied",
+                    existsOnReplica(server_2, FIRST_KEY_AFTER_RESTORE));
+            assertFalse("the replica is left out of service after downloading the restored content",
+                    server_2.getManager().getTableSpaceManager(RESTORED_TABLESPACE).isFailed());
         }
     }
 

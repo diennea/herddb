@@ -43,6 +43,8 @@ import herddb.codec.RecordSerializer;
 import herddb.core.ActivatorRunRequest;
 import herddb.core.DBManager;
 import herddb.core.HerdDBInternalException;
+import herddb.core.TableSpaceCannotBeLedHereException;
+import herddb.core.TableSpaceCannotBeServedHereException;
 import herddb.core.TableSpaceManager;
 import herddb.core.TestUtils;
 import herddb.file.FileCommitLogManager;
@@ -78,7 +80,6 @@ import herddb.server.ServerConfiguration;
 import herddb.server.StaticClientSideMetadataProvider;
 import herddb.storage.DataStorageManager;
 import herddb.storage.DataStorageManagerException;
-import herddb.utils.Bytes;
 import herddb.utils.ExtendedDataOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -1756,15 +1757,19 @@ public class RestoreFromSnapshotMarkerTest {
      * fragment of the snapshot, and it refuses to hand out a dump of it. A download starts by erasing the local
      * content, so trying would only leave this node with nothing. The boot is refused for now, without erasing
      * anything and without stopping the node over it, and it is tried again later.
+     *
+     * <p>
+     * What asks for the download here is the log itself, which says that it cannot be replayed any further, the
+     * answer a log gives when the ledgers that hold the rest of it are gone. An entry about a table this node does not
+     * have no longer asks for one inside an open restore: it is skipped, see
+     * {@link BackupRestoreReplicaTest#testReplicaThatMeetsAnEntryForAMissingTableWhileARestoreIsOpenBootsAndDownloadsAfterFinished}.
+     * </p>
      */
     @Test
     public void testReplicaThatNeedsADownloadWhileTheLeaderIsRestoringWaitsWithoutErasingAnything() throws Exception {
         LogEntry markerOfARestoreOfAnotherNode = LogEntryFactory.restoredFromSnapshot(
                 new RestoredFromSnapshot(RestoredFromSnapshot.Phase.STARTED, RESTORED_TABLESPACE, "",
                         LogSequenceNumber.START_OF_TIME));
-        // an entry this node cannot replay, which is what asks for the download
-        LogEntry changeOfATableThisNodeDoesNotHold =
-                LogEntryFactory.delete(tableOfTheRestoredTableSpace(), Bytes.from_int(1), null);
         AtomicInteger boots = new AtomicInteger();
         CommitLogManager logManager = commitLogManagerWhere((tableSpaceName, log) -> {
             if (!RESTORED_TABLESPACE.equals(tableSpaceName)) {
@@ -1773,7 +1778,8 @@ public class RestoreFromSnapshotMarkerTest {
             boots.incrementAndGet();
             return new LogWithSomethingAtTheEndOfRecovery(log, (from, consumer, fencing) -> {
                 consumer.accept(TAIL_OF_THE_LOG, markerOfARestoreOfAnotherNode);
-                consumer.accept(POSITION_AFTER_THE_MARKER, changeOfATableThisNodeDoesNotHold);
+                // the log cannot be replayed past the marker, which is what asks for the download
+                throw new FullRecoveryNeededException(LOG_IS_INCOMPLETE);
             });
         });
         AtomicInteger erasures = new AtomicInteger();
@@ -1809,6 +1815,79 @@ public class RestoreFromSnapshotMarkerTest {
                     halts.get());
             assertNull("the tablespace booted on a node that could not replay its log",
                     manager.getTableSpaceManager(RESTORED_TABLESPACE));
+        }
+    }
+
+    /**
+     * The leader of a tablespace whose log cannot be replayed past the marker that opens a restore is refused the
+     * boot for what it is: a leader that does not hold the content of the tablespace and has nobody to download it
+     * from. It is not told to wait for a restore in progress on the leader, which is itself, and an operator reading
+     * the refusal is given the two commands that repair it.
+     */
+    @Test
+    public void testLeaderThatCannotReplayItsLogInsideARestoreIsRefusedAsALeader() throws Exception {
+        LogEntry markerOfAnOpenRestore = LogEntryFactory.restoredFromSnapshot(
+                new RestoredFromSnapshot(RestoredFromSnapshot.Phase.STARTED, RESTORED_TABLESPACE, "",
+                        LogSequenceNumber.START_OF_TIME));
+        CommitLogManager logManager = logOfTheRestoredTableSpaceIs(log ->
+                new LogWithSomethingAtTheEndOfRecovery(log, (from, consumer, fencing) -> {
+                    consumer.accept(TAIL_OF_THE_LOG, markerOfAnOpenRestore);
+                    throw new FullRecoveryNeededException(LOG_IS_INCOMPLETE);
+                }));
+
+        RefusedBoots refusals = new RefusedBoots();
+        Logger rootLogger = Logger.getLogger("");
+        rootLogger.addHandler(refusals);
+        try (DBManager manager = new DBManager(THIS_NODE, new MemoryMetadataStorageManager(),
+                new MemoryDataStorageManager(), logManager, null, null)) {
+            manager.start();
+            manager.waitForBootOfLocalTablespaces(BOOT_TIMEOUT);
+            giveThisNodeTheLeadershipOfTheRestoredTableSpace(manager);
+
+            assertFalse("a leader that cannot replay its log inside a restore booted the tablespace",
+                    manager.waitForTablespace(RESTORED_TABLESPACE, FAILED_BOOT_TIMEOUT, false));
+            Throwable refusal = refusals.refusal.get();
+            assertNotNull("the boot of " + RESTORED_TABLESPACE + " was not reported as refused", refusal);
+            if (!(refusal instanceof TableSpaceCannotBeLedHereException)) {
+                fail("the leader of " + RESTORED_TABLESPACE + " was told to wait for the restore in progress on the"
+                        + " leader, which is itself, instead of being told that it does not hold the content of the"
+                        + " tablespace\n" + stackTraceOf(refusal));
+            }
+            String message = refusal.getMessage();
+            assertTrue("the refusal does not tell the operator how to move the leadership to a node that holds the"
+                    + " content: " + message,
+                    message.contains("ALTER TABLESPACE '" + RESTORED_TABLESPACE + "','leader:<node>'"));
+            assertTrue("the refusal does not tell the operator how to throw the tablespace away when no node holds"
+                    + " the content: " + message, message.contains("DROP TABLESPACE '" + RESTORED_TABLESPACE + "'"));
+            assertTableSpaceIsStillRegistered(manager);
+        } finally {
+            rootLogger.removeHandler(refusals);
+        }
+    }
+
+    /**
+     * Watches the logs for the refusal of the boot of the restored tablespace.
+     */
+    private static final class RefusedBoots extends Handler {
+
+        final AtomicReference<Throwable> refusal = new AtomicReference<>();
+
+        @Override
+        public void publish(LogRecord record) {
+            for (Throwable cursor = record.getThrown(); cursor != null; cursor = cursor.getCause()) {
+                if (cursor instanceof TableSpaceCannotBeServedHereException
+                        && String.valueOf(cursor.getMessage()).contains(RESTORED_TABLESPACE)) {
+                    refusal.compareAndSet(null, cursor);
+                }
+            }
+        }
+
+        @Override
+        public void flush() {
+        }
+
+        @Override
+        public void close() {
         }
     }
 
