@@ -201,7 +201,7 @@ public class SecondaryUniqueIndexAccessSuite {
             // insert a new record, and a new index entry, but in transaction, the transacition will hold the index lock on "100-n100"
             TestUtils.executeUpdate(manager, "INSERT INTO tblspace1.t1(id,n1,name) values('t1',100,'n100')", Collections.emptyList(), new TransactionContext(tx));
             Transaction transaction = manager.getTableSpaceManager("tblspace1").getTransaction(tx);
-            assertEquals(1, transaction.locks.get("t1_n1_name").size());
+            assertEquals(1, transaction.getLocksOnIndex("t1_n1_name").size());
             // delete the same record, the index still hasn't been touched, but we are still holding a lock on "100-n100"
             TestUtils.executeUpdate(manager, "DELETE FROM  tblspace1.t1 where id='t1'", Collections.emptyList(), new TransactionContext(tx));
             // insert a new record again, with the same key in the index, we are still holding the lock on "100-n100"
@@ -247,15 +247,15 @@ public class SecondaryUniqueIndexAccessSuite {
             tx = TestUtils.beginTransaction(manager, "tblspace1");
             assertEquals(1, TestUtils.scan(manager, "SELECT * FROM tblspace1.t1 where n1=200 FOR UPDATE", Collections.emptyList(), new TransactionContext(tx)).consumeAndClose().size());
             transaction = manager.getTableSpaceManager("tblspace1").getTransaction(tx);
-            assertNull(transaction.locks.get("t1_n1_name"));
+            assertNull(transaction.getLocksOnIndex("t1_n1_name"));
             // but it creates a lock for the primary key
-            assertEquals(1, transaction.locks.get("t1").size());
+            assertEquals(1, transaction.getLocksOnTable("t1").size());
 
             assertEquals(1, TestUtils.executeUpdate(manager, "UPDATE tblspace1.t1 set n1=200 where n1=200", Collections.emptyList(), new TransactionContext(tx)).getUpdateCount());
             // now we have the lock on the unique index
-            assertEquals(1, transaction.locks.get("t1_n1_name").size());
+            assertEquals(1, transaction.getLocksOnIndex("t1_n1_name").size());
             // still holding the lock for the primary key
-            assertEquals(1, transaction.locks.get("t1").size());
+            assertEquals(1, transaction.getLocksOnTable("t1").size());
 
             // timeout during an update, lock for 200-n200 is on the transaction, can't perform the same update from another context
             err = herddb.utils.TestUtils.expectThrows(StatementExecutionException.class, () -> {

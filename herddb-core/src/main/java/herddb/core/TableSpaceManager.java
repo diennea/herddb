@@ -29,6 +29,7 @@ import herddb.client.ClientSideMetadataProviderException;
 import herddb.client.HDBClient;
 import herddb.client.HDBConnection;
 import herddb.client.HDBException;
+import herddb.codec.RecordSerializer;
 import herddb.core.AbstractTableManager.TableCheckpoint;
 import herddb.core.stats.TableManagerStats;
 import herddb.core.stats.TableSpaceManagerStats;
@@ -74,6 +75,7 @@ import herddb.model.Index;
 import herddb.model.IndexAlreadyExistsException;
 import herddb.model.IndexDoesNotExistException;
 import herddb.model.NodeMetadata;
+import herddb.model.Record;
 import herddb.model.Statement;
 import herddb.model.StatementEvaluationContext;
 import herddb.model.StatementExecutionException;
@@ -87,6 +89,7 @@ import herddb.model.TableSpaceDoesNotExistException;
 import herddb.model.Transaction;
 import herddb.model.TransactionContext;
 import herddb.model.TransactionResult;
+import herddb.model.UniqueIndexContraintViolationException;
 import herddb.model.commands.AlterTableStatement;
 import herddb.model.commands.BeginTransactionStatement;
 import herddb.model.commands.CommitTransactionStatement;
@@ -97,6 +100,7 @@ import herddb.model.commands.DropTableStatement;
 import herddb.model.commands.RollbackTransactionStatement;
 import herddb.model.commands.SQLPlannedOperationStatement;
 import herddb.model.commands.ScanStatement;
+import herddb.model.commands.TruncateTableStatement;
 import herddb.network.Channel;
 import herddb.network.ServerHostData;
 import herddb.proto.Pdu;
@@ -107,8 +111,10 @@ import herddb.storage.DataStorageManager;
 import herddb.storage.DataStorageManagerException;
 import herddb.storage.FullTableScanConsumer;
 import herddb.utils.Bytes;
+import herddb.utils.DataAccessor;
 import herddb.utils.Futures;
 import herddb.utils.KeyValue;
+import herddb.utils.SystemInstrumentation;
 import herddb.utils.SystemProperties;
 import java.io.EOFException;
 import java.io.IOException;
@@ -151,6 +157,21 @@ import org.apache.bookkeeper.stats.StatsLogger;
  */
 public class TableSpaceManager {
     private static final boolean ENABLE_PENDING_TRANSACTION_CHECK = SystemProperties.getBooleanSystemProperty("herddb.tablespace.checkpendingtransactions", true);
+
+    /**
+     * How long the activator waits for the tablespace lock to roll back an abandoned transaction,
+     * in milliseconds, before giving up until its next pass, see
+     * {@link #processAbandonedTransactions()}.
+     */
+    private static final long ABANDONED_TRANSACTION_ROLLBACK_LOCK_TIMEOUT_MS =
+            SystemProperties.getLongSystemProperty("herddb.tablespace.abandonedtransactions.locktimeout", 100);
+
+    /**
+     * The position given to the apply of a ROLLBACK that was never written to the log, see
+     * {@link #applyRollbackAfterLogFailure}: a deferred position, with no position in the log to wait
+     * for or to record. Compared by identity.
+     */
+    private static final CommitLogResult NOT_IN_THE_LOG = new CommitLogResult(LogSequenceNumber.START_OF_TIME, true, false);
 
     private static final Logger LOGGER = Logger.getLogger(TableSpaceManager.class.getName());
     private static final ObjectMapper MAPPER = new ObjectMapper();
@@ -358,6 +379,16 @@ public class TableSpaceManager {
     }
 
     void apply(CommitLogResult position, LogEntry entry, boolean recovery) throws DataStorageManagerException, DDLException {
+        apply(position, entry, recovery, null);
+    }
+
+    /**
+     * Applies an entry written to the log.
+     *
+     * @param builtIndex for a CREATE_INDEX entry written by this node as leader, the index already
+     * built by {@link #buildNewIndex}, registered instead of building it again; null otherwise
+     */
+    private void apply(CommitLogResult position, LogEntry entry, boolean recovery, AbstractIndexManager builtIndex) throws DataStorageManagerException, DDLException {
         if (!position.deferred || position.sync) {
             // this will wait for the write to be acknowledged by the log
             // it can throw LogNotAvailableException
@@ -388,16 +419,29 @@ public class TableSpaceManager {
                     throw new DataStorageManagerException("invalid transaction id " + id + ", only " + transactions.keySet());
                 }
                 List<AbstractIndexManager> indexManagers = new ArrayList<>(indexes.values());
+                boolean disposed = false;
                 for (AbstractIndexManager indexManager : indexManagers) {
                     if (indexManager.getCreatedInTransaction() == 0 || indexManager.getCreatedInTransaction() == id) {
                         indexManager.onTransactionRollback(transaction);
+                    }
+                    // An index created by the transaction disappears with it, also when its table
+                    // existed before, and also when the transaction dropped it afterwards. The check
+                    // on the new indexes of the transaction covers an index booted as committed from
+                    // a checkpoint taken while the transaction was pending, or received with the
+                    // snapshot of a follower. It compares the uuid: another index with the same name
+                    // may have replaced the one created by the transaction.
+                    if (indexManager.getCreatedInTransaction() == id || transaction.isNewIndex(indexManager.getIndex())) {
+                        LOGGER.log(Level.INFO, "rollback CREATE INDEX " + tableSpaceName + "." + indexManager.getIndexName());
+                        disposeIndexManager(indexManager);
+                        disposed = true;
                     }
                 }
                 List<AbstractTableManager> managers = new ArrayList<>(tables.values());
                 for (AbstractTableManager manager : managers) {
                     if (manager.getCreatedInTransaction() == 0 || manager.getCreatedInTransaction() == id) {
                         Table table = manager.getTable();
-                        if (transaction.isNewTable(table.name)) {
+                        // as for the indexes above, including a table the transaction dropped
+                        if (manager.getCreatedInTransaction() == id || transaction.isNewTable(table)) {
                             LOGGER.log(Level.INFO, "rollback CREATE TABLE " + table.tablespace + "." + table.name);
                             disposeTable(manager);
                             Map<String, AbstractIndexManager> indexes = indexesByTable.remove(manager.getTable().name);
@@ -406,11 +450,23 @@ public class TableSpaceManager {
                                     disposeIndexManager(indexManager);
                                 }
                             }
+                            disposed = true;
                         } else {
                             manager.onTransactionRollback(transaction);
                         }
                     }
                 }
+                if (disposed) {
+                    // as the COMMIT does for the objects it disposes of; a ROLLBACK that is not in the
+                    // log has no position to write the metadata at, and the tablespace is going to be
+                    // restarted from the log anyway, see applyRollbackAfterLogFailure
+                    if (position != NOT_IN_THE_LOG) {
+                        writeTablesOnDataStorageManager(position, false);
+                    }
+                    dbmanager.getPlanner().clearCache();
+                }
+                // locks granted by the lock managers of tables and indexes disposed in the meantime
+                transaction.releaseAllLocks();
                 transactions.remove(transaction.transactionId);
             }
             break;
@@ -434,10 +490,14 @@ public class TableSpaceManager {
                         indexManager.onTransactionCommit(transaction, recovery);
                     }
                 }
+                // read before the disposals below, which remove the dropped names from the transaction
+                boolean schemaChanges = transaction.hasSchemaChanges();
                 if ((transaction.droppedTables != null && !transaction.droppedTables.isEmpty()) || (transaction.droppedIndexes != null && !transaction.droppedIndexes.isEmpty())) {
 
+                    // copies: disposing of a table or an index removes its name from the drops of
+                    // every pending transaction, see forgetDisposedTable and forgetDisposedIndex
                     if (transaction.droppedTables != null) {
-                        for (String dropped : transaction.droppedTables) {
+                        for (String dropped : new ArrayList<>(transaction.droppedTables)) {
                             for (AbstractTableManager manager : managers) {
                                 if (manager.getTable().name.equals(dropped)) {
                                     disposeTable(manager);
@@ -446,7 +506,7 @@ public class TableSpaceManager {
                         }
                     }
                     if (transaction.droppedIndexes != null) {
-                        for (String dropped : transaction.droppedIndexes) {
+                        for (String dropped : new ArrayList<>(transaction.droppedIndexes)) {
                             for (AbstractIndexManager manager : indexManagers) {
                                 if (manager.getIndex().name.equals(dropped)) {
                                     disposeIndexManager(manager);
@@ -456,13 +516,12 @@ public class TableSpaceManager {
                     }
 
                 }
-                if ((transaction.newTables != null && !transaction.newTables.isEmpty())
-                        || (transaction.droppedTables != null && !transaction.droppedTables.isEmpty())
-                        || (transaction.newIndexes != null && !transaction.newIndexes.isEmpty())
-                        || (transaction.droppedIndexes != null && !transaction.droppedIndexes.isEmpty())) {
+                if (schemaChanges) {
                     writeTablesOnDataStorageManager(position, false);
                     dbmanager.getPlanner().clearCache();
                 }
+                // locks granted by the lock managers of tables and indexes disposed in the meantime
+                transaction.releaseAllLocks();
                 transactions.remove(transaction.transactionId);
             }
             break;
@@ -491,7 +550,15 @@ public class TableSpaceManager {
                 if (tableManager == null) {
                     throw new RuntimeException("table " + index.table + " does not exists");
                 }
-                bootIndex(index, tableManager, true, entry.transactionId, true, false);
+                if (builtIndex != null) {
+                    if (!builtIndex.getIndex().uuid.equals(index.uuid) || builtIndex.getCreatedInTransaction() != entry.transactionId) {
+                        throw new DataStorageManagerException("index " + builtIndex.getIndexName() + " built for another CREATE INDEX than " + index.name);
+                    }
+                    registerIndexManager(builtIndex);
+                    dbmanager.getPlanner().clearCache();
+                } else {
+                    bootIndex(index, tableManager, true, entry.transactionId, true, false);
+                }
                 if (entry.transactionId <= 0) {
                     writeTablesOnDataStorageManager(position, false);
                 }
@@ -614,6 +681,12 @@ public class TableSpaceManager {
         manager.dropTableData();
         manager.close();
         tables.remove(manager.getTable().name);
+        // A pending transaction that dropped this table must not dispose, at its COMMIT, a table
+        // created later with the same name. The statements of this release refuse such sequences
+        // before logging them, but a log written by an older release may hold them.
+        for (Transaction transaction : transactions.values()) {
+            transaction.forgetDisposedTable(manager.getTable());
+        }
     }
 
     private void disposeIndexManager(AbstractIndexManager indexManager) throws DataStorageManagerException {
@@ -624,6 +697,10 @@ public class TableSpaceManager {
                 indexesByTable.get(indexManager.getIndex().table);
         if (indexesForTable != null) {
             indexesForTable.remove(indexManager.getIndex().name);
+        }
+        // see disposeTable
+        for (Transaction transaction : transactions.values()) {
+            transaction.forgetDisposedIndex(indexManager.getIndex());
         }
     }
 
@@ -650,16 +727,14 @@ public class TableSpaceManager {
         boolean rollbackOnError = false;
         if (transactionContext.transactionId == TransactionContext.AUTOTRANSACTION_ID
                 && (lockRequired || forWrite || context.isForceAcquireWriteLock() || context.isForceRetainReadLock())) {
+            // on the calling thread, see beginTransactionSync
+            long lockStamp = context.getTableSpaceLock() == 0 ? acquireReadLock("begin transaction") : 0;
             try {
-                // sync on beginTransaction
-                StatementExecutionResult newTransaction = Futures.result(beginTransactionAsync(context, true));
-                transactionContext = new TransactionContext(newTransaction.transactionId);
+                transactionContext = new TransactionContext(beginTransactionSync());
                 rollbackOnError = true;
-            } catch (Exception err) {
-                if (err.getCause() instanceof HerdDBInternalException) {
-                    throw (HerdDBInternalException) err.getCause();
-                } else {
-                    throw new StatementExecutionException(err.getCause());
+            } finally {
+                if (lockStamp != 0) {
+                    releaseReadLock(lockStamp, "begin transaction");
                 }
             }
         }
@@ -672,29 +747,53 @@ public class TableSpaceManager {
         }
         if (transaction != null) {
             transaction.touch();
+            // as for statements, see executeStatementAsyncInternal: a scan takes row locks on behalf of
+            // the transaction, and locks taken after its COMMIT or ROLLBACK has released them would
+            // never be released. The refcount is held until the scanner is created; a scanner that
+            // takes locks while it is consumed holds its own refcount until it is closed.
+            transaction.increaseRefcount();
+            // checked after increasing the refcount, see Transaction.claimCompletion
+            String refusal = refusalOfNewActivity(transaction);
+            if (refusal != null) {
+                transaction.decreaseRefCount();
+                throw new StatementExecutionException(refusal);
+            }
         }
         try {
-            String table = statement.getTable();
-            AbstractTableManager tableManager = tables.get(table);
-            if (tableManager == null) {
-                throw new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName);
-            }
-            if (tableManager.getCreatedInTransaction() > 0) {
-                if (transaction == null || transaction.transactionId != tableManager.getCreatedInTransaction()) {
-                    throw new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName + ". created temporary in transaction " + tableManager.getCreatedInTransaction());
+            try {
+                String table = statement.getTable();
+                AbstractTableManager tableManager = tables.get(table);
+                if (tableManager == null) {
+                    throw new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName);
+                }
+                if (tableManager.getCreatedInTransaction() > 0) {
+                    if (transaction == null || transaction.transactionId != tableManager.getCreatedInTransaction()) {
+                        throw new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName + ". created temporary in transaction " + tableManager.getCreatedInTransaction());
+                    }
+                }
+                if (lockRequired || forWrite || context.isForceAcquireWriteLock() || context.isForceRetainReadLock()) {
+                    // the scan takes row locks on behalf of the transaction; scans do not take the
+                    // tablespace lock, so unlike for statements this check is not atomic with DROP TABLE
+                    checkTableNotDroppedByOtherTransaction(table, transaction);
+                }
+                return tableManager.scan(statement, context, transaction, lockRequired, forWrite);
+            } finally {
+                // given back before the implicit transaction is rolled back below, which waits for it
+                if (transaction != null) {
+                    transaction.decreaseRefCount();
                 }
             }
-            return tableManager.scan(statement, context, transaction, lockRequired, forWrite);
-        } catch (StatementExecutionException error) {
+        } catch (RuntimeException error) {
+            // any failure, not only a StatementExecutionException (a DataStorageManagerException is
+            // rethrown as it is, for instance): the implicit transaction holds the row locks taken so
+            // far, and nobody else knows about it
             if (rollbackOnError) {
                 LOGGER.log(Level.FINE, tableSpaceName + " forcing rollback of implicit tx " + transactionContext.transactionId, error);
                 try {
-                    rollbackTransaction(new RollbackTransactionStatement(tableSpaceName, transactionContext.transactionId), context).get();
-                } catch (ExecutionException err) {
-                    throw new StatementExecutionException(err.getCause());
-                } catch (InterruptedException ex) {
-                    Thread.currentThread().interrupt();
-                    error.addSuppressed(ex);
+                    rollbackTransactionSync(transactionContext.transactionId, context);
+                } catch (RuntimeException err) {
+                    LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback implicit tx " + transactionContext.transactionId, err);
+                    error.addSuppressed(err);
                 }
             }
             throw error;
@@ -821,6 +920,66 @@ public class TableSpaceManager {
                 .anyMatch((t) -> (t.isOnTable(name)));
     }
 
+    /**
+     * Returns a pending transaction, other than the given one, that holds changes or locks on the
+     * table (see {@link Transaction#isOnTable(String)}), or null if there is none.
+     */
+    private Transaction findOtherTransactionOnTable(String tableName, Transaction self) {
+        for (Transaction t : transactions.values()) {
+            if (t != self && t.isOnTable(tableName)) {
+                return t;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Refuses a statement that would make a transaction start working on a table dropped by another
+     * pending transaction, or whose indexes have been dropped by another pending transaction. The
+     * changes of a transaction are kept by table name: once the drop of the table is committed they
+     * would be applied to any table later created with the same name. An index dropped by another
+     * transaction is refused for the same reason DROP INDEX refuses an index another transaction is
+     * working on, see dropIndex. The locks of a transaction are not the issue: they are kept by the
+     * lock manager that granted them, and always released through it (see {@link Transaction}).
+     */
+    private void checkTableNotDroppedByOtherTransaction(String tableName, Transaction transaction) throws StatementExecutionException {
+        if (transaction == null) {
+            return;
+        }
+        Map<String, AbstractIndexManager> tableIndexes = indexesByTable.get(tableName);
+        for (Transaction t : transactions.values()) {
+            if (t == transaction) {
+                continue;
+            }
+            if (t.isTableDropped(tableName)) {
+                throw new StatementExecutionException("table " + tableSpaceName + "." + tableName + " is being dropped by transaction "
+                        + t.transactionId + ", it cannot be used in transaction " + transaction.transactionId);
+            }
+            if (tableIndexes != null && t.hasDroppedIndexes()) {
+                for (String index : tableIndexes.keySet()) {
+                    if (t.isIndexDropped(index)) {
+                        throw new StatementExecutionException("index " + index + " of table " + tableSpaceName + "." + tableName
+                                + " is being dropped by transaction " + t.transactionId + ", the table cannot be used in transaction "
+                                + transaction.transactionId);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns a pending transaction, other than the given one, that holds changes or locks on the
+     * index (see {@link Transaction#isOnIndex(String)}), or null if there is none.
+     */
+    private Transaction findOtherTransactionOnIndex(String indexName, Transaction self) {
+        for (Transaction t : transactions.values()) {
+            if (t != self && t.isOnIndex(indexName)) {
+                return t;
+            }
+        }
+        return null;
+    }
+
     long handleLocalMemoryUsage() {
         long result = 0;
         for (AbstractTableManager tableManager : tables.values()) {
@@ -903,47 +1062,245 @@ public class TableSpaceManager {
 
     }
 
+    /**
+     * Rolls back, on the activator thread, the transactions abandoned by their clients and those
+     * whose rollback has been decided but not completed yet (see {@link Transaction#decideRollback()}).
+     * <p>
+     * The activator is a single thread for the whole node, so it never waits for anything without a
+     * bound. The tablespace lock the rollback needs is chosen first, without claiming the completion,
+     * then acquired with a bounded wait (see {@link #tryAcquireLockForAbandonedTransactionRollback});
+     * only while holding it the completion is claimed, without waiting for pending activities. The
+     * claim is therefore held only for the time of the rollback itself: a COMMIT or ROLLBACK of the
+     * client, or a statement of the transaction, is never refused because the activator is merely
+     * trying to get the lock. Once claimed, both the choice of the lock and the reason to roll back
+     * are checked again, since both were evaluated before the claim: a DDL statement of the
+     * transaction may have created a table or an index meanwhile, so that the read lock is no longer
+     * enough, or the client may have used the transaction again while the activator waited for the
+     * lock, so that it is no longer abandoned. In both cases the claim and the lock are given back:
+     * the next pass tries again, if there is still a reason to.
+     * <p>
+     * If the lock cannot be acquired in time the rollback is decided all the same: the completion is
+     * claimed for a moment, the transaction is marked as being rolled back, the claim is given back,
+     * and then the transaction releases its locks, without writing anything. The usual reason is a
+     * statement of another transaction holding the read lock while waiting for a row lock of the
+     * abandoned transaction, which the write lock needed to dispose of what the transaction created
+     * could otherwise never be granted until that wait timed out: now the statement goes on, releases
+     * the read lock, and the next pass completes the rollback. Meanwhile the transaction cannot be
+     * used, nor committed, since its changes are no longer protected by its locks; a ROLLBACK of the
+     * client is accepted.
+     * <p>
+     * A failure rolling back one transaction, for instance the log refusing the ROLLBACK, is reported
+     * and the pass goes on with the other transactions: the failed rollback is attempted again on the
+     * next pass.
+     */
     void processAbandonedTransactions() {
         if (!leader) {
             return;
         }
         long now = System.currentTimeMillis();
         long timeout = dbmanager.getAbandonedTransactionsTimeout();
-        if (timeout <= 0) {
-            return;
-        }
         long abandonedTransactionTimeout = now - timeout;
+        // forget the failures of the transactions that are gone
+        abandonedTransactionRollbackFailures.retainAll(transactions.keySet());
         for (Transaction t : transactions.values()) {
-            if (t.isAbandoned(abandonedTransactionTimeout)) {
-                LOGGER.log(Level.SEVERE, "forcing rollback of abandoned transaction {0},"
-                                + " created locally at {1},"
-                                + " last activity locally at {2}",
-                        new Object[]{t.transactionId,
-                                new java.sql.Timestamp(t.localCreationTimestamp),
-                                new java.sql.Timestamp(t.lastActivityTs)});
-                try {
-                    if (!validateTransactionBeforeTxCommand(t.transactionId, false /* no wait */)) {
-                        // Continue to check next transaction
-                        continue;
-                    }
-                } catch (StatementExecutionException e) {
-                    LOGGER.log(Level.SEVERE, "Failed to validate transaction {0}: {1}",
-                            new Object[] { t.transactionId, e.getMessage() });
-                    // Continue to check next transaction
-                    continue;
-                } catch (RuntimeException e) {
-                    LOGGER.log(Level.SEVERE, "Failed to validate transaction {0}", new Object[] { t.transactionId, e });
-                    // Continue to check next transaction
-                    continue;
+            if (!isToRollBackByActivator(t, timeout, abandonedTransactionTimeout)) {
+                continue;
+            }
+            try {
+                if (!rollbackAbandonedTransaction(t, timeout, abandonedTransactionTimeout)) {
+                    return;
                 }
-                long lockStamp = acquireReadLock("forceRollback" + t.transactionId);
-                try {
-                    forceTransactionRollback(t.transactionId);
-                } finally {
-                    releaseReadLock(lockStamp, "forceRollback" + t.transactionId);
-                }
+            } catch (RuntimeException err) {
+                reportAbandonedTransactionRollbackFailure(t, err);
             }
         }
+    }
+
+    /**
+     * Tells whether the activator has to roll back the given transaction: its rollback has been
+     * decided, or it has been abandoned by its client, that is it has seen no activity since
+     * {@code abandonedTransactionTimeout} (only if abandoned transactions are to be rolled back at
+     * all, which a non-positive {@code timeout} disables).
+     */
+    private static boolean isToRollBackByActivator(Transaction t, long timeout, long abandonedTransactionTimeout) {
+        return t.isRollbackDecided() || (timeout > 0 && t.isAbandoned(abandonedTransactionTimeout));
+    }
+
+    /**
+     * Tries to roll back a transaction for the activator, see {@link #processAbandonedTransactions()}.
+     *
+     * @return false if the activator thread has been interrupted, and the pass must end
+     */
+    private boolean rollbackAbandonedTransaction(Transaction t, long timeout, long abandonedTransactionTimeout) {
+        if (t.isCompletionClaimed()) {
+            // somebody else is completing it
+            LOGGER.log(Level.FINE, "tablespace {0}: transaction {1} to roll back is already being completed",
+                    new Object[]{tableSpaceName, t.transactionId});
+            return true;
+        }
+        if (t.isRollbackDecided() || abandonedTransactionRollbackFailures.contains(t.transactionId)) {
+            // reported when the rollback was decided, or when it first failed
+            LOGGER.log(Level.FINE, "tablespace {0}: trying again to roll back transaction {1}",
+                    new Object[]{tableSpaceName, t.transactionId});
+        } else {
+            LOGGER.log(Level.SEVERE, "forcing rollback of abandoned transaction {0},"
+                            + " created locally at {1},"
+                            + " last activity locally at {2}",
+                    new Object[]{t.transactionId,
+                            new java.sql.Timestamp(t.localCreationTimestamp),
+                            new java.sql.Timestamp(t.lastActivityTs)});
+        }
+        String description = "forceRollback" + t.transactionId;
+        boolean exclusive = completionNeedsWriteLock(t, false);
+        SystemInstrumentation.instrumentationPoint("abandonedTransactionRollbackLockChosen", t.transactionId, exclusive);
+        long lockStamp;
+        try {
+            lockStamp = tryAcquireLockForAbandonedTransactionRollback(exclusive, description);
+        } catch (InterruptedException err) {
+            // DBManager.close() stops the activator through its stopped flag and joins it, it does
+            // not interrupt it. The interrupt status is set again all the same, for whoever
+            // interrupted this thread, and that stops the activator: its next wait for a request
+            // throws InterruptedException, and the activator then leaves its loop and closes every
+            // tablespace manager of the node. Nothing has been claimed nor written yet.
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        if (lockStamp == 0) {
+            decideRollbackOfAbandonedTransaction(t, exclusive, timeout, abandonedTransactionTimeout);
+            return true;
+        }
+        try {
+            if (!claimAbandonedTransactionCompletion(t)) {
+                return true;
+            }
+            if (!isToRollBackByActivator(t, timeout, abandonedTransactionTimeout)) {
+                // the client used the transaction while the activator waited for the lock
+                t.releaseCompletionClaim();
+                LOGGER.log(Level.INFO, "tablespace {0}: transaction {1} is no longer abandoned, its rollback has been canceled",
+                        new Object[]{tableSpaceName, t.transactionId});
+                return true;
+            }
+            if (!exclusive && completionNeedsWriteLock(t, false)) {
+                // the transaction created a table or an index after the lock was chosen
+                t.releaseCompletionClaim();
+                LOGGER.log(Level.FINE, "tablespace {0}: the rollback of transaction {1} now needs the tablespace write lock,"
+                        + " will retry later", new Object[]{tableSpaceName, t.transactionId});
+                return true;
+            }
+            // if the log refuses the ROLLBACK before writing it the claim is given back, and the next
+            // pass tries again; once the write has been issued the transaction is rolled back, at
+            // least in memory, also if the write fails, see completeTransactionSync
+            forceTransactionRollback(t.transactionId);
+            return true;
+        } finally {
+            if (exclusive) {
+                releaseWriteLock(lockStamp, description);
+            } else {
+                releaseReadLock(lockStamp, description);
+            }
+        }
+    }
+
+    /**
+     * The transactions whose rollback by the activator has failed, so that the failure is reported in
+     * full only the first time, and not again on every pass while the cause lasts. Touched only by the
+     * activator, see {@link #processAbandonedTransactions()}.
+     */
+    private final Set<Long> abandonedTransactionRollbackFailures = ConcurrentHashMap.newKeySet();
+
+    private void reportAbandonedTransactionRollbackFailure(Transaction t, RuntimeException err) {
+        if (abandonedTransactionRollbackFailures.add(t.transactionId)) {
+            LOGGER.log(Level.SEVERE, "tablespace " + tableSpaceName + ": cannot roll back transaction " + t.transactionId
+                    + ", it will be retried on the next passes of the activator", err);
+        } else {
+            LOGGER.log(Level.FINE, "tablespace {0}: cannot roll back transaction {1} yet: {2}",
+                    new Object[]{tableSpaceName, t.transactionId, err.toString()});
+        }
+    }
+
+    /**
+     * Claims, for the activator, the completion of a transaction to roll back, without waiting for its
+     * pending activities.
+     *
+     * @return true if the activator now owns the completion, false if it must leave the transaction
+     * alone for now (pending activities, or completed by somebody else meanwhile)
+     */
+    private boolean claimAbandonedTransactionCompletion(Transaction t) {
+        try {
+            return validateTransactionBeforeTxCommand(t.transactionId, PendingActivities.GIVE_UP);
+        } catch (StatementExecutionException e) {
+            // completed, or being completed, by somebody else since it was looked at
+            LOGGER.log(Level.FINE, "tablespace {0}: cannot roll back transaction {1}: {2}",
+                    new Object[]{tableSpaceName, t.transactionId, e.getMessage()});
+            return false;
+        } catch (RuntimeException e) {
+            LOGGER.log(Level.SEVERE, "Failed to validate transaction " + t.transactionId, e);
+            return false;
+        }
+    }
+
+    /**
+     * Decides the rollback of a transaction the activator could not lock the tablespace for, see
+     * {@link #processAbandonedTransactions()}: claims the completion for a moment, checks that the
+     * transaction is still abandoned (the client may have used it while the activator waited for the
+     * lock), marks it as being rolled back, gives the claim back, and only then releases the locks of
+     * the transaction, which may be many: holding the claim meanwhile would make a COMMIT, a ROLLBACK
+     * or a statement of the client fail as "already being committed or rolled back". Nothing is
+     * written to the log; the next pass of the activator, or a ROLLBACK of the client, completes it.
+     * <p>
+     * The claim keeps a COMMIT of the client from running while the decision is taken: a COMMIT
+     * already holding it makes this give up, and a COMMIT claiming afterwards finds the decision and
+     * is refused. The decision is recorded before the claim is given back, so whoever claims next, or
+     * finds the claim given back, sees it. A ROLLBACK of the client claiming as soon as the claim is
+     * given back releases the same locks concurrently: each lock is released only by whoever removes
+     * it from the transaction, see {@link Transaction#releaseAllLocks()}.
+     */
+    private void decideRollbackOfAbandonedTransaction(Transaction t, boolean exclusive, long timeout, long abandonedTransactionTimeout) {
+        if (t.isRollbackDecided()) {
+            LOGGER.log(Level.FINE, "tablespace {0}: could not acquire the tablespace {1} lock within {2} ms to roll back"
+                    + " transaction {3}, will retry later", new Object[]{tableSpaceName, exclusive ? "write" : "read",
+                    ABANDONED_TRANSACTION_ROLLBACK_LOCK_TIMEOUT_MS, t.transactionId});
+            return;
+        }
+        if (!claimAbandonedTransactionCompletion(t)) {
+            return;
+        }
+        try {
+            if (!isToRollBackByActivator(t, timeout, abandonedTransactionTimeout)) {
+                // the client used the transaction while the activator waited for the lock
+                LOGGER.log(Level.INFO, "tablespace {0}: transaction {1} is no longer abandoned, its rollback has been canceled",
+                        new Object[]{tableSpaceName, t.transactionId});
+                return;
+            }
+            t.markRollbackDecided();
+        } finally {
+            t.releaseCompletionClaim();
+        }
+        t.releaseAllLocks();
+        // the rollback has just been reported at SEVERE level, this only tells why it is not complete
+        LOGGER.log(Level.INFO, "tablespace {0}: could not acquire the tablespace {1} lock within {2} ms to roll back"
+                + " abandoned transaction {3}: its locks have been released, it accepts only a ROLLBACK from now on,"
+                + " and its rollback will be retried later", new Object[]{tableSpaceName, exclusive ? "write" : "read",
+                ABANDONED_TRANSACTION_ROLLBACK_LOCK_TIMEOUT_MS, t.transactionId});
+    }
+
+    /**
+     * Tries to acquire the tablespace lock the rollback of an abandoned transaction needs, waiting at
+     * most {@link #ABANDONED_TRANSACTION_ROLLBACK_LOCK_TIMEOUT_MS}. The activator is a single thread
+     * for the whole node (checkpoints, leadership, failover of every tablespace), so it must never
+     * wait for the tablespace lock without a bound: a statement holding the read lock may be waiting
+     * for a row lock of the very transaction to roll back, and every reader queues behind a writer
+     * waiting for the lock.
+     *
+     * @return the stamp of the lock, or 0 if it could not be acquired in time
+     */
+    private long tryAcquireLockForAbandonedTransactionRollback(boolean exclusive, Object description) throws InterruptedException {
+        if (LOGGER.isLoggable(Level.FINEST)) {
+            LOGGER.log(Level.FINEST, "{0} try {1} {2}", new Object[]{tableSpaceName, exclusive ? "wlock" : "rlock", description});
+        }
+        return exclusive
+                ? generalLock.tryWriteLock(ABANDONED_TRANSACTION_ROLLBACK_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                : generalLock.tryReadLock(ABANDONED_TRANSACTION_ROLLBACK_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
     }
 
     void runLocalTableCheckPoints() {
@@ -987,12 +1344,46 @@ public class TableSpaceManager {
         }
     }
 
-    public void restoreTableFinished(String table, List<Index> indexes) {
-        TableManager tableManager = (TableManager) tables.get(table);
-        tableManager.restoreFinished();
+    /**
+     * Loads a chunk of the records of a table being restored (see {@link #beginRestoreTable}). The
+     * table is visible to statements since beginRestoreTable, and the load takes no row lock, so the
+     * tablespace write lock keeps every statement, COMMIT and ROLLBACK out while the chunk is
+     * written, as for the other steps of the restore. The lock is taken for each chunk, not for the
+     * whole restore of the table, which can be long: statements can run between two chunks. Nothing
+     * here waits for callbacksExecutor.
+     */
+    public void restoreTableData(String table, List<Record> records) throws DataStorageManagerException {
+        long lockStamp = acquireWriteLock("restoreTableData " + table);
+        try {
+            AbstractTableManager tableManager = tables.get(table);
+            if (!(tableManager instanceof TableManager)) {
+                throw new TableDoesNotExistException("no table " + table + " being restored in tablespace " + tableSpaceName);
+            }
+            SystemInstrumentation.instrumentationPoint("restoreTableDataLocked", tableSpaceName, table);
+            ((TableManager) tableManager).writeFromDump(records);
+        } finally {
+            releaseWriteLock(lockStamp, "restoreTableData " + table);
+        }
+    }
 
-        for (Index index : indexes) {
-            bootIndex(index, tableManager, false, 0, true, true);
+    /**
+     * Completes the restore of a table and builds its indexes. The table is visible since
+     * beginRestoreTable, so statements could change it while the indexes are built from its records:
+     * the build takes no row lock, so the tablespace write lock keeps every statement, COMMIT and
+     * ROLLBACK out until the indexes are complete. Nothing here waits for callbacksExecutor.
+     */
+    public void restoreTableFinished(String table, List<Index> indexes) {
+        long lockStamp = acquireWriteLock("restoreTableFinished " + table);
+        try {
+            TableManager tableManager = (TableManager) tables.get(table);
+            tableManager.restoreFinished();
+            SystemInstrumentation.instrumentationPoint("restoreTableFinishedLocked", tableSpaceName, table);
+
+            for (Index index : indexes) {
+                bootIndex(index, tableManager, false, 0, true, true);
+            }
+        } finally {
+            releaseWriteLock(lockStamp, "restoreTableFinished " + table);
         }
     }
 
@@ -1251,19 +1642,172 @@ public class TableSpaceManager {
             List<Long> pending_transactions = new ArrayList<>(this.transactions.keySet());
             log.startWriting(expectedReplicaCount);
             LOGGER.log(Level.INFO, "startAsLeader {0} tablespace {1} log, there were {2} pending transactions to be rolledback", new Object[]{nodeId, tableSpaceName, pending_transactions.size()});
+            // No tablespace lock is needed, also for transactions that created or dropped tables and
+            // indexes (see completionNeedsWriteLock): DBManager publishes this tablespace only once
+            // it has started, so no statement, scan or checkpoint can run concurrently.
             for (long tx : pending_transactions) {
+                Transaction transaction = transactions.get(tx);
+                if (transaction == null || !transaction.claimCompletion()) {
+                    LOGGER.log(Level.INFO, "startAsLeader {0} tablespace {1}, transaction {2} is already being completed",
+                            new Object[]{nodeId, tableSpaceName, tx});
+                    continue;
+                }
                 forceTransactionRollback(tx);
             }
         }
         leader = true;
     }
 
+    /**
+     * Writes and applies the ROLLBACK of a transaction. The caller must own the completion of the
+     * transaction (see {@link Transaction#claimCompletion()}).
+     */
     private void forceTransactionRollback(long tx) throws LogNotAvailableException, DataStorageManagerException, DDLException {
         LOGGER.log(Level.FINER, "rolling back transaction {0}", tx);
-        LogEntry rollback = LogEntryFactory.rollbackTransaction(tx);
         // let followers see the rollback on the log
-        CommitLogResult pos = log.log(rollback, true);
-        apply(pos, rollback, false);
+        completeTransactionSync(tx, LogEntryFactory.rollbackTransaction(tx));
+    }
+
+    /**
+     * Writes the COMMIT or the ROLLBACK of a transaction whose completion the caller owns (see
+     * {@link #validateTransactionBeforeTxCommand}) and applies it on the calling thread, waiting for
+     * the log write here instead of continuing on callbacksExecutor: a caller holding the tablespace
+     * lock must never wait for a thread of that pool. If the log reports the write as failed the
+     * transaction is rolled back in memory and the failure is rethrown, see
+     * {@link #applyTransactionCompletion}.
+     * <p>
+     * An interrupt while waiting cannot cancel the write, which may still reach the log: its outcome
+     * is unknown, exactly as for a write reported as failed, and it is handled the same way, with the
+     * transaction rolled back in memory and, since the log itself has not failed, the tablespace
+     * marked as failed so that it is restarted from the log (see
+     * {@link #failIfLogStillWritable}). The interrupt status is restored afterwards, for the caller.
+     */
+    private void completeTransactionSync(long txId, LogEntry entry) throws LogNotAvailableException, DataStorageManagerException, DDLException {
+        CommitLogResult pos = logTransactionCompletion(txId, entry);
+        LogNotAvailableException logError = null;
+        try {
+            pos.getLogSequenceNumber();
+        } catch (LogNotAvailableException err) {
+            logError = err;
+        }
+        try {
+            applyTransactionCompletion(txId, pos, entry, logError);
+        } finally {
+            // restored only now, so that the in-memory rollback is not disturbed by it
+            restoreInterruptStatus(logError);
+        }
+        if (logError != null) {
+            throw logError;
+        }
+    }
+
+    /**
+     * Sets again the interrupt status of the current thread if the given failure of a wait for the
+     * log comes from an interrupt: {@link CommitLogResult#getLogSequenceNumber()} reports it as a
+     * LogNotAvailableException, and the status was cleared when the InterruptedException was thrown.
+     */
+    private static void restoreInterruptStatus(LogNotAvailableException logError) {
+        if (logError != null && logError.getCause() instanceof InterruptedException) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Writes the COMMIT or the ROLLBACK of a transaction whose completion the caller owns and applies
+     * it on callbacksExecutor once the log write completes, see {@link #applyTransactionCompletion}.
+     * The returned future fails with the error of the log if the write failed.
+     */
+    private CompletableFuture<StatementExecutionResult> completeTransactionAsync(long txId, LogEntry entry, TransactionResult.OutcomeType outcome)
+            throws LogNotAvailableException {
+        CommitLogResult pos = logTransactionCompletion(txId, entry);
+        return pos.logSequenceNumber.handleAsync((lsn, error) -> {
+            applyTransactionCompletion(txId, pos, entry, error);
+            if (error != null) {
+                throw new CompletionException(error);
+            }
+            return new TransactionResult(txId, outcome);
+        }, callbacksExecutor);
+    }
+
+    /**
+     * Completes in memory a COMMIT or a ROLLBACK whose log write has ended: the entry is applied if it
+     * was written; if the log reported the write as failed the transaction is rolled back in memory
+     * instead (see {@link #applyRollbackAfterLogFailure}), since it must not survive a completion
+     * that may or may not be in the log.
+     *
+     * @param logError the failure reported by the log, or null if the entry was written
+     */
+    private void applyTransactionCompletion(long txId, CommitLogResult pos, LogEntry entry, Throwable logError) {
+        if (logError == null) {
+            apply(pos, entry, false);
+        } else {
+            applyRollbackAfterLogFailure(txId);
+        }
+    }
+
+    /**
+     * Rolls back in memory a transaction whose ROLLBACK, or COMMIT, was issued to the log but reported
+     * as failed. The transaction must not survive: it would keep its locks, and the completion claim
+     * would refuse any further COMMIT or ROLLBACK.
+     * <p>
+     * We cannot know whether the entry reached the log, so after this rollback the memory of this
+     * node may differ from what a replay of the log rebuilds: the log may still hold the transaction
+     * pending (rolled back only when a leader starts, see startAsLeader), or even committed. This is
+     * harmless only if nothing else is written to the log by this instance of the tablespace, which
+     * validates new statements against its memory (for instance TRUNCATE TABLE and DROP TABLE check
+     * the pending transactions): the invariant this relies on is that a write reported as failed
+     * fails the log for good, so that the log refuses every later entry and the tablespace, seen as
+     * failed by the activator, is restarted and rebuilds its memory from the log. See
+     * {@link #failIfLogStillWritable(long)} for the logs that do not keep it.
+     */
+    private void applyRollbackAfterLogFailure(long txId) {
+        LogEntry rollback = LogEntryFactory.rollbackTransaction(txId);
+        apply(NOT_IN_THE_LOG, rollback, false);
+        failIfLogStillWritable(txId);
+    }
+
+    /**
+     * Enforces the invariant described in {@link #applyRollbackAfterLogFailure(long)} when the log
+     * does not: the BookKeeper log fails itself on every failed append, and the file log on failures
+     * of the writer thread and of fsync, but the file log reports an I/O error on the write of a
+     * single entry without failing (the entries after it are still written), and other logs may do
+     * the same.
+     * <p>
+     * The log offers no way to be failed from outside, so the tablespace is marked as failed and the
+     * activator is woken up: it stops the tablespace and starts it again, recovering from the last
+     * checkpoint and the log, which is the only source of truth. Statements may still be accepted
+     * until the tablespace is stopped (the stop waits for those holding the tablespace lock); that
+     * window is the cost of not failing the log itself. Leaving the tablespace running instead would
+     * keep this node validating statements against a state that the log, and the followers, do not
+     * share.
+     */
+    private void failIfLogStillWritable(long txId) {
+        if (closed || log.isClosed() || log.isFailed()) {
+            return;
+        }
+        LOGGER.log(Level.SEVERE, "tablespace {0}: the completion of transaction {1} failed in the log but the log has not failed;"
+                + " the transaction has been rolled back in memory, marking the tablespace as failed so that it is restarted"
+                + " from the log", new Object[]{tableSpaceName, txId});
+        setFailed();
+        dbmanager.triggerActivator(ActivatorRunRequest.FULL);
+    }
+
+    /**
+     * Writes the COMMIT or the ROLLBACK of a transaction whose completion the caller owns. If the log
+     * refuses the entry before writing it the claim is given back, so that the completion can be
+     * attempted again; once the write has been issued the claim is kept, because the entry may be in
+     * the log even if the write is later reported as failed.
+     */
+    private CommitLogResult logTransactionCompletion(long txId, LogEntry entry) throws LogNotAvailableException {
+        try {
+            return log.log(entry, true);
+        } catch (RuntimeException err) {
+            Transaction transaction = transactions.get(txId);
+            if (transaction != null) {
+                transaction.releaseCompletionClaim();
+            }
+            throw err;
+        }
     }
 
     private final ConcurrentHashMap<Long, Transaction> transactions = new ConcurrentHashMap<>();
@@ -1295,47 +1839,114 @@ public class TableSpaceManager {
         if (transactionContext.transactionId == TransactionContext.AUTOTRANSACTION_ID
                 && statement.supportsTransactionAutoCreate() // Do not autostart transaction on alter table statements
         ) {
+            if (statement instanceof CreateTableStatement
+                    || statement instanceof CreateIndexStatement
+                    || statement instanceof DropTableStatement
+                    || statement instanceof DropIndexStatement) {
+                return executeDDLInImplicitTransaction(statement, context);
+            }
             AtomicLong capturedTx = new AtomicLong();
             boolean wasHoldingTableSpaceLock = context.getTableSpaceLock() != 0;
             CompletableFuture<StatementExecutionResult> newTransaction = beginTransactionAsync(context, false);
-            CompletableFuture<StatementExecutionResult> finalResult = newTransaction
+            CompletableFuture<StatementExecutionResult> statementResult = newTransaction
                     .thenCompose((StatementExecutionResult begineTransactionResult) -> {
                         TransactionContext newtransactionContext = new TransactionContext(begineTransactionResult.transactionId);
                         capturedTx.set(newtransactionContext.transactionId);
-                        return executeStatementAsyncInternal(statement, context, newtransactionContext, true);
+                        return executeStatementAsyncInternal(statement, context, newtransactionContext);
                     });
-            finalResult.whenComplete((xx, error) -> {
-                if (!wasHoldingTableSpaceLock) {
-                    releaseReadLock(context.getTableSpaceLock(), "begin implicit transaction");
-                }
+            // the implicit transaction is rolled back here, exactly once, while the tablespace lock
+            // taken by the BEGIN is still held, and the caller sees the outcome only after the rollback.
+            // The rollback is chained, not waited for: it completes on callbacksExecutor, and this
+            // callback may itself run on a thread of that pool.
+            CompletableFuture<StatementExecutionResult> finalResult = new CompletableFuture<>();
+            statementResult.whenComplete((result, error) -> {
                 long txId = capturedTx.get();
-                if (error != null && txId > 0) {
-                    LOGGER.log(Level.FINE, tableSpaceName + " force rollback of implicit transaction " + txId, error);
-                    try {
-                        rollbackTransaction(new RollbackTransactionStatement(tableSpaceName, txId), context)
-                                .get(); // block until rollback is complete
-                    } catch (InterruptedException ex) {
-                        LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback implicit tx " + txId, ex);
-                        Thread.currentThread().interrupt();
-                        error.addSuppressed(ex);
-                    } catch (ExecutionException ex) {
-                        LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback implicit tx " + txId, ex.getCause());
-                        error.addSuppressed(ex.getCause());
-                    } catch (Throwable t) {
-                        LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback  implicittx " + txId, t);
-                        error.addSuppressed(t);
+                if (error == null || txId <= 0) {
+                    releaseImplicitTransactionLock(context, wasHoldingTableSpaceLock);
+                    if (error == null) {
+                        finalResult.complete(result);
+                    } else {
+                        finalResult.completeExceptionally(error);
                     }
+                    return;
                 }
+                LOGGER.log(Level.FINE, tableSpaceName + " force rollback of implicit transaction " + txId, error);
+                CompletableFuture<StatementExecutionResult> rollback;
+                try {
+                    rollback = rollbackTransaction(new RollbackTransactionStatement(tableSpaceName, txId), context);
+                } catch (Throwable t) {
+                    rollback = Futures.exception(t);
+                }
+                rollback.whenComplete((rollbackResult, rollbackError) -> {
+                    if (rollbackError != null) {
+                        Throwable cause = rollbackError instanceof CompletionException && rollbackError.getCause() != null
+                                ? rollbackError.getCause() : rollbackError;
+                        LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback implicit tx " + txId, cause);
+                        error.addSuppressed(cause);
+                    }
+                    releaseImplicitTransactionLock(context, wasHoldingTableSpaceLock);
+                    finalResult.completeExceptionally(error);
+                });
             });
             return finalResult;
         } else {
-            return executeStatementAsyncInternal(statement, context, transactionContext, false);
+            return executeStatementAsyncInternal(statement, context, transactionContext);
+        }
+    }
+
+    private void releaseImplicitTransactionLock(StatementEvaluationContext context, boolean wasHoldingTableSpaceLock) {
+        if (!wasHoldingTableSpaceLock) {
+            releaseReadLock(context.getTableSpaceLock(), "begin implicit transaction");
+            context.setTableSpaceLock(0);
+        }
+    }
+
+    /**
+     * Runs a DDL statement that starts an implicit transaction: BEGIN, the statement and, if it fails,
+     * the ROLLBACK of the transaction, all on the calling thread and under the tablespace write lock.
+     * <p>
+     * DDL statements validate what they do against the state of the tablespace (for instance the
+     * pending transactions) and rely on the write lock to keep it stable until their entries are
+     * applied, so the lock taken for the implicit transaction must already be the write lock. Nothing
+     * here waits for a task on callbacksExecutor: holding the write lock, that would deadlock as soon
+     * as the threads of the pool are all blocked waiting for the tablespace lock (for instance running
+     * the next statement of a batch). The log writes are awaited on the calling thread, as the DDL
+     * statements already do for their own entries.
+     */
+    private CompletableFuture<StatementExecutionResult> executeDDLInImplicitTransaction(Statement statement, StatementEvaluationContext context) {
+        boolean lockAcquired = false;
+        if (context.getTableSpaceLock() == 0) {
+            context.setTableSpaceLock(acquireWriteLock(statement));
+            lockAcquired = true;
+        }
+        long txId = 0;
+        try {
+            txId = beginTransactionSync();
+            // the DDL statements complete synchronously
+            return CompletableFuture.completedFuture(Futures.result(
+                    executeStatementAsyncInternal(statement, context, new TransactionContext(txId))));
+        } catch (Throwable error) {
+            if (txId > 0) {
+                LOGGER.log(Level.FINE, tableSpaceName + " force rollback of implicit transaction " + txId, error);
+                try {
+                    rollbackTransactionSync(txId, context);
+                } catch (Throwable t) {
+                    LOGGER.log(Level.SEVERE, tableSpaceName + " Cannot rollback implicit tx " + txId, t);
+                    error.addSuppressed(t);
+                }
+            }
+            return Futures.exception(error);
+        } finally {
+            if (lockAcquired) {
+                releaseWriteLock(context.getTableSpaceLock(), statement);
+                context.setTableSpaceLock(0);
+            }
         }
     }
 
     private CompletableFuture<StatementExecutionResult> executeStatementAsyncInternal(
             Statement statement, StatementEvaluationContext context,
-            TransactionContext transactionContext, boolean rollbackOnError
+            TransactionContext transactionContext
     ) throws StatementExecutionException {
         Transaction transaction = transactions.get(transactionContext.transactionId);
         if (transaction != null
@@ -1355,6 +1966,12 @@ public class TableSpaceManager {
             transaction.touch();
             if (!isTransactionCommand) {
                 transaction.increaseRefcount();
+                // checked after increasing the refcount, see Transaction.claimCompletion
+                String refusal = refusalOfNewActivity(transaction);
+                if (refusal != null) {
+                    transaction.decreaseRefCount();
+                    return Futures.exception(new StatementExecutionException(refusal));
+                }
             }
         }
         CompletableFuture<StatementExecutionResult> res;
@@ -1387,33 +2004,15 @@ public class TableSpaceManager {
                 res = Futures.exception(new StatementExecutionException("unsupported statement " + statement)
                         .fillInStackTrace());
             }
-        } catch (StatementExecutionException error) {
+        } catch (RuntimeException error) {
+            // not only StatementExecutionException: the refcount taken above is given back, and an
+            // implicit transaction rolled back, only when the returned future completes
             res = Futures.exception(error);
         }
         if (transaction != null && !isTransactionCommand) {
             res = res.whenComplete((a, b) -> {
                 transaction.decreaseRefCount();
             });
-        }
-        if (rollbackOnError) {
-            long txId = transactionContext.transactionId;
-            if (txId > 0) {
-                res = res.whenComplete((xx, error) -> {
-                    if (error != null) {
-                        LOGGER.log(Level.FINE, tableSpaceName + " force rollback of implicit transaction " + txId, error);
-                        try {
-                            rollbackTransaction(new RollbackTransactionStatement(tableSpaceName, txId), context)
-                                    .get(); // block until operation completes
-                        } catch (InterruptedException ex) {
-                            Thread.currentThread().interrupt();
-                            error.addSuppressed(ex);
-                        } catch (ExecutionException ex) {
-                            error.addSuppressed(ex.getCause());
-                        }
-                        throw new HerdDBInternalException(error);
-                    }
-                });
-            }
         }
         return res;
     }
@@ -1434,7 +2033,7 @@ public class TableSpaceManager {
         CompletableFuture<StatementExecutionResult> res;
         try {
             res = planned.getRootOp().executeAsync(this, transactionContext, context, false, false);
-        } catch (HerdDBInternalException err) {
+        } catch (RuntimeException err) {
             // ensure we are able to release locks correctly
             LOGGER.log(Level.SEVERE, "Internal error", err);
             res = Futures.exception(err);
@@ -1455,28 +2054,50 @@ public class TableSpaceManager {
     private CompletableFuture<StatementExecutionResult> executeTableAwareStatement(Statement statement, Transaction transaction, StatementEvaluationContext context) throws StatementExecutionException {
         long lockStamp = context.getTableSpaceLock();
         boolean lockAcquired = false;
+        // TRUNCATE TABLE refuses to run while a transaction holds changes on the table, and that check
+        // must happen before the entry is written to the log. Every statement that can add changes to a
+        // transaction (DML, BEGIN, COMMIT, ROLLBACK) runs under the tablespace read lock, so the
+        // exclusive lock keeps the set of pending transactions stable from the check to the apply.
+        boolean exclusive = statement instanceof TruncateTableStatement;
         if (lockStamp == 0) {
-            lockStamp = acquireReadLock(statement);
+            lockStamp = exclusive ? acquireWriteLock(statement) : acquireReadLock(statement);
             context.setTableSpaceLock(lockStamp);
             lockAcquired = true;
         }
-        TableAwareStatement st = (TableAwareStatement) statement;
-        String table = st.getTable();
-        AbstractTableManager manager = tables.get(table);
         CompletableFuture<StatementExecutionResult> res;
-        if (manager == null) {
-            res = Futures.exception(new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName));
-        } else if (manager.getCreatedInTransaction() > 0
-                && (transaction == null || transaction.transactionId != manager.getCreatedInTransaction())) {
-            res = Futures.exception(new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName + ". created temporary in transaction " + manager.getCreatedInTransaction()));
-        } else {
-            res = manager.executeStatementAsync(statement, transaction, context);
+        // from here on every exception must end up in the returned future, which releases the
+        // tablespace lock when it completes: an exception thrown from here would leave the lock held
+        try {
+            SystemInstrumentation.instrumentationPoint("tableAwareStatementLocked");
+            TableAwareStatement st = (TableAwareStatement) statement;
+            String table = st.getTable();
+            AbstractTableManager manager = tables.get(table);
+            if (manager == null) {
+                res = Futures.exception(new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName));
+            } else if (manager.getCreatedInTransaction() > 0
+                    && (transaction == null || transaction.transactionId != manager.getCreatedInTransaction())) {
+                res = Futures.exception(new TableDoesNotExistException("no table " + table + " in tablespace " + tableSpaceName + ". created temporary in transaction " + manager.getCreatedInTransaction()));
+            } else {
+                // stable until the statement completes: DROP TABLE runs under the tablespace write lock
+                checkTableNotDroppedByOtherTransaction(table, transaction);
+                res = manager.executeStatementAsync(statement, transaction, context);
+            }
+        } catch (RuntimeException err) {
+            res = Futures.exception(err);
         }
         if (lockAcquired) {
-            res = releaseReadLock(res, lockStamp, statement)
-                    .whenComplete((s, err) -> {
-                        context.setTableSpaceLock(0);
-                    });
+            if (exclusive) {
+                final long writeLockStamp = lockStamp;
+                res = res.whenComplete((s, err) -> {
+                    releaseWriteLock(writeLockStamp, statement);
+                    context.setTableSpaceLock(0);
+                });
+            } else {
+                res = releaseReadLock(res, lockStamp, statement)
+                        .whenComplete((s, err) -> {
+                            context.setTableSpaceLock(0);
+                        });
+            }
         }
         return res;
 
@@ -1519,9 +2140,12 @@ public class TableSpaceManager {
                     throw new StatementExecutionException("transaction " + transaction.transactionId + " is for tablespace " + transaction.tableSpace + ", not for " + tableSpaceName);
                 }
                 LOGGER.log(Level.INFO, "Implicitly committing transaction " + transactionContext.transactionId + " due to an ALTER TABLE statement in tablespace " + tableSpaceName);
+                // committed on this thread: the write lock is held, so waiting for a COMMIT applied on
+                // callbacksExecutor would deadlock as soon as the threads of that pool are all blocked
+                // waiting for the tablespace lock
                 try {
-                    commitTransaction(new CommitTransactionStatement(tableSpaceName, transactionContext.transactionId), context).join();
-                } catch (CompletionException err) {
+                    commitTransactionSync(transactionContext.transactionId, context);
+                } catch (LogNotAvailableException | DataStorageManagerException err) {
                     throw new StatementExecutionException(err);
                 }
                 transactionContext = TransactionContext.NO_TRANSACTION;
@@ -1558,7 +2182,21 @@ public class TableSpaceManager {
             } catch (IllegalArgumentException error) {
                 throw new StatementExecutionException(error);
             }
+            checkNewForeignKeysCanBeAdded(oldTable, newTable);
             validateAlterTable(newTable, context);
+            if (!oldTable.name.equalsIgnoreCase(newTable.name)) {
+                // Checked before the entry reaches the log. A pending transaction keeps its changes on
+                // the table by name: after a rename its COMMIT would look for them under the new name,
+                // so its changes would be lost (its row locks are kept by the lock manager of the
+                // table, which the rename does not replace). The transaction of this statement, if any,
+                // has already been committed above, and the tablespace write lock keeps any other
+                // transaction from starting to work on the table before the rename is applied.
+                Transaction pending = findOtherTransactionOnTable(oldTable.name, null);
+                if (pending != null) {
+                    throw new StatementExecutionException("cannot rename table " + oldTable.tablespace + "." + oldTable.name
+                            + ": transaction " + pending.transactionId + " is pending on it");
+                }
+            }
             LogEntry entry = LogEntryFactory.alterTable(newTable, null);
             try {
                 CommitLogResult pos = log.log(entry, entry.transactionId <= 0);
@@ -1575,6 +2213,34 @@ public class TableSpaceManager {
             }
         }
 
+    }
+
+    /**
+     * Checks the parent tables of the foreign keys that an ALTER TABLE adds, see
+     * {@link #checkTableCanBeReferenced(String, Transaction)}. ALTER TABLE never runs in a transaction.
+     */
+    private void checkNewForeignKeysCanBeAdded(Table oldTable, Table newTable) throws StatementExecutionException {
+        if (newTable.foreignKeys == null) {
+            return;
+        }
+        for (ForeignKeyDef fk : newTable.foreignKeys) {
+            boolean existing = oldTable.foreignKeys != null
+                    && Stream.of(oldTable.foreignKeys).anyMatch(old -> old.name.equalsIgnoreCase(fk.name));
+            if (existing) {
+                continue;
+            }
+            AbstractTableManager parentTableManager = null;
+            for (AbstractTableManager ab : tables.values()) {
+                if (ab.getTable().uuid.equals(fk.parentTableId)) {
+                    parentTableManager = ab;
+                    break;
+                }
+            }
+            if (parentTableManager == null) {
+                throw new StatementExecutionException("Table " + fk.parentTableId + " does not exist in tablespace " + tableSpaceName);
+            }
+            checkTableCanBeReferenced(parentTableManager.getTable().name, null);
+        }
     }
 
     private StatementExecutionResult createTable(CreateTableStatement statement, Transaction transaction, StatementEvaluationContext context) throws StatementExecutionException {
@@ -1613,6 +2279,7 @@ public class TableSpaceManager {
                     if (parentTableManager == null) {
                         throw new StatementExecutionException("Table " + def.parentTableId + " does not exist in tablespace " + tableSpaceName);
                     }
+                    checkTableCanBeReferenced(parentTableManager.getTable().name, transaction);
                     Table parentTable = parentTableManager.getTable();
                     int i = 0;
                     for (String col : def.columns) {
@@ -1660,23 +2327,34 @@ public class TableSpaceManager {
             lockAcquired = true;
         }
         try {
-            AbstractIndexManager exists = indexes.get(statement.getIndexDefinition().name);
+            Index index = statement.getIndexDefinition();
+            AbstractIndexManager exists = indexes.get(index.name);
             if (exists != null) {
-                LOGGER.log(Level.INFO, "Error while creating index " + statement.getIndexDefinition().name
+                LOGGER.log(Level.INFO, "Error while creating index " + index.name
                         + ", there is already an index " + exists.getIndex().name + " on table " + exists.getIndex().table);
-                throw new IndexAlreadyExistsException(statement.getIndexDefinition().name);
+                throw new IndexAlreadyExistsException(index.name);
             }
-            LogEntry entry = LogEntryFactory.createIndex(statement.getIndexDefinition(), transaction);
-            CommitLogResult pos;
+            AbstractTableManager tableManager = validateNewIndex(index, transaction);
+            AbstractIndexManager newIndex = buildNewIndex(index, tableManager, transaction);
             try {
-                pos = log.log(entry, entry.transactionId <= 0);
-            } catch (LogNotAvailableException ex) {
-                throw new StatementExecutionException(ex);
+                LogEntry entry = LogEntryFactory.createIndex(index, transaction);
+                CommitLogResult pos;
+                try {
+                    pos = log.log(entry, entry.transactionId <= 0);
+                } catch (LogNotAvailableException ex) {
+                    throw new StatementExecutionException(ex);
+                }
+
+                apply(pos, entry, false, newIndex);
+
+                return new DDLStatementExecutionResult(entry.transactionId);
+            } finally {
+                // not installed by the apply: the log refused the entry, or the apply failed before
+                // reaching the index (for instance waiting for the log write)
+                if (indexes.get(index.name) != newIndex) {
+                    disposeUnregisteredIndexManager(newIndex);
+                }
             }
-
-            apply(pos, entry, false);
-
-            return new DDLStatementExecutionResult(entry.transactionId);
         } catch (DataStorageManagerException err) {
             throw new StatementExecutionException(err);
         } finally {
@@ -1685,6 +2363,203 @@ public class TableSpaceManager {
                 context.setTableSpaceLock(0);
             }
         }
+    }
+
+    /**
+     * Checks that an index can be created, before its entry is written to the log: the apply of a
+     * CREATE INDEX entry cannot fail without making the log impossible to replay. The caller holds
+     * the tablespace write lock, so the table cannot disappear before the entry is applied.
+     *
+     * @return the manager of the table of the index
+     */
+    private AbstractTableManager validateNewIndex(Index index, Transaction transaction) throws StatementExecutionException {
+        AbstractTableManager tableManager = checkTableCanBeReferenced(index.table, transaction);
+        Table table = tableManager.getTable();
+        for (String columnName : index.columnNames) {
+            if (table.getColumn(columnName) == null) {
+                throw new StatementExecutionException("no such column " + columnName + " on table " + index.table
+                        + " in tablespace " + tableSpaceName);
+            }
+        }
+        if (index.unique) {
+            checkNoPendingValuesForUniqueIndex(index, tableManager, transaction);
+        }
+        return tableManager;
+    }
+
+    /**
+     * Builds the index of a CREATE INDEX statement before its entry is written to the log, so that
+     * the leader scans the table once and the apply of the entry has nothing left that can fail: it
+     * only registers the index built here (see {@link #apply(CommitLogResult, LogEntry, boolean,
+     * AbstractIndexManager)}). Followers, the recovery and the restore keep building the index while
+     * applying the entry ({@link #bootIndex}), from the same records: the caller holds the tablespace
+     * write lock, so the committed records cannot change before the entry is applied, and the build
+     * reads only committed records, exactly as the apply does.
+     * <p>
+     * A UNIQUE index cannot be built over duplicate values, and the refusal must come before the entry
+     * is written to the log, since the replay of an entry rebuilds the index without checking
+     * uniqueness. The build therefore stops adding values at the
+     * first value already mapped to another record ({@link AbstractIndexManager#build(boolean)}),
+     * comparing the values exactly as the index stores them, and the statement is refused. A record
+     * deleted by the transaction creating the index still counts, because it is still in the table:
+     * the delete is only pending, it is applied by the COMMIT, and if the transaction rolls back
+     * the record stays. {@link #checkNoPendingValuesForUniqueIndex} has ruled out the pending changes
+     * of other transactions, and inserted or updated records of the creating transaction except on a
+     * table created by that same transaction: those records, which the COMMIT adds to the index
+     * without checking them, are checked here too.
+     * <p>
+     * On any failure the index is disposed of, data written to the data storage included (a paged
+     * index can write pages while it is built), and nothing has reached the log. A crash after the
+     * build and before the log write leaves at most index files that no metadata refers to, and that
+     * the boot therefore never reads.
+     */
+    private AbstractIndexManager buildNewIndex(Index index, AbstractTableManager tableManager, Transaction transaction)
+            throws StatementExecutionException {
+        Table table = tableManager.getTable();
+        AbstractIndexManager indexManager = newIndexManager(index, tableManager, transaction != null ? transaction.transactionId : 0);
+        boolean built = false;
+        try {
+            Record duplicate = indexManager.build(index.unique);
+            if (duplicate == null && index.unique && transaction != null) {
+                duplicate = findDuplicateAmongPendingRecords(indexManager, table, transaction);
+            }
+            if (duplicate != null) {
+                DataAccessor record = duplicate.getDataAccessor(table);
+                StringBuilder value = new StringBuilder();
+                for (String column : index.columnNames) {
+                    if (value.length() > 0) {
+                        value.append(", ");
+                    }
+                    value.append(column).append('=').append(record.get(column));
+                }
+                throw new UniqueIndexContraintViolationException(index.name, duplicate.key, "cannot create UNIQUE index " + index.name
+                        + " on table " + tableSpaceName + "." + table.name + ": more than one record has " + value
+                        + " (one of them has primary key " + RecordSerializer.deserializePrimaryKey(duplicate.key, table) + ")");
+            }
+            built = true;
+            return indexManager;
+        } catch (DataStorageManagerException | IllegalArgumentException err) {
+            throw new StatementExecutionException("cannot create index " + index.name + " on table " + tableSpaceName + "." + table.name
+                    + ": " + err.getMessage(), err);
+        } finally {
+            if (!built) {
+                disposeUnregisteredIndexManager(indexManager);
+            }
+        }
+    }
+
+    /**
+     * Looks for a value of the pending inserts and updates of the transaction creating a UNIQUE index
+     * that clashes with the index built from the committed records, or with another of those pending
+     * records. Only a table created by the transaction can hold such records (see
+     * {@link #checkNoPendingValuesForUniqueIndex}); they are already held in memory by the
+     * transaction, so the set of their values is bounded by them.
+     */
+    private Record findDuplicateAmongPendingRecords(AbstractIndexManager indexManager, Table table, Transaction transaction)
+            throws DataStorageManagerException {
+        List<Record> pending = new ArrayList<>();
+        Collection<Record> inserted = transaction.getNewRecordsForTable(table.name);
+        if (inserted != null) {
+            pending.addAll(inserted);
+        }
+        Map<Bytes, Record> updated = transaction.changedRecords.get(table.name);
+        if (updated != null) {
+            pending.addAll(updated.values());
+        }
+        Set<Bytes> values = new HashSet<>();
+        Index index = indexManager.getIndex();
+        for (Record record : pending) {
+            Bytes indexKey = RecordSerializer.serializeIndexKey(record.getDataAccessor(table), index, index.columnNames);
+            if (indexKey == null) {
+                continue;
+            }
+            // a value mapped to this same record is the committed version of an updated record
+            if (indexManager.valueAlreadyMapped(indexKey, record.key) || !values.add(indexKey)) {
+                return record;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Disposes of an index manager that was never registered in this tablespace: its in-memory
+     * structures and whatever it wrote to the data storage. Called on a failure path, so its own
+     * failure is only logged, not to hide the original one.
+     */
+    private void disposeUnregisteredIndexManager(AbstractIndexManager indexManager) {
+        try {
+            indexManager.close();
+        } catch (RuntimeException err) {
+            LOGGER.log(Level.SEVERE, "cannot release index " + indexManager.getIndexName() + " in tablespace " + tableSpaceName, err);
+        }
+        try {
+            indexManager.dropIndexData();
+        } catch (RuntimeException err) {
+            LOGGER.log(Level.SEVERE, "cannot drop the data of index " + indexManager.getIndexName() + " in tablespace " + tableSpaceName, err);
+        }
+    }
+
+    /**
+     * Refuses a UNIQUE index on a table with pending changes that the index could not check.
+     * <p>
+     * The index is built from the committed records, while the uniqueness of a value is enforced
+     * only by the statements that run after the index exists: they look for the value in the index
+     * and take a lock on it. The values written by a transaction pending before the index was created
+     * are neither in the index nor locked, so another statement could write the same value, and both
+     * would end up in the table once the transaction commits. Therefore no other transaction may be
+     * pending on the table, and the transaction creating the index, if any, may not have inserted or
+     * updated records of the table: its deletes and its locks are harmless, the index simply keeps
+     * the deleted values until the transaction commits. The only exception is a table created by the
+     * same transaction, which no other transaction can see. The caller holds the tablespace write
+     * lock, so no transaction can start working on the table before the index is applied.
+     */
+    private void checkNoPendingValuesForUniqueIndex(Index index, AbstractTableManager tableManager, Transaction transaction) throws StatementExecutionException {
+        Transaction pending = findOtherTransactionOnTable(index.table, transaction);
+        if (pending != null) {
+            throw new StatementExecutionException("cannot create UNIQUE index " + index.name + " on table " + tableSpaceName + "." + index.table
+                    + ": transaction " + pending.transactionId + " is pending on it");
+        }
+        if (transaction != null
+                && tableManager.getCreatedInTransaction() != transaction.transactionId
+                && transaction.hasNewOrChangedRecords(index.table)) {
+            throw new StatementExecutionException("cannot create UNIQUE index " + index.name + " on table " + tableSpaceName + "." + index.table
+                    + " in transaction " + transaction.transactionId + ", which has inserted or updated records of the table");
+        }
+    }
+
+    /**
+     * Checks that a DDL statement can make a new object depend on a table: an index on it, or a
+     * foreign key referencing it. The table must exist and be visible to the transaction of the
+     * statement, and no pending transaction may be dropping it: once the drop is committed an index
+     * would stay registered under a table that does not exist anymore (the COMMIT disposes only the
+     * indexes the dropping transaction knew about), and a foreign key would refer to a missing parent,
+     * making every INSERT into the child table fail. The caller holds the tablespace write lock, so
+     * nothing checked here can change before the entries of the statement are applied.
+     *
+     * @return the manager of the table
+     */
+    private AbstractTableManager checkTableCanBeReferenced(String tableName, Transaction transaction) throws StatementExecutionException {
+        AbstractTableManager tableManager = tables.get(tableName);
+        if (tableManager == null) {
+            throw new TableDoesNotExistException("no table " + tableName + " in tablespace " + tableSpaceName);
+        }
+        long createdInTransaction = tableManager.getCreatedInTransaction();
+        if (createdInTransaction > 0
+                && (transaction == null || transaction.transactionId != createdInTransaction)) {
+            throw new TableDoesNotExistException("no table " + tableName + " in tablespace " + tableSpaceName
+                    + ". created temporary in transaction " + createdInTransaction);
+        }
+        if (transaction != null && transaction.isTableDropped(tableName)) {
+            throw new TableDoesNotExistException("no table " + tableName + " in tablespace " + tableSpaceName
+                    + ", it has been dropped in transaction " + transaction.transactionId);
+        }
+        for (Transaction t : transactions.values()) {
+            if (t != transaction && t.isTableDropped(tableName)) {
+                throw new StatementExecutionException("table " + tableSpaceName + "." + tableName + " is being dropped by transaction "
+                        + t.transactionId);
+            }
+        }
+        return tableManager;
     }
 
     private StatementExecutionResult dropTable(DropTableStatement statement, Transaction transaction, StatementEvaluationContext context) throws StatementExecutionException {
@@ -1722,7 +2597,35 @@ public class TableSpaceManager {
                         + Stream.of(childrenTables).map(t -> t.name).collect(Collectors.joining(","));
                 throw new StatementExecutionException(errorMsg);
             }
+            // Checked before the entries reach the log. A pending transaction keeps its changes on the
+            // table by name: when it commits after the table has been dropped, they would be applied
+            // to any table created in the meantime with the same name (its row locks are kept by the
+            // lock manager of the dropped table, and released through it, see Transaction).
+            // The caller holds the tablespace write lock, so no transaction can start working on the
+            // table before the drop is applied; once a transactional drop is applied the other
+            // transactions are kept away from the table by checkTableNotDroppedByOtherTransaction.
+            // The dropping transaction itself may have worked on the table: its changes are applied
+            // before the table is disposed, when it commits.
+            Transaction pending = findOtherTransactionOnTable(tableNameNormalized, transaction);
+            if (pending != null) {
+                throw new StatementExecutionException("DROP TABLE cannot be executed on table " + table.tablespace + "." + table.name
+                        + ": transaction " + pending.transactionId + " is pending on it");
+            }
+            // Dropping the table drops its indexes too, so the checks of DROP INDEX apply to each of
+            // them. In particular another pending transaction may have dropped one of them: when it
+            // commits it disposes the indexes by name, which after this drop would be any index created
+            // in the meantime with the same name, on another table.
             Map<String, AbstractIndexManager> indexesOnTable = indexesByTable.get(tableNameNormalized);
+            if (indexesOnTable != null) {
+                for (String index : indexesOnTable.keySet()) {
+                    Transaction pendingOnIndex = findOtherTransactionOnIndex(index, transaction);
+                    if (pendingOnIndex != null) {
+                        throw new StatementExecutionException("DROP TABLE cannot be executed on table " + table.tablespace + "." + table.name
+                                + ": transaction " + pendingOnIndex.transactionId + " is pending on its index " + index);
+                    }
+                }
+            }
+            SystemInstrumentation.instrumentationPoint("dropTableValidated", table.tablespace, table.name);
             if (indexesOnTable != null) {
                 for (String index : new ArrayList<>(indexesOnTable.keySet())) {
                     LogEntry entry = LogEntryFactory.dropIndex(index, transaction);
@@ -1765,6 +2668,18 @@ public class TableSpaceManager {
                     return new DDLStatementExecutionResult(transaction.transactionId);
                 }
                 throw new IndexDoesNotExistException("index does not exist " + statement.getIndexName() + " on tableSpace " + statement.getTableSpace());
+            }
+            // Checked before the entry reaches the log, see dropTable: no other pending transaction may
+            // hold locks on the values of the index, or have created or dropped it. Such locks are kept
+            // by the lock manager of this index and would still be released through it when the
+            // transaction completes (see Transaction), but they guarantee the uniqueness of values the
+            // transaction has not committed yet, and the drop would discard the index they belong to.
+            // Once a transactional drop is applied the other transactions are kept away from the table
+            // of the index by checkTableNotDroppedByOtherTransaction.
+            Transaction pending = findOtherTransactionOnIndex(statement.getIndexName(), transaction);
+            if (pending != null) {
+                throw new StatementExecutionException("DROP INDEX cannot be executed on index " + statement.getIndexName()
+                        + " in tablespace " + tableSpaceName + ": transaction " + pending.transactionId + " is pending on it");
             }
             LogEntry entry = LogEntryFactory.dropIndex(statement.getIndexName(), transaction);
             CommitLogResult pos;
@@ -1822,6 +2737,43 @@ public class TableSpaceManager {
         return tableManager;
     }
 
+    private AbstractIndexManager newIndexManager(Index index, AbstractTableManager tableManager, long transaction) throws DataStorageManagerException {
+        final int writeLockTimeout = dbmanager.getServerConfiguration().getInt(
+                ServerConfiguration.PROPERTY_WRITELOCK_TIMEOUT,
+                ServerConfiguration.PROPERTY_WRITELOCK_TIMEOUT_DEFAULT
+        );
+        final int readLockTimeout = dbmanager.getServerConfiguration().getInt(
+                ServerConfiguration.PROPERTY_READLOCK_TIMEOUT,
+                ServerConfiguration.PROPERTY_READLOCK_TIMEOUT_DEFAULT
+        );
+        switch (index.type) {
+            case Index.TYPE_HASH:
+                return new MemoryHashIndexManager(index, tableManager, log, dataStorageManager, this, tableSpaceUUID, transaction,
+                        writeLockTimeout, readLockTimeout);
+            case Index.TYPE_BRIN:
+                return new BRINIndexManager(index, dbmanager.getMemoryManager(), tableManager, log, dataStorageManager, this, tableSpaceUUID, transaction,
+                        writeLockTimeout, readLockTimeout);
+            default:
+                throw new DataStorageManagerException("invalid NON-UNIQUE index type " + index.type);
+        }
+    }
+
+    private void registerIndexManager(AbstractIndexManager indexManager) {
+        Index index = indexManager.getIndex();
+        indexes.put(index.name, indexManager);
+
+        // mutable, see disposeIndexManager, and concurrent: it is read without the tablespace lock (by
+        // scans) or under the read lock, while a COMMIT, under the read lock too, can remove from it
+        Map<String, AbstractIndexManager> newMap = new ConcurrentHashMap<>();
+        newMap.put(index.name, indexManager);
+
+        indexesByTable.merge(index.table, newMap, (a, b) -> {
+            Map<String, AbstractIndexManager> map = new ConcurrentHashMap<>(a);
+            map.putAll(b);
+            return map;
+        });
+    }
+
     AbstractIndexManager bootIndex(Index index, AbstractTableManager tableManager, boolean created, long transaction, boolean rebuild, boolean restore) throws DataStorageManagerException {
         long _start = System.currentTimeMillis();
         if (!created) {
@@ -1845,37 +2797,8 @@ public class TableSpaceManager {
                 }
             }
         }
-        final int writeLockTimeout = dbmanager.getServerConfiguration().getInt(
-                ServerConfiguration.PROPERTY_WRITELOCK_TIMEOUT,
-                ServerConfiguration.PROPERTY_WRITELOCK_TIMEOUT_DEFAULT
-        );
-        final int readLockTimeout = dbmanager.getServerConfiguration().getInt(
-                ServerConfiguration.PROPERTY_READLOCK_TIMEOUT,
-                ServerConfiguration.PROPERTY_READLOCK_TIMEOUT_DEFAULT
-        );
-        AbstractIndexManager indexManager;
-        switch (index.type) {
-            case Index.TYPE_HASH:
-                indexManager = new MemoryHashIndexManager(index, tableManager, log, dataStorageManager, this, tableSpaceUUID, transaction,
-                        writeLockTimeout, readLockTimeout);
-                break;
-            case Index.TYPE_BRIN:
-                indexManager = new BRINIndexManager(index, dbmanager.getMemoryManager(), tableManager, log, dataStorageManager, this, tableSpaceUUID, transaction,
-                        writeLockTimeout, readLockTimeout);
-                break;
-            default:
-                throw new DataStorageManagerException("invalid NON-UNIQUE index type " + index.type);
-        }
-        indexes.put(index.name, indexManager);
-
-        Map<String, AbstractIndexManager> newMap = new HashMap<>(); // this must be mutable (see DROP INDEX)
-        newMap.put(index.name, indexManager);
-
-        indexesByTable.merge(index.table, newMap, (a, b) -> {
-            Map<String, AbstractIndexManager> map = new HashMap<>(a);
-            map.putAll(b);
-            return map;
-        });
+        AbstractIndexManager indexManager = newIndexManager(index, tableManager, transaction);
+        registerIndexManager(indexManager);
         indexManager.start(tableManager.getBootSequenceNumber());
         if (!created) {
             long _stop = System.currentTimeMillis();
@@ -2117,12 +3040,25 @@ public class TableSpaceManager {
         }
     }
 
+    /**
+     * Allocates the id of a transaction that a statement writes to the log in one go, BEGIN, changes
+     * and COMMIT, without registering it in this tablespace (see TableManager): the id must not clash
+     * with the ids of the other transactions.
+     */
+    long newInternalTransactionId() {
+        return newTransactionId.incrementAndGet();
+    }
+
+    /**
+     * Writes and applies the BEGIN of a new transaction. When the context holds no tablespace lock
+     * the read lock is taken; it is released when the BEGIN completes if releaseLock is true,
+     * otherwise it is left in the context for the caller to release.
+     */
     private CompletableFuture<StatementExecutionResult> beginTransactionAsync(StatementEvaluationContext context, boolean releaseLock) throws StatementExecutionException {
 
         long id = newTransactionId.incrementAndGet();
 
         LogEntry entry = LogEntryFactory.beginTransaction(id);
-        CommitLogResult pos;
         boolean lockAcquired = false;
         if (context.getTableSpaceLock() == 0) {
             long lockStamp = acquireReadLock("begin transaction");
@@ -2130,72 +3066,242 @@ public class TableSpaceManager {
             lockAcquired = true;
         }
 
-        pos = log.log(entry, false);
-        CompletableFuture<StatementExecutionResult> res = pos.logSequenceNumber.thenApplyAsync((lsn) -> {
-            apply(pos, entry, false);
-            return new TransactionResult(id, TransactionResult.OutcomeType.BEGIN);
-        }, callbacksExecutor);
+        CompletableFuture<StatementExecutionResult> res;
+        // the log can refuse the entry by throwing (the file commit log does once it has failed): the
+        // error must end up in the returned future, which releases the lock taken above, or which the
+        // caller that keeps the lock waits for before releasing it
+        try {
+            CommitLogResult pos = log.log(entry, false);
+            res = pos.logSequenceNumber.thenApplyAsync((lsn) -> {
+                apply(pos, entry, false);
+                return new TransactionResult(id, TransactionResult.OutcomeType.BEGIN);
+            }, callbacksExecutor);
+        } catch (RuntimeException err) {
+            res = Futures.exception(err);
+        }
         if (lockAcquired && releaseLock) {
-            releaseReadLock(res, context.getTableSpaceLock(), "begin transaction");
+            long lockStamp = context.getTableSpaceLock();
+            res = res.whenComplete((r, error) -> {
+                releaseReadLock(lockStamp, "begin transaction");
+                // the lock is not held anymore: a statement reusing this context must take it again
+                context.setTableSpaceLock(0);
+            });
         }
         return res;
 
+    }
+
+    /**
+     * Writes and applies the BEGIN of a new transaction on the calling thread, which must hold the
+     * tablespace lock: the write to the log is awaited here instead of continuing on
+     * callbacksExecutor, so that a caller holding the tablespace lock never waits for a thread of that
+     * pool.
+     *
+     * @return the id of the new transaction
+     */
+    private long beginTransactionSync() throws LogNotAvailableException, DataStorageManagerException {
+        long id = newTransactionId.incrementAndGet();
+        LogEntry entry = LogEntryFactory.beginTransaction(id);
+        CommitLogResult pos = log.log(entry, false);
+        try {
+            pos.getLogSequenceNumber();
+        } catch (LogNotAvailableException err) {
+            // the transaction is not registered, as when the write fails; the BEGIN may still reach
+            // the log, where a transaction never completed is rolled back when a leader starts
+            restoreInterruptStatus(err);
+            throw err;
+        }
+        apply(pos, entry, false);
+        return id;
+    }
+
+    /**
+     * Rolls back a transaction on the calling thread, with the same steps as
+     * {@link #rollbackTransaction(RollbackTransactionStatement, StatementEvaluationContext)} but
+     * without any task on callbacksExecutor, see {@link #beginTransactionSync()}. If the context holds
+     * no lock, the tablespace lock the completion needs is taken once the completion is claimed, see
+     * {@link #completeClaimedTransactionSync}.
+     */
+    private void rollbackTransactionSync(long txId, StatementEvaluationContext context) throws StatementExecutionException {
+        validateTransactionBeforeTxCommand(txId, pendingActivitiesPolicy(context));
+        completeClaimedTransactionSync(txId, LogEntryFactory.rollbackTransaction(txId), context, "rollback transaction");
+    }
+
+    /**
+     * Commits a transaction on the calling thread, which must hold the tablespace lock in the given
+     * context, with the same steps as
+     * {@link #commitTransaction(CommitTransactionStatement, StatementEvaluationContext)} but without
+     * any task on callbacksExecutor, see {@link #beginTransactionSync()}.
+     */
+    private void commitTransactionSync(long txId, StatementEvaluationContext context) throws StatementExecutionException, LogNotAvailableException, DataStorageManagerException {
+        validateTransactionBeforeTxCommand(txId, pendingActivitiesPolicy(context));
+        completeClaimedTransactionSync(txId, LogEntryFactory.commitTransaction(txId), context, "commit transaction");
+    }
+
+    /**
+     * Tells whether the COMMIT or ROLLBACK of a transaction must run under the tablespace write lock:
+     * when its apply disposes of tables or indexes. That is the COMMIT of a transaction that dropped
+     * tables or indexes, which disposes of them, and the ROLLBACK of a transaction that created
+     * tables or indexes, which disposes of them (also of those it created and then dropped, which
+     * stay among its new ones). Every statement working on a table runs under the read lock and
+     * updates every index registered on it, without looking at who created the index, so a disposal
+     * under the read lock could close an index or a table under a running statement, after that
+     * statement had written its entry to the log. Both completions also write the tablespace
+     * metadata and clear the plans cache when they dispose of something.
+     * <p>
+     * Every other completion keeps the read lock, as any COMMIT or ROLLBACK without schema changes:
+     * <ul>
+     * <li>the COMMIT of a transaction that only created tables or indexes disposes of nothing: it
+     * makes them visible to everybody (the statements of other transactions already update the
+     * indexes it created on existing tables) and writes the tablespace metadata, at its own position
+     * in the log, which no reader of the metadata depends on (a boot reads the metadata written by
+     * its checkpoint, and checkpoints run under the write lock);</li>
+     * <li>the ROLLBACK of a transaction that only dropped existing tables or indexes disposes of
+     * nothing: they stay registered as they were.</li>
+     * </ul>
+     * A COMMIT under the read lock that fails in the log is rolled back in memory (see
+     * {@link #applyRollbackAfterLogFailure}), which disposes of what the transaction created while
+     * only the read lock is held. That rollback happens only after a failure of the log, after which
+     * the tablespace is restarted from the log anyway: a statement updating an index created by that
+     * transaction on an existing table at that very moment may fail while applying an entry already
+     * written to the log, and the restart rebuilds its effect from the log.
+     * <p>
+     * The answer is stable once the caller owns the completion: no statement of the transaction can
+     * start after the claim, and none is still running once the claim is granted. Without the check
+     * of the pending activities (herddb.tablespace.checkpendingtransactions=false) the claim does not
+     * wait for the running statements, so a DDL statement of the transaction may still be adding
+     * schema changes: the callers check again once they hold the read lock, see
+     * {@link #completeClaimedTransactionSync}.
+     *
+     * @param commit true for a COMMIT, false for a ROLLBACK
+     */
+    private static boolean completionNeedsWriteLock(Transaction transaction, boolean commit) {
+        return commit ? transaction.hasDroppedTablesOrIndexes() : transaction.hasNewTablesOrIndexes();
+    }
+
+    private static boolean isCommit(LogEntry entry) {
+        return entry.type == LogEntryType.COMMITTRANSACTION;
+    }
+
+    /**
+     * Writes and applies, on the calling thread, the COMMIT or the ROLLBACK of a transaction whose
+     * completion the caller owns, see {@link #completeTransactionSync}. If the context holds no lock,
+     * the write lock is taken when {@link #completionNeedsWriteLock} says so, the read lock otherwise,
+     * and released before returning. If the context already holds the write lock it is used as it is.
+     * A ROLLBACK releases the locks of the transaction before waiting for the tablespace lock, a COMMIT
+     * of a transaction whose rollback has been decided is refused, see {@link #onCompletionClaimed}.
+     * <p>
+     * When this method takes the read lock it checks {@link #completionNeedsWriteLock} again: the
+     * answer can change only without the check of the pending activities, when a DDL statement of the
+     * transaction still running when the completion was claimed has added schema changes while this
+     * thread was waiting for the lock. The read lock is then released and the write lock taken; the
+     * claim is kept meanwhile, and the thread holds no other tablespace lock, so this cannot deadlock.
+     * Under the write lock no statement can change the transaction anymore. A context that already
+     * held a lock before the claim excludes any DDL statement, so its answer cannot change.
+     * <p>
+     * A read lock held by the context cannot be upgraded (StampedLock offers that only to its single
+     * holder, and waiting for the other readers while holding a read lock would deadlock with any
+     * writer waiting too): such a completion of a transaction that needs the write lock is refused,
+     * the claim is given back and nothing is logged. No caller does that: the contexts holding the
+     * read lock are those of the implicit transactions of DML statements and scans, which never hold
+     * schema changes, while DDL statements always run under the write lock.
+     */
+    private void completeClaimedTransactionSync(long txId, LogEntry entry, StatementEvaluationContext context, Object description)
+            throws StatementExecutionException {
+        Transaction transaction = transactions.get(txId);
+        boolean commit = isCommit(entry);
+        onCompletionClaimed(transaction, commit);
+        boolean exclusive = completionNeedsWriteLock(transaction, commit);
+        long lockStamp = 0;
+        if (context.getTableSpaceLock() == 0) {
+            if (exclusive) {
+                lockStamp = acquireWriteLock(description);
+            } else {
+                lockStamp = acquireReadLock(description);
+                if (completionNeedsWriteLock(transaction, commit)) {
+                    releaseReadLock(lockStamp, description);
+                    exclusive = true;
+                    lockStamp = acquireWriteLock(description);
+                }
+            }
+        } else if (exclusive && !generalLock.isWriteLocked()) {
+            transaction.releaseCompletionClaim();
+            throw new StatementExecutionException("transaction " + txId + " in tablespace " + tableSpaceName + " created or dropped"
+                    + " tables or indexes: it must be " + (commit ? "committed" : "rolled back")
+                    + " under the tablespace write lock, not under the read lock");
+        }
+        try {
+            completeTransactionSync(txId, entry);
+        } finally {
+            if (lockStamp != 0) {
+                if (exclusive) {
+                    releaseWriteLock(lockStamp, description);
+                } else {
+                    releaseReadLock(lockStamp, description);
+                }
+            }
+        }
     }
 
     private CompletableFuture<StatementExecutionResult> rollbackTransaction(RollbackTransactionStatement statement, StatementEvaluationContext context) throws StatementExecutionException {
         long txId = statement.getTransactionId();
-        validateTransactionBeforeTxCommand(txId);
-        LogEntry entry = LogEntryFactory.rollbackTransaction(txId);
-        long lockStamp = context.getTableSpaceLock();
-        boolean lockAcquired = false;
-        if (lockStamp == 0) {
-            lockStamp = acquireReadLock(statement);
-            context.setTableSpaceLock(lockStamp);
-            lockAcquired = true;
-        }
-
-        CommitLogResult pos = log.log(entry, true);
-        CompletableFuture<StatementExecutionResult> res = pos.logSequenceNumber.thenApplyAsync((lsn) -> {
-            apply(pos, entry, false);
-            return new TransactionResult(txId, TransactionResult.OutcomeType.ROLLBACK);
-        }, callbacksExecutor);
-
-        if (lockAcquired) {
-            res = releaseReadLock(res, lockStamp, statement)
-                    .thenApply(s -> {
-                        context.setTableSpaceLock(0);
-                        return s;
-                    });
-        }
-        return res;
+        return completeTransaction(txId, LogEntryFactory.rollbackTransaction(txId), TransactionResult.OutcomeType.ROLLBACK, statement, context);
     }
 
     private CompletableFuture<StatementExecutionResult> commitTransaction(CommitTransactionStatement statement, StatementEvaluationContext context) throws StatementExecutionException {
         long txId = statement.getTransactionId();
+        return completeTransaction(txId, LogEntryFactory.commitTransaction(txId), TransactionResult.OutcomeType.COMMIT, statement, context);
+    }
 
+    /**
+     * Executes a COMMIT or ROLLBACK statement: claims the completion of the transaction, takes the
+     * tablespace read lock if the context holds no lock (released when the returned future
+     * completes), writes the entry and applies it on callbacksExecutor, see
+     * {@link #completeTransactionAsync}.
+     * <p>
+     * A completion that disposes of tables or indexes (see {@link #completionNeedsWriteLock}) is
+     * instead run under the write lock, on the calling thread, see
+     * {@link #completeClaimedTransactionSync}: the write lock must not be held while waiting for a
+     * thread of callbacksExecutor. Its pending activities are waited for, as for any transaction,
+     * before the lock is taken, so an open scanner of the transaction delays its COMMIT or ROLLBACK
+     * but never blocks the tablespace. If the read lock taken here turns out not to be enough (see
+     * {@link #completeClaimedTransactionSync} for when that can happen) it is released and the
+     * completion goes the same synchronous way.
+     * <p>
+     * Once claimed, a ROLLBACK releases the locks of the transaction before waiting for any tablespace
+     * lock, and a COMMIT of a transaction whose rollback has been decided is refused, see
+     * {@link #onCompletionClaimed}.
+     */
+    private CompletableFuture<StatementExecutionResult> completeTransaction(long txId, LogEntry entry, TransactionResult.OutcomeType outcome,
+            Statement statement, StatementEvaluationContext context) throws StatementExecutionException {
         validateTransactionBeforeTxCommand(txId);
-        LogEntry entry = LogEntryFactory.commitTransaction(txId);
+        Transaction transaction = transactions.get(txId);
+        boolean commit = isCommit(entry);
+        onCompletionClaimed(transaction, commit);
+        if (completionNeedsWriteLock(transaction, commit)) {
+            return completeClaimedTransactionSyncAsFuture(txId, entry, outcome, statement, context);
+        }
         long lockStamp = context.getTableSpaceLock();
         boolean lockAcquired = false;
         if (lockStamp == 0) {
             lockStamp = acquireReadLock(statement);
+            if (completionNeedsWriteLock(transaction, commit)) {
+                releaseReadLock(lockStamp, statement);
+                return completeClaimedTransactionSyncAsFuture(txId, entry, outcome, statement, context);
+            }
             context.setTableSpaceLock(lockStamp);
             lockAcquired = true;
         }
-        CommitLogResult pos = log.log(entry, true);
-        CompletableFuture<StatementExecutionResult> res = pos.logSequenceNumber.handleAsync((lsn, error) -> {
-            if (error == null) {
-                apply(pos, entry, false);
-                return new TransactionResult(txId, TransactionResult.OutcomeType.COMMIT);
-            } else {
-                // if the log is not able to write the commit
-                // apply a dummy "rollback", we are no more going to accept commands
-                // in the scope of this transaction
-                LogEntry rollback = LogEntryFactory.rollbackTransaction(txId);
-                apply(new CommitLogResult(LogSequenceNumber.START_OF_TIME, false, false), rollback, false);
-                throw new CompletionException(error);
+        CompletableFuture<StatementExecutionResult> res;
+        try {
+            res = completeTransactionAsync(txId, entry, outcome);
+        } catch (RuntimeException err) {
+            if (lockAcquired) {
+                releaseReadLock(lockStamp, statement);
+                context.setTableSpaceLock(0);
             }
-        }, callbacksExecutor);
+            throw err;
+        }
         if (lockAcquired) {
             res = releaseReadLock(res, lockStamp, statement)
                     .thenApply(s -> {
@@ -2206,35 +3312,159 @@ public class TableSpaceManager {
         return res;
     }
 
-    private void validateTransactionBeforeTxCommand(long txId) throws StatementExecutionException {
-        validateTransactionBeforeTxCommand(txId, true);
+    private CompletableFuture<StatementExecutionResult> completeClaimedTransactionSyncAsFuture(long txId, LogEntry entry,
+            TransactionResult.OutcomeType outcome, Statement statement, StatementEvaluationContext context) {
+        try {
+            completeClaimedTransactionSync(txId, entry, context, statement);
+        } catch (RuntimeException err) {
+            return Futures.exception(err);
+        }
+        return CompletableFuture.completedFuture(new TransactionResult(txId, outcome));
     }
 
-    private boolean validateTransactionBeforeTxCommand(long txId, boolean wait) throws StatementExecutionException {
+    private void validateTransactionBeforeTxCommand(long txId) throws StatementExecutionException {
+        validateTransactionBeforeTxCommand(txId, PendingActivities.WAIT);
+    }
+
+    /**
+     * Tells why a new statement or scan of the given transaction must be refused, or returns null if
+     * it can run. To be called after increasing the refcount of the transaction, see
+     * {@link Transaction#claimCompletion()}. The claim is read before the decision of the rollback:
+     * the decision is taken while holding the claim, so a statement that finds the claim given back
+     * also finds the decision.
+     */
+    private String refusalOfNewActivity(Transaction transaction) {
+        if (transaction.isCompletionClaimed()) {
+            return "transaction " + transaction.transactionId + " is being committed or rolled back in tablespace " + tableSpaceName;
+        }
+        if (transaction.isRollbackDecided()) {
+            return "transaction " + transaction.transactionId + " is being rolled back in tablespace " + tableSpaceName
+                    + " (abandoned, or its ROLLBACK could not be completed): only a ROLLBACK is accepted";
+        }
+        return null;
+    }
+
+    /**
+     * To be called once the completion of a transaction has been claimed, before taking any
+     * tablespace lock for it.
+     * <p>
+     * A ROLLBACK decides the rollback of the transaction and releases at once every lock it holds,
+     * see {@link Transaction#decideRollback()}. The ROLLBACK may have to wait for the tablespace lock,
+     * and a statement of another transaction may hold the read lock while waiting for one of those
+     * locks: with the locks still held the two would wait for each other until the row-lock wait
+     * timed out (server.tablemanager.writelocktimeout), with every new statement of the tablespace
+     * queued behind the ROLLBACK when it waits for the write lock, or behind a checkpoint waiting for
+     * it. A claimed ROLLBACK always ends with the transaction rolled back, in memory at least, even
+     * when the log fails (see {@link #applyRollbackAfterLogFailure}); when the log refuses it before
+     * writing anything the claim is given back, and the decision keeps the transaction from being
+     * used, or committed, without its locks.
+     * <p>
+     * A COMMIT keeps the locks until it is applied: its outcome is uncertain until it is in the log,
+     * and its changes reach the tables only when it is applied, so releasing them earlier would let
+     * other transactions change the same records in the meantime, changes the COMMIT would then
+     * overwrite. Hence a COMMIT that waits for the write lock (it disposes of dropped tables or
+     * indexes) still waits for a statement holding the read lock while waiting for one of its row
+     * locks, until that wait times out: the root cause, waiting for a row lock while holding the
+     * tablespace read lock, is not addressed here. A COMMIT of a transaction whose rollback has been
+     * decided is refused, the claim given back and nothing logged.
+     */
+    private void onCompletionClaimed(Transaction transaction, boolean commit) throws StatementExecutionException {
+        if (!commit) {
+            transaction.decideRollback();
+        } else if (transaction.isRollbackDecided()) {
+            transaction.releaseCompletionClaim();
+            throw new StatementExecutionException("transaction " + transaction.transactionId + " in tablespace " + tableSpaceName
+                    + " cannot be committed: it is being rolled back (abandoned, or its ROLLBACK could not be completed),"
+                    + " only a ROLLBACK is accepted");
+        }
+    }
+
+    /**
+     * What to do when a transaction to be committed or rolled back still has pending activities:
+     * statements running in it, or scanners opened in it and not closed yet.
+     */
+    private enum PendingActivities {
+        /**
+         * Wait for them to end.
+         */
+        WAIT,
+        /**
+         * Give up the completion, without error.
+         */
+        GIVE_UP,
+        /**
+         * Refuse the completion with an error. Used when the caller holds the tablespace write lock:
+         * a pending statement waits for the tablespace lock, so it would never end, and a scanner
+         * may belong to the very client waiting for the completion, which then never closes it; in
+         * both cases waiting would block the whole tablespace for good.
+         */
+        REFUSE
+    }
+
+    /**
+     * Chooses how a completion run with the tablespace lock held in the given context treats the
+     * pending activities of the transaction: refused at once if the lock is the write lock, waited
+     * for otherwise. A context holding a lock holds the write lock if and only if the write lock is
+     * taken, since a write lock excludes every other holder; StampedLock offers no portable way to
+     * inspect the stamp itself.
+     */
+    private PendingActivities pendingActivitiesPolicy(StatementEvaluationContext context) {
+        return context.getTableSpaceLock() != 0 && generalLock.isWriteLocked() ? PendingActivities.REFUSE : PendingActivities.WAIT;
+    }
+
+    /**
+     * Validates a COMMIT or a ROLLBACK and claims the completion of the transaction, so that no other
+     * COMMIT or ROLLBACK of the same transaction can be written to the log. When it returns true the
+     * caller owns the completion and must write it.
+     *
+     * @param txId the transaction
+     * @param pendingActivities what to do if statements are still running in the transaction, or
+     * scanners opened in it are not closed yet; the claim is not kept unless they are waited for
+     * @return true if the caller now owns the completion of the transaction, false if it gave up
+     */
+    private boolean validateTransactionBeforeTxCommand(long txId, PendingActivities pendingActivities) throws StatementExecutionException {
         Transaction tc = transactions.get(txId);
         if (tc == null) {
             throw new StatementExecutionException("no such transaction " + txId + " in tablespace " + tableSpaceName);
         }
-        while (tc.hasPendingActivities() && !closed) {
-            LOGGER.log(Level.INFO, "Transaction {0} ({1}) has {2} pending activities",
-                    new Object[]{txId, tableSpaceName, tc.getRefCount()});
-            if (!ENABLE_PENDING_TRANSACTION_CHECK) {
-                return true;
+        if (!tc.claimCompletion()) {
+            throw new StatementExecutionException("transaction " + txId + " is already being committed or rolled back"
+                    + " in tablespace " + tableSpaceName);
+        }
+        boolean claimed = false;
+        try {
+            while (tc.hasPendingActivities() && !closed) {
+                LOGGER.log(Level.INFO, "Transaction {0} ({1}) has {2} pending activities",
+                        new Object[]{txId, tableSpaceName, tc.getRefCount()});
+                if (!ENABLE_PENDING_TRANSACTION_CHECK) {
+                    break;
+                }
+                if (pendingActivities == PendingActivities.GIVE_UP) {
+                    return false;
+                }
+                if (pendingActivities == PendingActivities.REFUSE) {
+                    throw new StatementExecutionException("transaction " + txId + " in tablespace " + tableSpaceName + " has "
+                            + tc.getRefCount() + " pending activities (statements still running, or scanners not closed yet):"
+                            + " it cannot be committed or rolled back while the tablespace write lock is held");
+                }
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new StatementExecutionException("Error while waiting for pending activities of transaction " + txId + " in " + tableSpaceName,
+                            ex);
+                }
             }
-            if (!wait) {
-                return false;
+            if (closed) {
+                throw new StatementExecutionException("tablespace closed during commit of transaction " + txId + " in tablespace " + tableSpaceName);
             }
-            try {
-                Thread.sleep(1000);
-            } catch (InterruptedException ex) {
-                Thread.currentThread().interrupt();
-                throw new StatementExecutionException("Error while waiting for pending activities of transaction " + txId + " in " + tableSpaceName,
-                        ex);
+            claimed = true;
+        } finally {
+            if (!claimed) {
+                tc.releaseCompletionClaim();
             }
         }
-        if (closed) {
-            throw new StatementExecutionException("tablespace closed during commit of transaction " + txId + " in tablespace " + tableSpaceName);
-        }
+        SystemInstrumentation.instrumentationPoint("transactionCompletionClaimed");
         return true;
     }
 

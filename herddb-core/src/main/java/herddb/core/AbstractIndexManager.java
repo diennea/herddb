@@ -19,23 +19,29 @@
  */
 package herddb.core;
 
+import herddb.codec.RecordSerializer;
 import herddb.index.IndexOperation;
 import herddb.index.KeyToPageIndex;
 import herddb.log.CommitLog;
 import herddb.log.LogSequenceNumber;
 import herddb.model.Index;
+import herddb.model.Record;
 import herddb.model.StatementEvaluationContext;
 import herddb.model.StatementExecutionException;
+import herddb.model.Table;
 import herddb.model.TableContext;
 import herddb.model.Transaction;
 import herddb.storage.DataStorageManager;
 import herddb.storage.DataStorageManagerException;
 import herddb.utils.Bytes;
+import herddb.utils.DataAccessor;
 import herddb.utils.ILocalLockManager;
 import herddb.utils.LocalLockManager;
 import java.util.AbstractMap.SimpleImmutableEntry;
 import java.util.List;
 import java.util.Map;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import java.util.stream.Stream;
 
 /**
@@ -44,6 +50,8 @@ import java.util.stream.Stream;
  * @author enrico.olivelli
  */
 public abstract class AbstractIndexManager implements AutoCloseable {
+
+    private static final Logger LOGGER = Logger.getLogger(AbstractIndexManager.class.getName());
 
     protected final Index index;
     protected final AbstractTableManager tableManager;
@@ -132,11 +140,73 @@ public abstract class AbstractIndexManager implements AutoCloseable {
     }
 
     /**
-     * Rebuild entirely the index, usually performing a full table scan
+     * Rebuild entirely the index, performing a full table scan
      *
      * @throws DataStorageManagerException
      */
-    public abstract void rebuild() throws DataStorageManagerException;
+    public final void rebuild() throws DataStorageManagerException {
+        build(false);
+    }
+
+    /**
+     * Empties the index and builds it again from the records of the table, performing a full table
+     * scan, exactly as {@link #rebuild()} does.
+     * <p>
+     * With {@code refuseDuplicates} a value already mapped to another record is not added: the
+     * record is returned instead, and the index is left incomplete, to be disposed of by the caller.
+     * The check uses the content of the index itself ({@link #valueAlreadyMapped}), so it compares
+     * values exactly as the index stores them, serialized by {@link RecordSerializer#serializeIndexKey}:
+     * a record whose first indexed column is NULL is not indexed, hence never clashes, and a NULL in
+     * a following column truncates the value to the columns before it. No other copy of the values
+     * is kept, so a paged index keeps building through its page replacement policy. After a duplicate
+     * the scan still runs to the end without adding anything, so that no scan of the table is
+     * abandoned half way.
+     *
+     * @param refuseDuplicates stop adding values at the first value already mapped to another record
+     * @return the first record whose value was already mapped, or null
+     * @throws DataStorageManagerException
+     */
+    public final Record build(boolean refuseDuplicates) throws DataStorageManagerException {
+        long start = System.currentTimeMillis();
+        LOGGER.log(Level.FINE, "building index {0}", index.name);
+        dataStorageManager.initIndex(tableSpaceUUID, index.uuid);
+        resetForBuild();
+        Table table = tableManager.getTable();
+        Record[] duplicate = new Record[1];
+        DataStorageManagerException[] error = new DataStorageManagerException[1];
+        long[] count = new long[1];
+        tableManager.scanForIndexRebuild(r -> {
+            if (duplicate[0] != null || error[0] != null) {
+                return;
+            }
+            count[0]++;
+            DataAccessor values = r.getDataAccessor(table);
+            Bytes key = RecordSerializer.serializeIndexKey(values, table, table.primaryKey);
+            Bytes indexKey = RecordSerializer.serializeIndexKey(values, index, index.columnNames);
+            try {
+                if (refuseDuplicates && indexKey != null && valueAlreadyMapped(indexKey, null)) {
+                    duplicate[0] = r;
+                    return;
+                }
+                recordInserted(key, indexKey);
+            } catch (DataStorageManagerException err) {
+                error[0] = err;
+            }
+        });
+        if (error[0] != null) {
+            throw error[0];
+        }
+        long stop = System.currentTimeMillis();
+        if (count[0] > 0) {
+            LOGGER.log(Level.INFO, "building index {0} took {1}, scanned {2} records", new Object[]{index.name, (stop - start) + " ms", count[0]});
+        }
+        return duplicate[0];
+    }
+
+    /**
+     * Empties the in-memory structures of the index before {@link #build(boolean)} fills them.
+     */
+    protected abstract void resetForBuild() throws DataStorageManagerException;
 
     /**
      * Ensures that all data is persisted from disk
@@ -224,14 +294,14 @@ public abstract class AbstractIndexManager implements AutoCloseable {
             createdInTransaction = 0;
         }
         if (lockManager != null) {
-            transaction.releaseLocksOnTable(getIndexName(), lockManager);
+            transaction.releaseLocks(lockManager);
         }
     }
 
 
     final void onTransactionRollback(Transaction transaction) {
         if (lockManager != null) {
-            transaction.releaseLocksOnTable(getIndexName(), lockManager);
+            transaction.releaseLocks(lockManager);
         }
     }
 
