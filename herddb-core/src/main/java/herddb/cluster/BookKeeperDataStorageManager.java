@@ -67,6 +67,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.TimeUnit;
@@ -1116,26 +1117,11 @@ public class BookKeeperDataStorageManager extends DataStorageManager {
                 metadata.put("component", "datastore".getBytes(StandardCharsets.UTF_8));
                 metadata.put("table", tableName.getBytes(StandardCharsets.UTF_8));
                 metadata.put("type", "datapage".getBytes(StandardCharsets.UTF_8));
-                int expectedReplicaCount = tableSpaceExpectedReplicaCount.getOrDefault(tableSpace, 1);
-                int actualEnsembleSize = Math.max(expectedReplicaCount, bk.getEnsemble());
-                int actualWriteQuorumSize = Math.max(expectedReplicaCount, bk.getWriteQuorumSize());
-                int actualAckQuorumSize = Math.max(expectedReplicaCount, bk.getAckQuorumSize());
-                try (WriteHandle result =
-                         FutureUtils.result(bk.getBookKeeper()
-                                .newCreateLedgerOp()
-                                .withEnsembleSize(actualEnsembleSize)
-                                .withWriteQuorumSize(actualWriteQuorumSize)
-                                .withAckQuorumSize(actualAckQuorumSize)
-                                .withPassword(EMPTY_ARRAY)
-                                .withDigestType(DigestType.CRC32C)
-                                .withCustomMetadata(metadata)
-                                .execute(), BKException.HANDLER);) {
-                    result.append(buffer.getBuffer(), 0, buffer.size());
-                    ledgerId = result.getId();
-                }
+                ledgerId = writeToLedger(tableSpace, metadata, buffer);
             }
 
         } catch (IOException | org.apache.bookkeeper.client.api.BKException err) {
+            restoreInterruptStatus(err);
             throw new DataStorageManagerException(err);
         } catch (InterruptedException err) {
             Thread.currentThread().interrupt();
@@ -1190,6 +1176,7 @@ public class BookKeeperDataStorageManager extends DataStorageManager {
             }
 
         } catch (IOException | org.apache.bookkeeper.client.api.BKException err) {
+            restoreInterruptStatus(err);
             throw new DataStorageManagerException(err);
         } catch (InterruptedException err) {
             Thread.currentThread().interrupt();
@@ -1206,26 +1193,80 @@ public class BookKeeperDataStorageManager extends DataStorageManager {
         indexPageWrites.registerSuccessfulEvent(delta, TimeUnit.MILLISECONDS);
     }
 
+    /**
+     * Writes a page to a new ledger. A ledger that does not end up holding the whole page, because
+     * the append or the close fails or the thread is interrupted, is deleted, in the background and
+     * on a best effort basis: nothing references it, and it would otherwise never be deleted. A write
+     * failed because the thread has been interrupted is attempted again by the caller (see
+     * TableManager), with a new ledger each time. When the thread is interrupted while the ledger is
+     * being created it is deleted once created.
+     */
     private long writeToLedger(String tableSpace, Map<String, byte[]> metadata, final VisibleByteArrayOutputStream buffer) throws InterruptedException, org.apache.bookkeeper.client.api.BKException {
-        long ledgerId;
         int expectedReplicaCount = tableSpaceExpectedReplicaCount.getOrDefault(tableSpace, 1);
         int actualEnsembleSize = Math.max(expectedReplicaCount, bk.getEnsemble());
         int actualWriteQuorumSize = Math.max(expectedReplicaCount, bk.getWriteQuorumSize());
         int actualAckQuorumSize = Math.max(expectedReplicaCount, bk.getAckQuorumSize());
-        try (WriteHandle result =
-                FutureUtils.result(bk.getBookKeeper()
-                        .newCreateLedgerOp()
-                        .withEnsembleSize(actualEnsembleSize)
-                        .withWriteQuorumSize(actualWriteQuorumSize)
-                        .withAckQuorumSize(actualAckQuorumSize)
-                        .withPassword(EMPTY_ARRAY)
-                        .withDigestType(DigestType.CRC32C)
-                        .withCustomMetadata(metadata)
-                        .execute(), BKException.HANDLER);) {
-            result.append(buffer.getBuffer(), 0, buffer.size());
-            ledgerId = result.getId();
+        CompletableFuture<WriteHandle> create = bk.getBookKeeper()
+                .newCreateLedgerOp()
+                .withEnsembleSize(actualEnsembleSize)
+                .withWriteQuorumSize(actualWriteQuorumSize)
+                .withAckQuorumSize(actualAckQuorumSize)
+                .withPassword(EMPTY_ARRAY)
+                .withDigestType(DigestType.CRC32C)
+                .withCustomMetadata(metadata)
+                .execute();
+        WriteHandle handle;
+        try {
+            handle = FutureUtils.result(create, BKException.HANDLER);
+        } catch (Throwable err) {
+            // an InterruptedException too, rethrown by FutureUtils without being declared: the
+            // ledger may still be created
+            create.whenComplete((created, error) -> {
+                if (created != null) {
+                    created.closeAsync();
+                    deleteUnusedLedger(created.getId());
+                }
+            });
+            throw err;
+        }
+        final long ledgerId = handle.getId();
+        boolean written = false;
+        try {
+            try (WriteHandle result = handle) {
+                result.append(buffer.getBuffer(), 0, buffer.size());
+            }
+            written = true;
+        } finally {
+            if (!written) {
+                deleteUnusedLedger(ledgerId);
+            }
         }
         return ledgerId;
+    }
+
+    /**
+     * BookKeeper reports an interrupted wait with a BKInterruptedException, clearing the interrupt
+     * status of the thread: it is set again, so that the caller can tell that the write failed
+     * because the thread has been interrupted (see TableManager, which attempts it again).
+     */
+    private static void restoreInterruptStatus(Exception err) {
+        if (err instanceof BKException.BKInterruptedException) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void deleteUnusedLedger(long ledgerId) {
+        bk.getBookKeeper()
+                .newDeleteLedgerOp()
+                .withLedgerId(ledgerId)
+                .execute()
+                .whenComplete((result, error) -> {
+                    if (error != null) {
+                        LOGGER.log(Level.WARNING, "cannot delete ledger " + ledgerId + ", left by a failed page write", error);
+                    } else {
+                        LOGGER.log(Level.INFO, "deleted ledger {0}, left by a failed page write", ledgerId);
+                    }
+                });
     }
 
     private static LogSequenceNumber readLogSequenceNumberFromTablesMetadataFile(String tableSpace, byte[] data, String znode) throws DataStorageManagerException {

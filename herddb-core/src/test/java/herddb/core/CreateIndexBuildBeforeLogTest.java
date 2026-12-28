@@ -220,6 +220,14 @@ public class CreateIndexBuildBeforeLogTest {
         return manager;
     }
 
+    private static TableSpaceManager awaitRestart(DBManager manager, TableSpaceManager failed) throws Exception {
+        herddb.utils.TestUtils.waitForCondition(() -> {
+            TableSpaceManager current = manager.getTableSpaceManager("tblspace1");
+            return current != null && current != failed && !current.isFailed() && current.isLeader();
+        }, herddb.utils.TestUtils.NOOP, 30);
+        return manager.getTableSpaceManager("tblspace1");
+    }
+
     private DBManager restart() throws Exception {
         DBManager manager = startManager();
         assertTrue("the tablespace did not boot", manager.waitForTablespace("tblspace1", 20000));
@@ -389,17 +397,19 @@ public class CreateIndexBuildBeforeLogTest {
             TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
             for (boolean async : new boolean[]{false, true}) {
                 failCreateIndexAsync = async;
-                try {
-                    execute(manager, "CREATE UNIQUE INDEX iv ON tblspace1.t(v)", Collections.emptyList());
-                    fail("the log write was expected to fail");
-                } catch (StatementExecutionException expected) {
+                for (String createIndex : new String[]{"CREATE UNIQUE INDEX iv ON tblspace1.t(v)", "CREATE HASH INDEX ih ON tblspace1.t(w)"}) {
+                    try {
+                        execute(manager, createIndex, Collections.emptyList());
+                        fail("the log write was expected to fail");
+                    } catch (StatementExecutionException expected) {
+                    }
+                    assertTrue(tableSpaceManager.getIndexesOnTable("t") == null || tableSpaceManager.getIndexesOnTable("t").isEmpty());
+                    if (async) {
+                        // a write reported as failed may still be in the log: the tablespace is restarted
+                        assertTrue(tableSpaceManager.isFailed());
+                        tableSpaceManager = awaitRestart(manager, tableSpaceManager);
+                    }
                 }
-                try {
-                    execute(manager, "CREATE HASH INDEX ih ON tblspace1.t(w)", Collections.emptyList());
-                    fail("the log write was expected to fail");
-                } catch (StatementExecutionException expected) {
-                }
-                assertTrue(tableSpaceManager.getIndexesOnTable("t") == null || tableSpaceManager.getIndexesOnTable("t").isEmpty());
                 assertEquals("async " + async, Collections.emptyList(), indexDirectories());
             }
             failCreateIndexAsync = null;

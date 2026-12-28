@@ -91,6 +91,18 @@ public abstract class CommitLog implements AutoCloseable {
 
     public abstract boolean isFailed();
 
+    /**
+     * Tells whether the entries written to this log can be read again by {@link #recovery}, after a
+     * restart of the tablespace. A tablespace whose log cannot be replayed cannot rebuild its memory
+     * from the last checkpoint and the log: once failed it is never restarted, it would silently lose
+     * every change since the last checkpoint.
+     *
+     * @return true by default
+     */
+    public boolean isReplayable() {
+        return true;
+    }
+
     public abstract boolean isClosed();
 
     public abstract void dropOldLedgers(LogSequenceNumber lastCheckPointSequenceNumber) throws LogNotAvailableException;

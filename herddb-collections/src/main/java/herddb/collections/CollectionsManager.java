@@ -175,8 +175,30 @@ public final class CollectionsManager implements AutoCloseable {
         server.close();
     }
 
+    /**
+     * Creates a new map.
+     *
+     * @throws IllegalStateException if this manager has failed, see {@link #isFailed()}
+     */
     public <V> TmpMapBuilder<V> newMap() {
+        if (isFailed()) {
+            throw new IllegalStateException("this CollectionsManager has failed, it cannot create new maps");
+        }
         return new TmpMapBuilder<>();
+    }
+
+    /**
+     * Tells whether this manager has failed, for instance because the disk was full while spilling
+     * data to it. A failed manager never recovers: the maps keep nothing that could be replayed, so
+     * every write to its maps (put, remove, clear) throws a {@link CollectionsException} and no new map
+     * can be created. Reads (get, containsKey, forEach, forEachKey) are still allowed and see the data
+     * the maps held when the failure happened; the manager can then only be closed.
+     *
+     * @return true if this manager has failed
+     */
+    public boolean isFailed() {
+        TableSpaceManager current = tableSpaceManager;
+        return current != null && current.isFailed();
     }
 
     /**

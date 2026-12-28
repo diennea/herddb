@@ -31,6 +31,7 @@ import herddb.utils.FileUtils;
 import herddb.utils.ODirectFileOutputStream;
 import herddb.utils.OpenFileUtils;
 import herddb.utils.SimpleBufferedOutputStream;
+import herddb.utils.SystemInstrumentation;
 import herddb.utils.SystemProperties;
 import java.io.BufferedInputStream;
 import java.io.EOFException;
@@ -50,6 +51,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -111,6 +113,20 @@ public class FileCommitLog extends CommitLog {
     private volatile boolean closed = false;
     private volatile boolean failed = false;
     private volatile boolean needsSync = false;
+    /**
+     * Serializes the fsyncs of this log, whatever thread runs them: the fsync of a batch, run by the
+     * fsync thread pool (several threads with herddb.file.maxconcurrentfsyncs greater than 1), the
+     * background fsync and the fsync of a file being closed. A failed fsync marks the log as failed
+     * before releasing it: the operating system reports a write-back error only once, so an fsync
+     * running after a failed one may succeed although data written before it has been lost, and the
+     * batch it was run for must not be acknowledged (see SyncTask). Were two fsyncs to overlap, the
+     * later could succeed, and its batch be acknowledged, before the earlier one had failed the log.
+     */
+    private final Object fsyncLock = new Object();
+    /**
+     * Set when the writer thread has exited: an entry enqueued afterwards would never be written.
+     */
+    private volatile boolean spoolExited = false;
 
     static final byte ZERO_PADDING = 0;
     static final byte ENTRY_START = 13;
@@ -123,9 +139,27 @@ public class FileCommitLog extends CommitLog {
                 deferredSyncs.inc();
                 needsSync = false;
             } catch (Throwable t) {
-                LOGGER.log(Level.SEVERE, "error background fsync on " + this.logDirectory, t);
+                // the entries written since the last fsync may be lost: they have already been
+                // acknowledged, the log cannot go on as if nothing happened
+                markFailed("error background fsync", t);
             }
         }
+    }
+
+    /**
+     * Fails this log for good: no entry is written after a failure, since the failed write may have
+     * left a partial entry in the file, and every waiting write is completed exceptionally. Recovery
+     * reads the entries up to the failure, and the tablespace restarts from there.
+     */
+    private void markFailed(String reason, Throwable cause) {
+        if (!failed) {
+            failed = true;
+            LOGGER.log(Level.SEVERE, "commit log on " + logDirectory + " failed for good: " + reason, cause);
+        }
+    }
+
+    private LogNotAvailableException failedLogError() {
+        return new LogNotAvailableException("file commit log is failed");
     }
 
     class CommitFileWriter implements AutoCloseable {
@@ -136,6 +170,16 @@ public class FileCommitLog extends CommitLog {
         final Path filename;
         final FileChannel channel;
         final ExtendedDataOutputStream out;
+        /**
+         * The stream under {@link #out} in O_DIRECT mode, null otherwise: its direct buffer must be
+         * released even when the file is closed without writing what is buffered.
+         */
+        private final ODirectFileOutputStream odirect;
+        /**
+         * Set once every write to this file has been flushed and fsync'd and the file has been closed:
+         * an fsync still pending in another thread then finds the channel closed and can ignore it.
+         * Never set when the file is closed without a successful fsync.
+         */
         volatile boolean writerClosed;
 
         private CommitFileWriter(long ledgerId, long sequenceNumber) throws IOException {
@@ -155,10 +199,12 @@ public class FileCommitLog extends CommitLog {
                 // will make code tricker to understand.
                 // so in O_DIRECT mode flush() ~ fsync()
                 ODirectFileOutputStream oo = new ODirectFileOutputStream(filename);
+                this.odirect = oo;
                 this.channel = oo.getFc();
                 this.out = new ExtendedDataOutputStream(oo);
             } else {
                 LOGGER.log(Level.FINE, "opening (no O_DIRECT) new file {0} for tablespace {1}", new Object[]{filename, tableSpaceName});
+                this.odirect = null;
                 this.channel = FileChannel.open(filename,
                         StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
 
@@ -195,36 +241,75 @@ public class FileCommitLog extends CommitLog {
             if (!force && !requireSync) {
                 return;
             }
-            long now = System.nanoTime();
-            /* We don't need to flush file metadatas, flush just data! */
-            try {
-                this.channel.force(false);
-            } catch (ClosedChannelException closed) {
-                if (!writerClosed) {
-                    throw closed;
+            synchronized (fsyncLock) {
+                long now = System.nanoTime();
+                try {
+                    SystemInstrumentation.instrumentationPoint("fileCommitLogFsync");
+                    /* We don't need to flush file metadatas, flush just data! */
+                    this.channel.force(false);
+                } catch (ClosedChannelException closed) {
+                    if (!writerClosed) {
+                        markFailed("fsync failed", closed);
+                        throw closed;
+                    }
+                } catch (IOException | RuntimeException | Error err) {
+                    // marked before releasing the lock, see fsyncLock
+                    markFailed("fsync failed", err);
+                    throw err;
                 }
+                final long time = System.nanoTime() - now;
+                statsFsyncTime.registerSuccessfulEvent(time, TimeUnit.NANOSECONDS);
             }
-            final long time = System.nanoTime() - now;
-            statsFsyncTime.registerSuccessfulEvent(time, TimeUnit.NANOSECONDS);
+        }
+
+        /**
+         * Closes the file without writing what is still buffered: after a failure the buffer may hold
+         * a partial entry, or data already partially written.
+         */
+        void abort() throws LogNotAvailableException {
+            // writerClosed stays false: a pending fsync finding the channel closed must fail, since
+            // nothing guarantees that its entries reached the disk
+            try {
+                release();
+            } catch (IOException err) {
+                throw new LogNotAvailableException(err);
+            }
+        }
+
+        /**
+         * Closes the file and releases the buffers of the writer without writing anything.
+         */
+        private void release() throws IOException {
+            if (odirect != null) {
+                // closes the channel too
+                odirect.abort();
+            } else {
+                channel.close();
+            }
         }
 
         @Override
         public void close() throws LogNotAvailableException {
+            boolean synced = false;
             try {
-                try {
-                    out.flush();
-                    sync();
-                } catch (IOException err) {
-                    throw new LogNotAvailableException(err);
-                }
+                out.flush();
+                sync();
+                synced = true;
+            } catch (IOException | RuntimeException err) {
+                // the entries waiting for an fsync of this file may not be on disk
+                markFailed("cannot flush the log file " + filename + " while closing it", err);
+                throw new LogNotAvailableException(err);
             } finally {
                 try {
-                    // we are closing this writer, every write has been fsync'd so
-                    // new fsyncs in another thread may ignore errors
-                    writerClosed = true;
-
-                    out.close();
-                    channel.close();
+                    if (synced) {
+                        // every write has been fsync'd: fsyncs still pending in another thread may
+                        // ignore the closed channel
+                        writerClosed = true;
+                        out.close();
+                        channel.close();
+                    } else {
+                        release();
+                    }
                 } catch (IOException err) {
                     throw new LogNotAvailableException(err);
                 }
@@ -414,6 +499,14 @@ public class FileCommitLog extends CommitLog {
             long now = System.currentTimeMillis();
             try {
                 synch();
+                if (failed) {
+                    // the log failed before this fsync completed: an fsync, or a write, issued earlier
+                    // failed, and the operating system reports an fsync error only once, so the success
+                    // of this one proves nothing about the entries of this batch. The fsyncs of a log
+                    // never overlap and a failed one marks the log as failed before the next one
+                    // starts, whichever thread runs it, see fsyncLock
+                    throw failedLogError();
+                }
 
                 syncSize.registerSuccessfulValue(unsyncedCount);
                 syncBytes.registerSuccessfulValue(unsyncedBytes);
@@ -424,11 +517,12 @@ public class FileCommitLog extends CommitLog {
                 }
                 syncNeeded = null;
             } catch (Throwable t) {
-                failed = true;
-                LOGGER.log(Level.SEVERE, "general commit log failure on " + FileCommitLog.this.logDirectory, t);
+                markFailed("fsync failed", t);
 
                 for (LogEntryHolderFuture e : syncNeeded) {
                     statsEntrySyncLatency.registerFailedEvent(now - e.timestamp, TimeUnit.MILLISECONDS);
+                    // whether these entries reached the disk is unknown
+                    e.fail(new LogNotAvailableException(t));
                 }
             }
         }
@@ -439,21 +533,30 @@ public class FileCommitLog extends CommitLog {
 
         @Override
         public void run() {
+            // entries written but waiting for the fsync of their batch
+            List<LogEntryHolderFuture> syncNeeded = new ArrayList<>();
             try {
                 openNewLedger();
-                List<LogEntryHolderFuture> syncNeeded = new ArrayList<>();
                 long unsyncedBytes = 0;
                 int unsyncedCount = 0;
                 while (!closed || !writeQueue.isEmpty()) {
                     LogEntryHolderFuture entry = writeQueue.poll(maxSyncTime, TimeUnit.NANOSECONDS);
+                    if (entry != null && entry.entry == null) {
+                        // force close placeholder
+                        break;
+                    }
+                    if (entry != null) {
+                        queueSize.decrementAndGet();
+                    }
+                    if (failed) {
+                        // failed by another thread (fsync, background fsync): nothing more is written
+                        if (entry != null) {
+                            entry.fail(failedLogError());
+                        }
+                        throw failedLogError();
+                    }
                     boolean timedOut = false;
                     if (entry != null) {
-                        if (entry.entry == null) {
-                            // force close placeholder
-                            break;
-                        }
-
-                        queueSize.decrementAndGet();
                         int size = writeEntry(entry);
 
                         ++unsyncedCount;
@@ -496,14 +599,30 @@ public class FileCommitLog extends CommitLog {
                     if (!syncNeeded.isEmpty()) {
                         LOGGER.log(Level.INFO, "synching last {0} entries", unsyncedCount);
                         SyncTask syncTask = new SyncTask(syncNeeded, unsyncedCount, unsyncedBytes);
+                        syncNeeded = new ArrayList<>();
                         syncTask.run();
                     }
 
                 }
 
-            } catch (LogNotAvailableException | IOException | InterruptedException t) {
-                failed = true;
-                LOGGER.log(Level.SEVERE, "general commit log failure on " + FileCommitLog.this.logDirectory, t);
+            } catch (Throwable t) {
+                // a RuntimeException too (serializing an entry): this thread must never die silently,
+                // leaving every later write waiting forever
+                markFailed("general commit log failure", t);
+                for (LogEntryHolderFuture e : syncNeeded) {
+                    e.fail(new LogNotAvailableException(t));
+                }
+            } finally {
+                spoolExited = true;
+                // the entries still queued will never be written: those enqueued from now on are
+                // completed by log() itself
+                LogEntryHolderFuture e;
+                while ((e = writeQueue.poll()) != null) {
+                    if (e.entry != null) {
+                        queueSize.decrementAndGet();
+                        e.fail(failed ? failedLogError() : new LogNotAvailableException("file commit log is closed"));
+                    }
+                }
             }
         }
     }
@@ -513,9 +632,10 @@ public class FileCommitLog extends CommitLog {
         final CompletableFuture<LogSequenceNumber> ack = new CompletableFuture<>();
         final LogEntry entry;
         final long timestamp;
-        LogSequenceNumber sequenceNumber;
-        Throwable error;
+        volatile LogSequenceNumber sequenceNumber;
+        volatile Throwable error;
         final boolean sync;
+        private final AtomicBoolean completed = new AtomicBoolean();
 
         public LogEntryHolderFuture(LogEntry entry, boolean synch) {
             if (entry == null) {
@@ -530,27 +650,39 @@ public class FileCommitLog extends CommitLog {
 
         }
 
-        public void error(Throwable error) {
-            this.error = error;
-            if (!sync) {
-                syncDone();
+        /**
+         * Completes the write exceptionally, whether or not it was written; it has no effect if the
+         * write has already been completed.
+         */
+        public void fail(Throwable error) {
+            if (this.error == null) {
+                this.error = error;
             }
+            complete();
         }
 
         public void done(LogSequenceNumber sequenceNumber) {
             this.sequenceNumber = sequenceNumber;
             if (!sync) {
-                syncDone();
+                complete();
             }
         }
 
         private void syncDone() {
-            if (sequenceNumber == null && error == null) {
-                throw new IllegalStateException();
+            complete();
+        }
+
+        private void complete() {
+            if (!completed.compareAndSet(false, true)) {
+                return;
             }
             pendingEntries.decrementAndGet();
+            Throwable error = this.error;
+            LogSequenceNumber sequenceNumber = this.sequenceNumber;
             if (error != null) {
                 ack.completeExceptionally(error);
+            } else if (sequenceNumber == null) {
+                ack.completeExceptionally(new IllegalStateException("entry completed without being written"));
             } else {
                 ack.complete(sequenceNumber);
             }
@@ -558,7 +690,12 @@ public class FileCommitLog extends CommitLog {
 
     }
 
-    private int writeEntry(LogEntryHolderFuture entry) {
+    /**
+     * Writes an entry. On any failure, a RuntimeException serializing the entry included, the entry is
+     * completed exceptionally and the log is failed for good: the entry may have been written
+     * partially, and nothing must follow it in the file.
+     */
+    private int writeEntry(LogEntryHolderFuture entry) throws LogNotAvailableException {
         try {
             CommitFileWriter writer = this.writer;
 
@@ -577,11 +714,12 @@ public class FileCommitLog extends CommitLog {
             statsEntryLatency.registerSuccessfulEvent(System.currentTimeMillis() - entry.timestamp, TimeUnit.MILLISECONDS);
 
             return written;
-        } catch (IOException | LogNotAvailableException err) {
-            entry.error(err);
+        } catch (Throwable err) {
+            markFailed("cannot write an entry", err);
+            entry.fail(err);
 
             statsEntryLatency.registerFailedEvent(System.currentTimeMillis() - entry.timestamp, TimeUnit.MILLISECONDS);
-            return 0;
+            throw new LogNotAvailableException(err);
         }
     }
 
@@ -622,6 +760,12 @@ public class FileCommitLog extends CommitLog {
             queueSize.incrementAndGet();
             pendingEntries.incrementAndGet();
             writeQueue.put(future);
+            // the writer thread may have failed, or exited, after the check above: an entry it will
+            // never take must be completed here, otherwise its writer would wait forever
+            if ((failed || spoolExited) && writeQueue.remove(future)) {
+                queueSize.decrementAndGet();
+                future.fail(failed ? failedLogError() : new LogNotAvailableException("file commit log is closed"));
+            }
             if (!sync) {
                 return new CommitLogResult(future.ack, false /* deferred */, false);
             } else {
@@ -771,7 +915,11 @@ public class FileCommitLog extends CommitLog {
             throw new LogNotAvailableException(err);
         }
         if (writer != null) {
-            writer.close();
+            if (failed) {
+                writer.abort();
+            } else {
+                writer.close();
+            }
         }
     }
 

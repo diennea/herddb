@@ -319,6 +319,12 @@ public class MemoryHashIndexManager extends AbstractIndexManager {
     }
 
     @Override
+    public List<Bytes> getPrimaryKeysMappedTo(Bytes key) throws DataStorageManagerException {
+        List<Bytes> current = data.get(key);
+        return current == null ? Collections.emptyList() : new ArrayList<>(current);
+    }
+
+    @Override
     public boolean valueAlreadyMapped(Bytes key, Bytes primaryKey) throws DataStorageManagerException {
         if (primaryKey == null) {
             // new record, error if there is any mapping

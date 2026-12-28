@@ -24,6 +24,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import herddb.utils.ByteBufUtils;
 import herddb.utils.RawString;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -126,5 +127,62 @@ public class PduCodecTest {
             }
         }
 
+    }
+
+    @Test
+    public void errorResponseOutcomeUnknown() throws Exception {
+        try (Pdu pdu = PduCodec.decodePdu(PduCodec.ErrorResponse.write(7, new IllegalStateException("boom"), false, false, true))) {
+            assertEquals(7, pdu.messageId);
+            assertEquals(Pdu.TYPE_ERROR, pdu.type);
+            assertTrue(PduCodec.ErrorResponse.readIsOutcomeUnknown(pdu));
+            assertFalse(PduCodec.ErrorResponse.readIsNotLeader(pdu));
+            assertFalse(PduCodec.ErrorResponse.readIsMissingPreparedStatementError(pdu));
+            assertFalse(PduCodec.ErrorResponse.readIsSqlIntegrityViolationError(pdu));
+            assertTrue(PduCodec.ErrorResponse.readError(pdu).contains("boom"));
+        }
+        // both flags: each of them is read on its own
+        try (Pdu pdu = PduCodec.decodePdu(PduCodec.ErrorResponse.write(8, new IllegalStateException("boom"), true, false, true))) {
+            assertTrue(PduCodec.ErrorResponse.readIsOutcomeUnknown(pdu));
+            assertTrue(PduCodec.ErrorResponse.readIsNotLeader(pdu));
+        }
+        // the existing encodings never set it
+        try (Pdu pdu = PduCodec.decodePdu(PduCodec.ErrorResponse.write(9, new IllegalStateException("boom"), true, true))) {
+            assertFalse(PduCodec.ErrorResponse.readIsOutcomeUnknown(pdu));
+            assertTrue(PduCodec.ErrorResponse.readIsNotLeader(pdu));
+            assertTrue(PduCodec.ErrorResponse.readIsMissingPreparedStatementError(pdu));
+        }
+        try (Pdu pdu = PduCodec.decodePdu(PduCodec.ErrorResponse.writeSqlIntegrityConstraintsViolation(10, new IllegalStateException("dup")))) {
+            assertFalse(PduCodec.ErrorResponse.readIsOutcomeUnknown(pdu));
+            assertTrue(PduCodec.ErrorResponse.readIsSqlIntegrityViolationError(pdu));
+        }
+        try (Pdu pdu = PduCodec.decodePdu(PduCodec.ErrorResponse.write(11, "plain"))) {
+            assertFalse(PduCodec.ErrorResponse.readIsOutcomeUnknown(pdu));
+            assertFalse(PduCodec.ErrorResponse.readIsNotLeader(pdu));
+            assertEquals("plain", PduCodec.ErrorResponse.readError(pdu));
+        }
+    }
+
+    /**
+     * An error response as written by a server that does not know about the outcome unknown flag,
+     * built byte by byte: it decodes as it always did.
+     */
+    @Test
+    public void errorResponseFromOlderServer() throws Exception {
+        ByteBuf old = Unpooled.buffer();
+        old.writeByte(PduCodec.VERSION_3);
+        old.writeByte(Pdu.FLAGS_ISRESPONSE);
+        old.writeByte(Pdu.TYPE_ERROR);
+        old.writeLong(12);
+        old.writeByte(PduCodec.ErrorResponse.FLAG_NOT_LEADER);
+        ByteBufUtils.writeString(old, "not leader");
+        try (Pdu pdu = PduCodec.decodePdu(old)) {
+            assertEquals(12, pdu.messageId);
+            assertEquals(Pdu.TYPE_ERROR, pdu.type);
+            assertTrue(PduCodec.ErrorResponse.readIsNotLeader(pdu));
+            assertFalse(PduCodec.ErrorResponse.readIsOutcomeUnknown(pdu));
+            assertFalse(PduCodec.ErrorResponse.readIsMissingPreparedStatementError(pdu));
+            assertFalse(PduCodec.ErrorResponse.readIsSqlIntegrityViolationError(pdu));
+            assertEquals("not leader", PduCodec.ErrorResponse.readError(pdu));
+        }
     }
 }

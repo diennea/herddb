@@ -91,6 +91,12 @@ public class MemoryCommitLogManager extends CommitLogManager {
             }
 
             @Override
+            public boolean isReplayable() {
+                // nothing is kept: recovery replays nothing
+                return false;
+            }
+
+            @Override
             public boolean isClosed() {
                 return closed;
             }

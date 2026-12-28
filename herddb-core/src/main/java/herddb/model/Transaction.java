@@ -35,6 +35,7 @@ import herddb.utils.VisibleByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -68,6 +69,11 @@ public class Transaction {
     public final Map<String, Map<Bytes, Record>> changedRecords;
     public final Map<String, Map<Bytes, Record>> newRecords;
     public final Map<String, Set<Bytes>> deletedRecords;
+    /**
+     * The values of unique indexes that the statements of this transaction gave to records, by index
+     * name, see {@link #registerUniqueIndexValue}. Guarded by this object.
+     */
+    private final Map<String, UniqueIndexValues> uniqueIndexValues = new HashMap<>();
     /**
      * The tables created by this transaction, with their full definition (uuid included), and the
      * names of the tables it dropped. A table created and then dropped by the transaction stays among
@@ -505,6 +511,91 @@ public class Transaction {
         Map<Bytes, Record> inserted = newRecords.get(tableName);
         Map<Bytes, Record> updated = changedRecords.get(tableName);
         return (inserted != null && !inserted.isEmpty()) || (updated != null && !updated.isEmpty());
+    }
+
+    /**
+     * Returns the version of a record that this transaction has inserted or changed, or null if the
+     * transaction has not inserted it, nor changed it, or if it has deleted it.
+     */
+    public synchronized Record getNewOrChangedRecord(String tableName, Bytes key) {
+        Map<Bytes, Record> inserted = newRecords.get(tableName);
+        Record record = inserted != null ? inserted.get(key) : null;
+        if (record != null) {
+            return record;
+        }
+        Map<Bytes, Record> updated = changedRecords.get(tableName);
+        return updated != null ? updated.get(key) : null;
+    }
+
+    /**
+     * The values of a unique index that the statements of this transaction gave to records, in both
+     * directions.
+     */
+    private static final class UniqueIndexValues {
+
+        final Map<Bytes, Set<Bytes>> recordsByValue = new HashMap<>();
+        final Map<Bytes, Set<Bytes>> valuesByRecord = new HashMap<>();
+    }
+
+    /**
+     * Remembers that a statement of this transaction gives a record a value of a unique index. The
+     * records of a transaction reach the indexes only when it commits, so the check of a unique index
+     * inside the transaction looks up here the records of the transaction that may hold the value
+     * (see {@link #getRecordsGivenUniqueIndexValue}), instead of looking at every record that the
+     * transaction has inserted or changed.
+     * <p>
+     * It is a hint, to be checked against the version of the record in the transaction: it is
+     * registered before the record is written, and it stays if the statement then fails, or if the
+     * record is later changed again or deleted. Whoever finds that the record does not hold the value
+     * forgets it (see {@link #forgetUniqueIndexValue}), so that what is remembered is bounded by the
+     * values that the statements of the transaction tried to give: a statement that failed may leave
+     * the hint of a value for a record that it never wrote, which is harmless, since every hint is
+     * checked.
+     * </p>
+     */
+    public synchronized void registerUniqueIndexValue(String indexName, Bytes indexKey, Bytes primaryKey) {
+        UniqueIndexValues values = uniqueIndexValues.computeIfAbsent(indexName, (name) -> new UniqueIndexValues());
+        values.recordsByValue.computeIfAbsent(indexKey, (k) -> new HashSet<>(1)).add(primaryKey);
+        values.valuesByRecord.computeIfAbsent(primaryKey, (k) -> new HashSet<>(1)).add(indexKey);
+    }
+
+    /**
+     * Forgets that a record was given a value of a unique index, once it is known that it does not
+     * hold it, see {@link #registerUniqueIndexValue}.
+     */
+    public synchronized void forgetUniqueIndexValue(String indexName, Bytes indexKey, Bytes primaryKey) {
+        UniqueIndexValues values = uniqueIndexValues.get(indexName);
+        if (values == null) {
+            return;
+        }
+        Set<Bytes> records = values.recordsByValue.get(indexKey);
+        if (records != null && records.remove(primaryKey) && records.isEmpty()) {
+            values.recordsByValue.remove(indexKey);
+        }
+        Set<Bytes> given = values.valuesByRecord.get(primaryKey);
+        if (given != null && given.remove(indexKey) && given.isEmpty()) {
+            values.valuesByRecord.remove(primaryKey);
+        }
+    }
+
+    /**
+     * Returns the records to which the statements of this transaction gave the value of a unique
+     * index, and which may still hold it, see {@link #registerUniqueIndexValue}.
+     */
+    public synchronized List<Bytes> getRecordsGivenUniqueIndexValue(String indexName, Bytes indexKey) {
+        UniqueIndexValues values = uniqueIndexValues.get(indexName);
+        Set<Bytes> records = values != null ? values.recordsByValue.get(indexKey) : null;
+        return records != null ? new ArrayList<>(records) : Collections.emptyList();
+    }
+
+    /**
+     * Returns the values of a unique index that the statements of this transaction gave to a record,
+     * and which it may still hold, see {@link #registerUniqueIndexValue}.
+     */
+    public synchronized List<Bytes> getUniqueIndexValuesGivenTo(String indexName, Bytes primaryKey) {
+        UniqueIndexValues values = uniqueIndexValues.get(indexName);
+        Set<Bytes> given = values != null ? values.valuesByRecord.get(primaryKey) : null;
+        return given != null ? new ArrayList<>(given) : Collections.emptyList();
     }
 
     public Collection<Record> getNewRecordsForTable(String tableName) {

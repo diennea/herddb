@@ -203,7 +203,7 @@ public class CalcitePlanner extends AbstractSQLPlanner {
     }
 
     private final PlansCache cache;
-    private SchemaPlus rootSchema;
+    private volatile SchemaPlus rootSchema;
 
     @Override
     public long getCacheSize() {
@@ -527,21 +527,36 @@ public class CalcitePlanner extends AbstractSQLPlanner {
     }
 
     private SchemaPlus getRootSchema() {
-        if (rootSchema != null) {
-            return rootSchema;
+        SchemaPlus cached = rootSchema;
+        if (cached != null) {
+            return cached;
         }
         final SchemaPlus _rootSchema = Frameworks.createRootSchema(true);
+        // the tablespaces and their tables can change while the schema is built: the activator stops and
+        // starts tablespaces, DDL drops tables. Whatever disappeared after it was listed is left out, and
+        // the schema is then not cached, so that a later statement builds it again once the change is over
+        boolean complete = true;
         for (String tableSpace : manager.getLocalTableSpaces()) {
             TableSpaceManager tableSpaceManager = manager.getTableSpaceManager(tableSpace);
+            if (tableSpaceManager == null) {
+                complete = false;
+                continue;
+            }
             SchemaPlus schema = _rootSchema.add(tableSpace, new AbstractSchema());
             List<Table> tables = tableSpaceManager.getAllTablesForPlanner();
             for (Table table : tables) {
                 AbstractTableManager tableManager = tableSpaceManager.getTableManager(table.name);
+                if (tableManager == null) {
+                    complete = false;
+                    continue;
+                }
                 TableImpl tableDef = new TableImpl(tableManager);
                 schema.add(table.name, tableDef);
             }
         }
-        rootSchema = _rootSchema;
+        if (complete) {
+            rootSchema = _rootSchema;
+        }
         return _rootSchema;
     }
 
@@ -790,7 +805,7 @@ public class CalcitePlanner extends AbstractSQLPlanner {
             }
         } else {
             // bad stuff ! we are updating the PK, we need to transform this to a sequence of delete and inserts
-            // ReplaceOp won't execute the two statements atomically
+            // outside of a transaction ReplaceOp runs them in an internal transaction, see DMLStatementSequence
             RecordFunction functionForValue = new SQLRecordFunction(updateColumnListInValue, table, expressionsForValue);
             SQLRecordKeyFunction functionForKey = new SQLRecordKeyFunction(updateColumnListInPk, expressionsForKey, table);
             return new ReplaceOp(tableSpace, tableName, input, returnValues, functionForKey, functionForValue);

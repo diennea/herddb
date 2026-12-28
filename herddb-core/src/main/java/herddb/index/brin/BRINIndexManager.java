@@ -476,6 +476,11 @@ public class BRINIndexManager extends AbstractIndexManager {
     }
 
     @Override
+    public List<Bytes> getPrimaryKeysMappedTo(Bytes key) throws DataStorageManagerException {
+        return data.search(key);
+    }
+
+    @Override
     public boolean valueAlreadyMapped(Bytes key, Bytes primaryKey) throws DataStorageManagerException {
         if (primaryKey == null) {
             return data.containsKey(key);

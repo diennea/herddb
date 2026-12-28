@@ -120,8 +120,8 @@ public class SecondaryUniqueIndexAccessSuite {
             herddb.utils.TestUtils.assertThrows(UniqueIndexContraintViolationException.class, () -> {
                 TestUtils.executeUpdate(manager, "INSERT INTO tblspace1.t1(id,n1,name) values('b',1,'n1')", Collections.emptyList());
             });
-            // multiple values
-            // it is not a transaction, the first INSERT will succeed
+            // multiple values: the statement takes effect as a whole or not at all, so the first
+            // record is not inserted either
             herddb.utils.TestUtils.assertThrows(UniqueIndexContraintViolationException.class, () -> {
                 TestUtils.executeUpdate(manager, "INSERT INTO tblspace1.t1(id,n1,name) values('b',8,'n1'),('c',1,'n1')", Collections.emptyList());
             });
@@ -153,7 +153,7 @@ public class SecondaryUniqueIndexAccessSuite {
                 ScanStatement scan = translated.plan.mainStatement.unwrap(ScanStatement.class);
                 assertTrue(scan.getPredicate().getIndexOperation() instanceof SecondaryIndexPrefixScan);
                 try (DataScanner scan1 = manager.scan(scan, translated.context, TransactionContext.NO_TRANSACTION)) {
-                    assertEquals(1, scan1.consume().size());
+                    assertEquals(0, scan1.consume().size());
                 }
             }
 
@@ -171,7 +171,7 @@ public class SecondaryUniqueIndexAccessSuite {
                 ScanStatement scan = translated.plan.mainStatement.unwrap(ScanStatement.class);
                 assertNull(scan.getPredicate().getIndexOperation());
                 try (DataScanner scan1 = manager.scan(scan, translated.context, TransactionContext.NO_TRANSACTION)) {
-                    assertEquals(4, scan1.consume().size());
+                    assertEquals(3, scan1.consume().size());
                 }
             }
 

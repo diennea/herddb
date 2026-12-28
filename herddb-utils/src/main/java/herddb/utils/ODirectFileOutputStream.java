@@ -47,6 +47,7 @@ public class ODirectFileOutputStream extends OutputStream {
     final int alignment;
     final int batchSize;
     int writtenBlocks;
+    private boolean closed;
 
     public ODirectFileOutputStream(Path p) throws IOException {
         this(p, 1);
@@ -92,6 +93,7 @@ public class ODirectFileOutputStream extends OutputStream {
 
     @Override
     public void write(int b) throws IOException {
+        ensureOpen();
         block.put((byte) b);
         flushIfNeeded();
     }
@@ -108,16 +110,48 @@ public class ODirectFileOutputStream extends OutputStream {
 
     @Override
     public void close() throws IOException {
-        // this will add padding
-        flush(true);
-        fc.close();
-        PlatformDependent.freeDirectBuffer(originalBuffer);
+        if (closed) {
+            return;
+        }
+        try {
+            // this will add padding
+            flush(true);
+        } finally {
+            abort();
+        }
+    }
+
+    /**
+     * Closes the file without writing what is still buffered, and frees the buffer. Once closed, the
+     * stream must not be used any more; closing it again has no effect.
+     */
+    public void abort() throws IOException {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        try {
+            fc.close();
+        } finally {
+            PlatformDependent.freeDirectBuffer(originalBuffer);
+        }
     }
 
     @Override
     public void flush() throws IOException {
+        ensureOpen();
         // this will add padding
         flush(true);
+    }
+
+    /**
+     * Once closed, or aborted, the direct buffer has been freed: writing into it would write into
+     * native memory no longer owned by this stream.
+     */
+    private void ensureOpen() throws IOException {
+        if (closed) {
+            throw new IOException("stream closed");
+        }
     }
 
     private void flush(boolean pad) throws IOException {
@@ -144,6 +178,7 @@ public class ODirectFileOutputStream extends OutputStream {
 
     @Override
     public void write(byte[] b, int off, int len) throws IOException {
+        ensureOpen();
         int remainingInBlock = block.remaining();
         if (remainingInBlock >= len) {
             // simple
