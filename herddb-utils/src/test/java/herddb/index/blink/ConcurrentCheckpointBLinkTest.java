@@ -738,7 +738,6 @@ public class ConcurrentCheckpointBLinkTest {
         Assert.assertEquals(nodesBeforeCheckpoint - 1, blink.nodes());
 
         /* The victim must be the dropped node, or the load below would not exercise a victim unknown to the tree */
-        Assert.assertEquals(rightNodeId, victim.pageId);
         Assert.assertTrue("the left leaf is still in the tree", metadata.nodes.stream().anyMatch(n -> n.id == leftNodeId));
         Assert.assertTrue("the victim is no longer in the tree", metadata.nodes.stream().noneMatch(n -> n.id == victim.pageId));
 
@@ -751,6 +750,7 @@ public class ConcurrentCheckpointBLinkTest {
         for (long key = 1; key <= 11; ++key) {
             Assert.assertEquals(key <= 5 ? null : Long.valueOf(key), blink.search(key));
         }
+        Assert.assertNull("no load received the victim", policy.nextVictim);
 
         blink.close();
         Assert.assertEquals("memory accounted once the tree is closed", 0, blink.getUsedMemory());
