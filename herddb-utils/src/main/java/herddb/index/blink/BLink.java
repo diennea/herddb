@@ -1533,6 +1533,17 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 unlock_anchor(WRITE_LOCK);
             }
 
+        } catch (IOException e) {
+
+            /*
+             * The critic only keeps the fast pointer up to date and nothing waits for it: the operation that ran it
+             * has already been applied, and the maintenance tasks queued after it must still run. The fast pointer
+             * stays where it is and a later critic will try again. Searches starting from a stale fast pointer stay
+             * correct: it always targets the leftmost node of a level, and a merge never empties or drops that node,
+             * since merge_right only absorbs the right sibling of a node into it.
+             */
+            LOGGER.log(Level.WARNING, "the critic failed, the fast pointer of the tree is left where it is", e);
+
         } finally {
 
             criticRunning.set(false);

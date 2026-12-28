@@ -32,6 +32,7 @@ import herddb.core.RandomPageReplacementPolicy;
 import herddb.index.blink.BLinkMetadata.BLinkNodeMetadata;
 import herddb.utils.Sized;
 import herddb.utils.SystemInstrumentation;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -589,6 +590,108 @@ public class BLinkConcurrentMaintenanceTest {
             assertEquals(metadata.first, metadata.fast);
             assertTree(blink, expected);
         }
+    }
+
+    /**
+     * Storage whose node pages cannot be loaded while {@link #failNodeLoads} is set.
+     */
+    private static final class FailingNodeLoadStorage implements BLinkIndexDataStorage<Sized<Long>, Long> {
+
+        private final BLinkTest.DummyBLinkIndexDataStorage<Sized<Long>, Long> delegate = new BLinkTest.DummyBLinkIndexDataStorage<>();
+        private final AtomicBoolean failNodeLoads = new AtomicBoolean();
+        private final AtomicInteger failedNodeLoads = new AtomicInteger();
+
+        @Override
+        public void loadNodePage(long pageId, Map<Sized<Long>, Long> data) throws IOException {
+            if (failNodeLoads.get()) {
+                failedNodeLoads.incrementAndGet();
+                throw new IOException("injected load failure of node page " + pageId);
+            }
+            delegate.loadNodePage(pageId, data);
+        }
+
+        @Override
+        public void loadLeafPage(long pageId, Map<Sized<Long>, Long> data) throws IOException {
+            delegate.loadLeafPage(pageId, data);
+        }
+
+        @Override
+        public long createNodePage(Map<Sized<Long>, Long> data) throws IOException {
+            return delegate.createNodePage(data);
+        }
+
+        @Override
+        public long createLeafPage(Map<Sized<Long>, Long> data) throws IOException {
+            return delegate.createLeafPage(data);
+        }
+
+        @Override
+        public void overwriteNodePage(long pageId, Map<Sized<Long>, Long> data) throws IOException {
+            delegate.overwriteNodePage(pageId, data);
+        }
+
+        @Override
+        public void overwriteLeafPage(long pageId, Map<Sized<Long>, Long> data) throws IOException {
+            delegate.overwriteLeafPage(pageId, data);
+        }
+    }
+
+    /**
+     * A critic that cannot load a node does not fail the operation that ran it: the delete returns normally, the fast
+     * pointer stays where it was and the tree stays consistent.
+     * <p>
+     * Leaves 1..5 and 6..9 under a root: deleting 1..4 merges them and queues the removal of the link to the emptied
+     * leaf, then the critic. Right before the critic the root is unloaded and can no longer be loaded.
+     * </p>
+     */
+    @Test
+    public void testACriticThatCannotLoadANodeDoesNotFailTheOperation() throws Exception {
+
+        FailingNodeLoadStorage storage = new FailingNodeLoadStorage();
+        BLink<Sized<Long>, Long> blink = new BLink<>(1024L, new BLinkTest.LongSizeEvaluator(),
+                new RandomPageReplacementPolicy(10_000), storage);
+        try {
+
+            TreeSet<Long> expected = new TreeSet<>(range(1, 9, 1));
+            expected.forEach(k -> insert(blink, k));
+            for (long key = 1; key <= 3; ++key) {
+                delete(blink, key);
+                expected.remove(key);
+            }
+
+            BLinkMetadata<Sized<Long>> metadata = blink.checkpoint();
+            assertEquals(2, metadata.topheight);
+            assertEquals(2, metadata.fastheight);
+            final long root = metadata.top;
+
+            /* The critic is the second maintenance task of the merge, after the removal of the link */
+            AtomicInteger tasks = new AtomicInteger();
+            SystemInstrumentation.addListener(new SystemInstrumentation.SingleInstrumentationPointListener(BLink.MAINTENANCE_TASK_INSTRUMENTATION_POINT) {
+                @Override
+                public void acceptSingle(Object... args) {
+                    if (tasks.incrementAndGet() == 2) {
+                        blink.unload(root);
+                        storage.failNodeLoads.set(true);
+                    }
+                }
+            });
+
+            delete(blink, 4);
+            expected.remove(4L);
+            assertEquals(2, tasks.get());
+            storage.failNodeLoads.set(false);
+            assertEquals("the critic did not try to load the root", 1, storage.failedNodeLoads.get());
+
+            metadata = blink.checkpoint();
+            assertEquals("the fast pointer has been moved", 2, metadata.fastheight);
+            assertNull(blink.search(Sized.valueOf(4L)));
+            assertTree(blink, expected);
+
+        } finally {
+            blink.close();
+        }
+
+        assertEquals(0, blink.getUsedMemory());
     }
 
     private static long innerNodes(BLink<?, ?> blink) throws ReflectiveOperationException {
