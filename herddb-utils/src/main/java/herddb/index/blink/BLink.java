@@ -1088,18 +1088,13 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
     private void normalize(Node<K, V> n, Deque<ResultCouple<K, V>> descent, int atheight, Queue<CriticJob> maintenance) throws IOException {
 
         Node<K, V> sib, newsib;
-        K sep, newsep;
+        K newsep;
 
         if (n.too_sparse() && (n.rightlink() != null)) {
 
             sib = n.rightlink();
 
-            sep = merge_right(n, sib);
-
-            /* A link never added (and now never to be added) has nothing to remove */
-            if (sep != null) {
-                spawn(() -> ascend(REMOVE_TASK, sep, sib, atheight + 1, clone(descent), maintenance), maintenance);
-            }
+            merge_right(n, sib, atheight, descent, maintenance);
 
             /* Having merged a node we could potentially lower the root or shrink it too much to be effective, run a
              * critic check */
@@ -1236,7 +1231,6 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
     private boolean add_or_remove_link(int t, K sep, Node<K, V> child, Node<K, V> n, int atheight, Deque<ResultCouple<K, V>> descent, Queue<CriticJob> maintenance) throws IOException {
 
         Node<K, V> sib;
-        K newsep;
 
         if (t == ADD_TASK) {
             return n.add_link(sep, child);
@@ -1253,13 +1247,9 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
                 // the downlink to be removed is in n's right neighbor.
                 sib = n.rightlink(); // rightsep(n) = sep < +inf, thus rightlink(n)<>nil
                 try {
-                    newsep = merge_right(n, sib); // newsep = sep
+                    merge_right(n, sib, atheight, descent, maintenance);
                 } catch (IOException ex) {
                     throw new UncheckedIOException("failed to remove link from " + n.pageId + " to " + sib.pageId, ex);
-                }
-                /* A link never added (and now never to be added) has nothing to remove */
-                if (newsep != null) {
-                    spawn(() -> ascend(REMOVE_TASK, newsep, sib, atheight + 1, clone(descent), maintenance), maintenance);
                 }
             }
             return n.remove_link(sep, child);
@@ -1268,26 +1258,33 @@ public class BLink<K extends Comparable<K>, V> implements AutoCloseable, Page.Ow
 
     /**
      * Merges sib, the right sibling of the write locked node n, into n: the paper's "lock(sib, writelock);
-     * sep := half-merge(n, sib); unlock(sib, writelock)" of both normalize and add-or-remove-link, plus the
-     * cancellation of a link to sib not added yet. The caller spawns the paper's "ascend(remove, sep, sib, ...)"
-     * only if a separator is returned.
+     * sep := half-merge(n, sib); unlock(sib, writelock); spawn(ascend(remove, sep, sib, atheight+1, descent))" of
+     * both normalize and add-or-remove-link, plus the cancellation of a link to sib not added yet, which leaves no
+     * link to remove and spawns nothing.
      * <p>
      * The link is cancelled while still holding the sib write lock, right after the merge that emptied it.
      * </p>
      *
-     * @param n   write locked node absorbing sib
-     * @param sib right sibling of n, emptied by the merge
-     * @return the separator whose link must be removed, {@code null} if the link to sib was cancelled
+     * @param n           write locked node absorbing sib
+     * @param sib         right sibling of n, emptied by the merge
+     * @param atheight    height of n
+     * @param descent     descent stack to ascend to the level above
+     * @param maintenance queue of the spawned tasks
      * @throws IOException if the merge fails to load a node
      */
-    private K merge_right(Node<K, V> n, Node<K, V> sib) throws IOException {
+    private void merge_right(Node<K, V> n, Node<K, V> sib, int atheight, Deque<ResultCouple<K, V>> descent, Queue<CriticJob> maintenance) throws IOException {
+        final K sep;
         lock(sib, WRITE_LOCK);
         try {
-            final K sep = n.half_merge(sib);
-            return sib.cancel_link() ? null : sep;
+            sep = n.half_merge(sib);
+            if (sib.cancel_link()) {
+                /* A link never added (and now never to be added) has nothing to remove */
+                return;
+            }
         } finally {
             unlock(sib, WRITE_LOCK);
         }
+        spawn(() -> ascend(REMOVE_TASK, sep, sib, atheight + 1, clone(descent), maintenance), maintenance);
     }
 
 //    function locate-internal(v: value; toheight: height; var descent: stack): nodeptr;
