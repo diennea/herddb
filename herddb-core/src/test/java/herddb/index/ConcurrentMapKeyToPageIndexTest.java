@@ -36,4 +36,12 @@ public class ConcurrentMapKeyToPageIndexTest extends KeyToPageIndexTest {
 
     }
 
+    @Override
+    long expectedEmptyUsedMemory() {
+
+        /* Only entries are accounted, an empty map uses no memory */
+        return 0L;
+
+    }
+
 }

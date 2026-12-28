@@ -27,6 +27,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import herddb.file.FileDataStorageManager;
 import herddb.index.PrimaryIndexRangeScan;
+import herddb.index.blink.BLinkKeyToPageIndex;
 import herddb.mem.MemoryCommitLogManager;
 import herddb.mem.MemoryDataStorageManager;
 import herddb.mem.MemoryMetadataStorageManager;
@@ -42,12 +43,19 @@ import herddb.model.TransactionContext;
 import herddb.model.commands.CreateTableSpaceStatement;
 import herddb.model.commands.CreateTableStatement;
 import herddb.model.commands.ScanStatement;
+import herddb.server.ServerConfiguration;
 import herddb.sql.TranslatedQuery;
+import herddb.storage.IndexStatus;
 import herddb.utils.DataAccessor;
 import herddb.utils.RawString;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -1131,6 +1139,115 @@ public class PrimaryIndexScanRangeTest {
 
         }
 
+    }
+
+    /**
+     * A primary key range scan with no lower bound ({@code pk <= ?} or {@code pk < ?}) on a file backed table,
+     * whose primary key index has several leaves, every key being greater than the upper bound: the scan finds
+     * nothing in range in the first leaf, and must neither fail nor leave it locked, which would block forever any
+     * later write to that leaf and the checkpoint.
+     */
+    @Test
+    public void primaryIndexRangeScanWithoutLowerBoundBelowEveryKey() throws Exception {
+        Path dataPath = folder.newFolder("data").toPath();
+        Path tmpDir = folder.newFolder("tmp").toPath();
+
+        /* Small pages, for a primary key index with many leaves */
+        ServerConfiguration config = new ServerConfiguration();
+        config.set(ServerConfiguration.PROPERTY_MAX_LOGICAL_PAGE_SIZE, 1024L);
+
+        String nodeId = "localhost";
+        FileDataStorageManager dataStorageManager = new FileDataStorageManager(dataPath);
+        DBManager manager = new DBManager("localhost", new MemoryMetadataStorageManager(),
+                dataStorageManager, new MemoryCommitLogManager(), tmpDir, null, config, null);
+        boolean firstLeafLocked = false;
+        try {
+            manager.start();
+            CreateTableSpaceStatement st1 = new CreateTableSpaceStatement("tblspace1", Collections.singleton(nodeId), nodeId, 1, 0, 0);
+            manager.executeStatement(st1, StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), TransactionContext.NO_TRANSACTION);
+            manager.waitForTablespace("tblspace1", 10000);
+
+            Table table = Table
+                    .builder()
+                    .tablespace("tblspace1")
+                    .name("t1")
+                    .column("k", ColumnTypes.STRING)
+                    .column("n", ColumnTypes.INTEGER)
+                    .primaryKey("k")
+                    .build();
+
+            CreateTableStatement st2 = new CreateTableStatement(table);
+            manager.executeStatement(st2, StatementEvaluationContext.DEFAULT_EVALUATION_CONTEXT(), TransactionContext.NO_TRANSACTION);
+
+            for (int i = 0; i < 500; i++) {
+                TestUtils.executeUpdate(manager, "INSERT INTO tblspace1.t1(k,n) values(?,?)", Arrays.asList(String.format("k%05d", i), i));
+            }
+            manager.checkpoint();
+
+            /*
+             * The primary key index really has more than one leaf, as checkpointed: every node of the tree is a
+             * page, and with only inserts done a tree of more than one node has a root over at least two leaves.
+             */
+            TableSpaceManager tableSpaceManager = manager.getTableSpaceManager("tblspace1");
+            String tableSpaceUUID = tableSpaceManager.getTableSpaceUUID();
+            String primaryIndexName = BLinkKeyToPageIndex.deriveIndexName(tableSpaceManager.getTableManager("t1").getTable().uuid);
+            IndexStatus primaryIndexStatus = dataStorageManager.getIndexStatus(tableSpaceUUID, primaryIndexName,
+                    dataStorageManager.getLastcheckpointSequenceNumber(tableSpaceUUID));
+            assertTrue("primary key index pages: " + primaryIndexStatus.activePages, primaryIndexStatus.activePages.size() >= 3);
+
+            int inserted = 0;
+            for (String operator : Arrays.asList("<=", "<")) {
+
+                TranslatedQuery translated = manager.getPlanner().translate(TableSpace.DEFAULT, "SELECT k "
+                        + "FROM tblspace1.t1 "
+                        + "WHERE k" + operator + "?", new ArrayList<>(Collections.singletonList("a")), true, true, false, -1);
+                ScanStatement scan = translated.plan.mainStatement.unwrap(ScanStatement.class);
+                PrimaryIndexRangeScan indexOperation = (PrimaryIndexRangeScan) scan.getPredicate().getIndexOperation();
+                assertNull(indexOperation.minValue);
+                assertNotNull(indexOperation.maxValue);
+
+                List<DataAccessor> tuples = null;
+                Throwable scanError = null;
+                try (DataScanner scan1 = manager.scan(scan, translated.context, TransactionContext.NO_TRANSACTION)) {
+                    tuples = scan1.consume();
+                } catch (Throwable t) {
+                    scanError = t;
+                }
+
+                /* A key lower than every other key, landing in the first leaf, written by another thread */
+                String key = "a" + inserted++;
+                try {
+                    CompletableFuture.runAsync(() -> {
+                        try {
+                            TestUtils.executeUpdate(manager, "INSERT INTO tblspace1.t1(k,n) values(?,?)", Arrays.asList(key, -1));
+                            manager.checkpoint();
+                        } catch (StatementExecutionException e) {
+                            throw new RuntimeException(e);
+                        }
+                    }).get(30, TimeUnit.SECONDS);
+                } catch (TimeoutException e) {
+                    firstLeafLocked = true;
+                    AssertionError error = new AssertionError("the scan for k" + operator + "? left the first leaf locked", e);
+                    if (scanError != null) {
+                        error.addSuppressed(scanError);
+                    }
+                    throw error;
+                }
+
+                if (scanError != null) {
+                    throw new AssertionError("the scan for k" + operator + "? failed", scanError);
+                }
+                assertEquals(0, tuples.size());
+            }
+        } finally {
+            /*
+             * The insert stuck on a locked leaf holds the tablespace lock, so closing would wait forever for it:
+             * leave the manager open, the test has failed anyway.
+             */
+            if (!firstLeafLocked) {
+                manager.close();
+            }
+        }
     }
 
     private void performBasicPlannerTests(final DBManager manager) throws StatementExecutionException, DataScannerException {
