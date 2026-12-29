@@ -20,6 +20,8 @@
 package herddb.data.consistency;
 
 import static herddb.core.TestUtils.execute;
+import static herddb.utils.TestUtils.NOOP;
+import static herddb.utils.TestUtils.waitForCondition;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import herddb.core.DBManager;
@@ -85,6 +87,9 @@ public class MultiNodeConsistencyCheckTest extends ReplicatedLogtestcase {
 
                 //The follower is always back 1, I make an entry to make him apply consistency log
                 execute(manager1, "INSERT INTO t2.table1 (id,name) values (?,?)", Arrays.asList("3", false));
+                // the follower applies the consistency check entry on its own thread: closing it right away can stop
+                // it before it gets there, so wait for its checksum before shutting the follower down
+                waitForCondition(() -> callCount.get() == 2, NOOP, 10, "follower checksum");
             }
         }
         //Expected 2 call for createChecksum (node1 and node2)
